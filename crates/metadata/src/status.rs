@@ -28,6 +28,7 @@ pub struct TableStatus {
 #[serde(rename_all = "snake_case")]
 pub enum TableLifecycle {
     Active,
+    Halted,
     Deleting,
 }
 
@@ -94,6 +95,7 @@ pub enum TableTaskState {
     Queued,
     Running,
     Retrying,
+    Halted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -166,34 +168,52 @@ impl Metadata {
             );
         }
 
+        let materialization_failure =
+            read_task_failure(&snapshot, &table, TaskKind::Materialize).await?;
+        let reconciliation_failure =
+            read_task_failure(&snapshot, &table, TaskKind::Reconcile).await?;
+        let materialization_halted = work.halted
+            && (work.materialized_next < wal_state.next_sequence
+                || materialization_failure.is_some());
+        let reconciliation_halted = work.halted
+            && (work.desired_revision > work.reconciled_revision
+                || reconciliation_failure.is_some());
+
         let materialization = TableTaskStatus::new(
             work.materialization.as_ref(),
-            read_task_failure(&snapshot, &table, TaskKind::Materialize).await?,
+            materialization_failure,
+            materialization_halted,
             now,
         );
         let reconciliation = TableTaskStatus::new(
             work.reconciliation.as_ref(),
-            read_task_failure(&snapshot, &table, TaskKind::Reconcile).await?,
+            reconciliation_failure,
+            reconciliation_halted,
             now,
         );
         let wal_gc_task = TableTaskStatus::new(
             work.wal_cleanup.as_ref(),
             read_task_failure(&snapshot, &table, TaskKind::GarbageCollectWal).await?,
+            false,
             now,
         );
         let deletion = TableTaskStatus::new(
             work.deletion.as_ref(),
             read_task_failure(&snapshot, &table, TaskKind::DeleteTable).await?,
+            false,
             now,
         );
 
         let lifecycle = if work.deletion.is_some() {
             TableLifecycle::Deleting
+        } else if work.halted {
+            TableLifecycle::Halted
         } else {
             TableLifecycle::Active
         };
         let health = match lifecycle {
             TableLifecycle::Deleting => task_health(&deletion),
+            TableLifecycle::Halted => TableHealth::Failing,
             TableLifecycle::Active => [&materialization, &reconciliation, &wal_gc_task]
                 .into_iter()
                 .map(task_health)
@@ -235,11 +255,16 @@ impl TableTaskStatus {
     fn new(
         scheduled: Option<&Scheduled>,
         persisted_failure: Option<PersistedTaskFailure>,
+        halted: bool,
         now: DateTime<Utc>,
     ) -> Self {
         let Some(scheduled) = scheduled else {
             return Self {
-                state: TableTaskState::Idle,
+                state: if halted {
+                    TableTaskState::Halted
+                } else {
+                    TableTaskState::Idle
+                },
                 eligible_at: None,
                 lease_expires_at: None,
                 failure: persisted_failure.map(TableTaskFailure::from),

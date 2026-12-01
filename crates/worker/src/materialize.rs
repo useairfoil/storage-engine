@@ -23,6 +23,7 @@ impl Worker {
             self.metadata.clone(),
             token.catalog_id.clone(),
             token.table_uuid,
+            token.table_ident.clone(),
         )
         .into();
 

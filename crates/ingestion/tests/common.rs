@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -37,8 +37,16 @@ pub struct TestContext {
     pub client: Arc<TestMetadata>,
 }
 
+#[derive(Clone)]
+pub enum TableResolution {
+    Found(Box<IcebergMetadata>),
+    NotFound,
+    Unavailable,
+}
+
 pub struct TestMetadata {
-    metadata: IcebergMetadata,
+    resolution: Mutex<TableResolution>,
+    fenced: Mutex<HashSet<(CatalogId, Uuid)>>,
     wals: Mutex<HashMap<(CatalogId, Uuid), InMemoryWal>>,
     blocked: Option<Arc<BlockedCommit>>,
 }
@@ -107,17 +115,30 @@ impl Default for TestContext {
 
 impl TestContext {
     pub fn wal(&self, catalog: CatalogId) -> InMemoryWal {
-        self.client.wals.lock().unwrap()[&(catalog, self.metadata.uuid())].clone()
+        self.wal_for_uuid(catalog, self.metadata.uuid())
+    }
+
+    pub fn wal_for_uuid(&self, catalog: CatalogId, uuid: Uuid) -> InMemoryWal {
+        self.client.wals.lock().unwrap()[&(catalog, uuid)].clone()
     }
 }
 
 impl TestMetadata {
     pub fn new(metadata: IcebergMetadata, blocked: Option<Arc<BlockedCommit>>) -> Self {
         Self {
-            metadata,
+            resolution: Mutex::new(TableResolution::Found(Box::new(metadata))),
+            fenced: Mutex::new(HashSet::new()),
             wals: Mutex::new(HashMap::new()),
             blocked,
         }
+    }
+
+    pub fn set_resolution(&self, resolution: TableResolution) {
+        *self.resolution.lock().unwrap() = resolution;
+    }
+
+    pub fn fence(&self, catalog: CatalogId, uuid: Uuid) {
+        self.fenced.lock().unwrap().insert((catalog, uuid));
     }
 }
 
@@ -140,13 +161,33 @@ impl MetadataClient for TestMetadata {
             return Err(se_metadata_client::Error::TableNotFound(table.clone()));
         }
 
+        let metadata = match self.resolution.lock().unwrap().clone() {
+            TableResolution::Found(metadata) => *metadata,
+            TableResolution::NotFound => {
+                return Err(se_metadata_client::Error::TableNotFound(table.clone()));
+            }
+            TableResolution::Unavailable => {
+                return Err(se_metadata_client::Error::TableUnavailable(table.clone()));
+            }
+        };
+
         self.wals
             .lock()
             .unwrap()
-            .entry((catalog.clone(), self.metadata.uuid()))
+            .entry((catalog.clone(), metadata.uuid()))
             .or_default();
 
-        Ok(self.metadata.clone())
+        Ok(metadata)
+    }
+
+    async fn update_table(
+        &self,
+        _: &CatalogId,
+        _: Uuid,
+        _: se_metadata_client::TablePatch,
+    ) -> se_metadata_client::Result<()> {
+        // PANIC: Ingestion does not update table bindings.
+        unreachable!("ingestion does not update table bindings")
     }
 
     async fn claim_task(
@@ -225,8 +266,18 @@ impl MetadataClient for TestMetadata {
         &self,
         catalog: &CatalogId,
         uuid: Uuid,
+        _table_ident: &TableIdent,
         batch: BatchMetadata,
     ) -> se_wal::Result<()> {
+        if self
+            .fenced
+            .lock()
+            .unwrap()
+            .contains(&(catalog.clone(), uuid))
+        {
+            return Err(se_wal::Error::Fenced);
+        }
+
         if let Some(blocked) = &self.blocked {
             return blocked.commit(batch).await;
         }

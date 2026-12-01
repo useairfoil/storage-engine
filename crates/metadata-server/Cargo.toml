@@ -27,8 +27,9 @@ opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest.workspace = true
 se-common = { workspace = true, features = ["test-util"] }
+se-iceberg = { workspace = true, features = ["test-util"] }
 se-metadata-client.workspace = true
-se-secret-store.workspace = true
+se-secret-store = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
 slatedb.workspace = true
 tokio.workspace = true

@@ -81,7 +81,10 @@ impl IntoResponse for Error {
         let status = match &self {
             Self::Metadata(se_metadata::Error::TableNotResolved(_)) => StatusCode::NOT_FOUND,
             Self::Metadata(se_metadata::Error::Iceberg(error))
-                if error.kind() == iceberg::ErrorKind::TableNotFound =>
+                if matches!(
+                    error.kind(),
+                    iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                ) =>
             {
                 StatusCode::NOT_FOUND
             }
@@ -107,7 +110,10 @@ impl IntoResponse for Error {
             }
             Self::Metadata(se_metadata::Error::CatalogAlreadyExists(_)) => StatusCode::CONFLICT,
             Self::Metadata(se_metadata::Error::TaskFenced) => StatusCode::CONFLICT,
-            Self::Metadata(se_metadata::Error::TableDeleting(_)) => StatusCode::CONFLICT,
+            Self::Metadata(se_metadata::Error::TableDeleting(_))
+            | Self::Metadata(se_metadata::Error::TableHalted(_))
+            | Self::Metadata(se_metadata::Error::TableUuidMismatch { .. })
+            | Self::Metadata(se_metadata::Error::TableIdentMismatch { .. }) => StatusCode::CONFLICT,
             Self::Metadata(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
 

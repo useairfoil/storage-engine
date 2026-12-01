@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::{
     Extension, Router,
-    routing::{delete, get, post},
+    routing::{get, patch, post},
 };
 use axum_tracing_opentelemetry::middleware::OtelAxumLayer;
 use se_common::clock::SystemClock;
@@ -36,7 +36,14 @@ pub fn router(metadata: Metadata, clock: Arc<dyn SystemClock>) -> Router {
             get(table::resolve),
         )
         .route("/catalogs/{id}/by-uuid/{table_uuid}/wal", post(wal::action))
-        .route("/catalogs/{id}/by-uuid/{table_uuid}", delete(table::delete))
+        .route(
+            "/catalogs/{id}/by-uuid/{table_uuid}",
+            patch(table::update).delete(table::delete),
+        )
+        .route(
+            "/catalogs/{id}/by-uuid/{table_uuid}/resume",
+            post(table::resume),
+        )
         .route(
             "/catalogs/{id}/by-uuid/{table_uuid}/debug",
             get(table::debug),

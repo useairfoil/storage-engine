@@ -1,6 +1,13 @@
 //! Storage Engine ingestion pipeline.
 
-use std::{collections::HashMap, future::Future, sync::Arc};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -24,6 +31,9 @@ pub enum Error {
     #[error("table not found: {0}")]
     TableNotFound(TableIdent),
 
+    #[error("table is unavailable for ingestion: {0}")]
+    TableUnavailable(TableIdent),
+
     #[error("table metadata error: {0}")]
     TableMetadata(#[from] iceberg::Error),
 
@@ -42,6 +52,9 @@ pub enum WriteError {
 
     #[error("record batch is empty")]
     EmptyBatch,
+
+    #[error("table is no longer accepting writes")]
+    Fenced,
 
     #[error("failed to write record batch")]
     Write,
@@ -74,7 +87,9 @@ struct IngestorState {
 }
 
 struct TableState {
+    ingestor: Weak<IngestorState>,
     producer: RwLock<Option<Producer>>,
+    fenced: AtomicBool,
     current_schema_id: i32,
     table_schema: SchemaRef,
     catalog: CatalogId,
@@ -138,8 +153,7 @@ impl Ingestor {
 
     /// Stops accepting tables and writes, then flushes and closes every initialized producer.
     pub async fn close(&self) -> Result<()> {
-        let mut tables = self.inner.tables.write().await;
-        let Some(slots) = tables.take() else {
+        let Some(slots) = self.inner.tables.write().await.take() else {
             return Ok(());
         };
 
@@ -173,6 +187,9 @@ impl Ingestor {
             .await
             .map_err(|error| match error {
                 se_metadata_client::Error::TableNotFound(table) => Error::TableNotFound(table),
+                se_metadata_client::Error::TableUnavailable(table) => {
+                    Error::TableUnavailable(table)
+                }
                 error => Error::Metadata(error),
             })?;
 
@@ -194,6 +211,7 @@ impl Ingestor {
                 self.inner.metadata.clone(),
                 catalog.clone(),
                 table_uuid,
+                table_ident.clone(),
             )),
             table_schema.clone(),
             current_schema_id,
@@ -202,7 +220,9 @@ impl Ingestor {
         )?;
 
         Ok(Arc::new(TableState {
+            ingestor: Arc::downgrade(&self.inner),
             producer: RwLock::new(Some(producer)),
+            fenced: AtomicBool::new(false),
             current_schema_id,
             table_schema,
             catalog,
@@ -279,24 +299,69 @@ impl TableIngestor {
 
             let mut handle = {
                 let producer = state.producer.read().await;
-                producer
-                    .as_ref()
-                    .ok_or(WriteError::Write)?
-                    .produce(batch)
-                    .await
-                    .map_err(|_| WriteError::Write)?
+                let Some(producer) = producer.as_ref() else {
+                    return Err(if state.fenced.load(Ordering::Acquire) {
+                        WriteError::Fenced
+                    } else {
+                        WriteError::Write
+                    });
+                };
+
+                producer.produce(batch).await.map_err(|_| {
+                    if state.fenced.load(Ordering::Acquire) {
+                        WriteError::Fenced
+                    } else {
+                        WriteError::Write
+                    }
+                })?
             };
 
-            handle
-                .watcher
-                .await_durable()
-                .await
-                .map_err(|_| WriteError::Flush)?;
+            match handle.watcher.await_durable().await {
+                Ok(()) => {}
+                Err(se_wal::Error::Fenced) => {
+                    state.evict().await;
+                    return Err(WriteError::Fenced);
+                }
+                Err(se_wal::Error::Closed) if state.fenced.load(Ordering::Acquire) => {
+                    return Err(WriteError::Fenced);
+                }
+                Err(_) => return Err(WriteError::Flush),
+            }
 
             let latency = (state.clock.now() - started).to_std().unwrap_or_default();
             Span::current().record("batch.durable_latency_ms", latency.as_secs_f64() * 1000.0);
 
             Ok(())
+        }
+    }
+}
+
+impl TableState {
+    async fn evict(self: &Arc<Self>) {
+        self.fenced.store(true, Ordering::Release);
+
+        if let Some(ingestor) = self.ingestor.upgrade() {
+            let mut tables = ingestor.tables.write().await;
+            if let Some(slots) = tables.as_mut() {
+                let key = (self.catalog.clone(), self.table_ident.clone());
+                if slots
+                    .get(&key)
+                    .and_then(|slot| slot.get())
+                    .is_some_and(|current| Arc::ptr_eq(current, self))
+                {
+                    slots.remove(&key);
+                }
+            }
+        }
+
+        let producer = self.producer.write().await.take();
+        if let Some(producer) = producer {
+            debug!(
+                catalog.id = %self.catalog,
+                table.ident = %self.table_ident,
+                "evicting fenced ingestion producer"
+            );
+            let _ = producer.close().await;
         }
     }
 }

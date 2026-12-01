@@ -234,9 +234,8 @@ impl Error {
                 se_metadata_client::Error::UnsupportedReconciliation => {
                     TaskFailureCode::UnsupportedReconciliation
                 }
-                se_metadata_client::Error::NotFound | se_metadata_client::Error::TableNotFound(_) => {
-                    TaskFailureCode::TableNotFound
-                }
+                se_metadata_client::Error::NotFound
+                | se_metadata_client::Error::TableNotFound(_) => TaskFailureCode::TableNotFound,
                 _ => TaskFailureCode::InternalError,
             },
             Self::Heartbeat(_) | Self::InvalidReconciliation(_) => TaskFailureCode::InternalError,
@@ -279,11 +278,8 @@ mod tests {
             ),
             (
                 "iceberg_unexpected",
-                Error::Iceberg(iceberg::Error::new(
-                    iceberg::ErrorKind::Unexpected,
-                    "boom",
-                ))
-                .failure_code(),
+                Error::Iceberg(iceberg::Error::new(iceberg::ErrorKind::Unexpected, "boom"))
+                    .failure_code(),
             ),
             (
                 "object_store",

@@ -1,4 +1,5 @@
 /target
+/vendor/iceberg/target
 /_docker
 /result
 /result-bin

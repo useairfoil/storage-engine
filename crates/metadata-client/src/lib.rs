@@ -14,8 +14,8 @@ pub use se_metadata::{
     CatalogConfig, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
     IndexDelta, MaterializationInput, MaterializationResult, PreparedCommit,
     RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationPlan,
-    RestCatalogConfig, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode, TaskRequest,
-    TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
+    RestCatalogConfig, TablePatch, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode,
+    TaskRequest, TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
 };
 use se_wal::{BatchDescriptor, BatchMetadata};
 use serde::Deserialize;
@@ -54,6 +54,12 @@ pub enum Error {
 
     #[error("table not found: {0}")]
     TableNotFound(TableIdent),
+
+    #[error("table is unavailable: {0}")]
+    TableUnavailable(TableIdent),
+
+    #[error("table update conflicts with current state")]
+    TableConflict,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -69,6 +75,14 @@ pub trait MetadataClient: Send + Sync {
         catalog_id: &CatalogId,
         table: &TableIdent,
     ) -> Result<iceberg::spec::TableMetadata>;
+
+    /// Updates a tracked table's Airfoil metadata binding after verifying it against the catalog.
+    async fn update_table(
+        &self,
+        catalog_id: &CatalogId,
+        table_uuid: Uuid,
+        patch: TablePatch,
+    ) -> Result<()>;
 
     /// Claims work or returns this worker session's existing live assignment.
     async fn claim_task(&self, worker_id: Uuid) -> Result<Option<TaskAssignmentResponse>>;
@@ -116,6 +130,7 @@ pub trait MetadataClient: Send + Sync {
         &self,
         catalog_id: &CatalogId,
         table_uuid: Uuid,
+        table_ident: &TableIdent,
         batch: BatchMetadata,
     ) -> se_wal::Result<()>;
 
@@ -249,8 +264,38 @@ impl MetadataClient for HttpMetadataClient {
         if response.status() == StatusCode::NOT_FOUND {
             return Err(Error::TableNotFound(table.clone()));
         }
+        if response.status() == StatusCode::CONFLICT {
+            return Err(Error::TableUnavailable(table.clone()));
+        }
 
         Ok(response.error_for_status()?.json().await?)
+    }
+
+    #[instrument(name = "metadata_client.update_table", skip_all, fields(catalog.id = %catalog_id, table.uuid = %table_uuid, table.ident = %patch.table_ident), err)]
+    async fn update_table(
+        &self,
+        catalog_id: &CatalogId,
+        table_uuid: Uuid,
+        patch: TablePatch,
+    ) -> Result<()> {
+        let mut url = self.base_url.clone();
+        url.path_segments_mut()
+            .map_err(|_| Error::InvalidBaseUrl)?
+            .pop_if_empty()
+            .push("catalogs")
+            .push(&catalog_id.to_string())
+            .push("by-uuid")
+            .push(&table_uuid.to_string());
+
+        let response = self.client.patch(url).json(&patch).send().await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Err(Error::NotFound),
+            StatusCode::CONFLICT => return Err(Error::TableConflict),
+            _ => {}
+        }
+
+        response.error_for_status()?;
+        Ok(())
     }
 
     #[instrument(name = "metadata_client.claim_task", skip_all, fields(worker.id = %worker_id), err)]
@@ -462,6 +507,7 @@ impl MetadataClient for HttpMetadataClient {
         fields(
             catalog.id = %catalog_id,
             table.uuid = %table_uuid,
+            table.ident = %table_ident,
             args.schema_id = batch.schema_id,
             args.wal_size_bytes = batch.wal_size_bytes,
         ),
@@ -471,10 +517,18 @@ impl MetadataClient for HttpMetadataClient {
         &self,
         catalog_id: &CatalogId,
         table_uuid: Uuid,
+        table_ident: &TableIdent,
         batch: BatchMetadata,
     ) -> se_wal::Result<()> {
-        self.wal_request(catalog_id, table_uuid, WalRequest::Commit { batch })
-            .await?;
+        self.wal_request(
+            catalog_id,
+            table_uuid,
+            WalRequest::Commit {
+                table_ident: table_ident.clone(),
+                batch,
+            },
+        )
+        .await?;
         Ok(())
     }
 

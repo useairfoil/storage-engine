@@ -25,6 +25,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+futures.workspace = true
 insta.workspace = true
 se-common = { workspace = true, features = ["test-util"] }
 se-wal = { workspace = true, features = ["test-util"] }

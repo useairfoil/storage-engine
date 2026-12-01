@@ -28,7 +28,7 @@ async fn table_status_tracks_materialization_reconciliation_and_wal_gc()
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(42);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
 
     insta::assert_yaml_snapshot!(env.metadata.table_status(&catalog, table).await?, @r#"
     table_uuid: 00000000-0000-0000-0000-00000000002a
@@ -81,10 +81,10 @@ async fn table_status_tracks_materialization_reconciliation_and_wal_gc()
     let first_ts = DateTime::from_timestamp(1, 0).unwrap();
     let second_ts = DateTime::from_timestamp(2, 0).unwrap();
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", first_ts, 100)
+        .wal_append(&catalog, table, &ident, 1, "wal/0", first_ts, 100)
         .await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/1", second_ts, 250)
+        .wal_append(&catalog, table, &ident, 1, "wal/1", second_ts, 250)
         .await?;
 
     env.clock.set(5_000);
@@ -217,9 +217,17 @@ async fn table_status_tracks_deletion_lifecycle_states() -> Result<(), Box<dyn s
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(42);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 40)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            40,
+        )
         .await?;
 
     // Hold an active materialization lease (expires at 46_000) so deletion starts scheduled.
@@ -320,9 +328,17 @@ async fn table_status_tracks_transient_failures_escalation_and_recovery()
     let table = Uuid::from_u128(42);
     let worker = Uuid::from_u128(1);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 100)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            100,
+        )
         .await?;
 
     let mut now_ms = 16_000;
@@ -427,9 +443,17 @@ async fn table_status_marks_non_transient_failure_as_failing_immediately()
     let table = Uuid::from_u128(42);
     let worker = Uuid::from_u128(1);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 100)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            100,
+        )
         .await?;
 
     env.clock.set(16_000);
@@ -451,10 +475,11 @@ async fn table_status_marks_non_transient_failure_as_failing_immediately()
         .await?;
 
     let status = env.metadata.table_status(&catalog, table).await?;
-    insta::assert_yaml_snapshot!((&status.health, &status.ingestion.reconciliation), @r#"
+    insta::assert_yaml_snapshot!((&status.lifecycle, &status.health, &status.ingestion.reconciliation), @r#"
+    - halted
     - failing
-    - state: retrying
-      eligible_at: "1970-01-01T00:00:26Z"
+    - state: halted
+      eligible_at: ~
       lease_expires_at: ~
       failure:
         code: reconciliation_conflict
@@ -475,9 +500,17 @@ async fn table_status_reports_expired_lease_before_and_after_reclaim()
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(42);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 100)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            100,
+        )
         .await?;
 
     env.clock.set(16_000);
@@ -536,9 +569,17 @@ async fn table_status_clears_ingestion_failures_when_deletion_is_requested()
     let table = Uuid::from_u128(42);
     let worker = Uuid::from_u128(1);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 100)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            100,
+        )
         .await?;
 
     env.clock.set(16_000);
@@ -551,10 +592,9 @@ async fn table_status_clears_ingestion_failures_when_deletion_is_requested()
         .fail_task(&mat.token, TaskFailureCode::SchemaNotFound)
         .await?;
 
-    assert_eq!(
-        env.metadata.table_status(&catalog, table).await?.health,
-        se_metadata::TableHealth::Failing
-    );
+    let halted = env.metadata.table_status(&catalog, table).await?;
+    assert_eq!(halted.lifecycle, se_metadata::TableLifecycle::Halted);
+    assert_eq!(halted.health, se_metadata::TableHealth::Failing);
 
     env.metadata.delete_table(&catalog, table).await?;
 
@@ -592,9 +632,17 @@ async fn table_status_tracks_wal_gc_failure_and_recovery() -> Result<(), Box<dyn
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(42);
 
-    env.resolve(&catalog, table).await?;
+    let ident = env.resolve(&catalog, table).await?;
     env.metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 120)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            120,
+        )
         .await?;
 
     env.clock.set(16_000);

@@ -5,14 +5,19 @@ authors.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+test-util = ["dep:hex"]
+
 [dependencies]
 bytes.workspace = true
 bytesize = "2.0.1"
 chrono = { workspace = true, features = ["serde"] }
+hex = { workspace = true, optional = true }
 iceberg.workspace = true
 iceberg-catalog-rest.workspace = true
 object_store.workspace = true
 opendata-common.workspace = true
+prost.workspace = true
 rand.workspace = true
 se-common.workspace = true
 se-iceberg.workspace = true
@@ -32,5 +37,6 @@ hex.workspace = true
 insta.workspace = true
 se-common = { workspace = true, features = ["test-util"] }
 se-iceberg = { workspace = true, features = ["test-util"] }
+se-metadata = { path = ".", features = ["test-util"] }
 se-secret-store = { workspace = true, features = ["test-util"] }
 tokio.workspace = true

@@ -10,13 +10,15 @@ use crate::{
     tasks::{Target, TaskKind},
 };
 
-const KEY_VERSION: u8 = 0x01;
 const GLOBAL_SCOPE: u8 = 0x00;
 const TABLE_SCOPE: u8 = 0x01;
 
+// Persisted key discriminants: append-only; never renumber or reuse removed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum GlobalRecordType {
+    // Key: FormatVersionKey; value: FormatVersionValue.
+    FormatVersion = 0x00,
     // Key: CatalogKey; value: CatalogValue.
     Catalog = 0x01,
     // Key: ReadyWorkKey; value: Target.
@@ -25,6 +27,7 @@ pub(crate) enum GlobalRecordType {
     WorkerAssignment = 0x03,
 }
 
+// Persisted key discriminants: append-only; never renumber or reuse removed values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum TableRecordType {
@@ -50,7 +53,7 @@ pub(crate) enum TableRecordType {
     WalDeletion = 0x0a,
     // Key: TableKey::wal_cleanup_receipt(attempt_id: Uuid); value: WalCleanupReceipt.
     WalCleanupReceipt = 0x0b,
-    // Key: TableKey::receipt_prune_cursor(kind); value: raw receipt key suffix.
+    // Key: TableKey::receipt_prune_cursor(kind); value: ReceiptPruneCursorValue.
     ReceiptPruneCursor = 0x0c,
     // Key: TableKey::task_failure(kind); value: PersistedTaskFailure.
     TaskFailure = 0x0d,
@@ -60,6 +63,8 @@ pub(crate) struct Scan {
     pub prefix: Bytes,
     pub suffix: (Bound<Bytes>, Bound<Bytes>),
 }
+
+pub(crate) struct FormatVersionKey;
 
 pub(crate) struct CatalogKey<'a> {
     pub id: &'a CatalogId,
@@ -78,6 +83,12 @@ pub(crate) struct ReadyWorkKey<'a> {
 
 pub(crate) struct WorkerAssignmentKey {
     pub worker_id: Uuid,
+}
+
+impl FormatVersionKey {
+    pub fn encode() -> Bytes {
+        GlobalRecordType::FormatVersion.prefix().freeze()
+    }
 }
 
 impl CatalogKey<'_> {
@@ -192,7 +203,6 @@ impl<'a> TableKey<'a> {
 
     fn buffer(&self, kind: TableRecordType) -> BytesMut {
         let mut bytes = self.prefix();
-        bytes.put_u8(KEY_VERSION);
         bytes.put_u8(kind as u8);
         bytes
     }
@@ -256,7 +266,7 @@ impl WorkerAssignmentKey {
 
 impl GlobalRecordType {
     fn prefix(self) -> BytesMut {
-        BytesMut::from([KEY_VERSION, GLOBAL_SCOPE, self as u8].as_slice())
+        BytesMut::from([GLOBAL_SCOPE, self as u8].as_slice())
     }
 }
 
@@ -270,7 +280,8 @@ mod tests {
         let other_catalog = CatalogId::from(Uuid::from_u128(2));
         let key = CatalogKey { id: &catalog }.encode();
 
-        insta::assert_snapshot!(hex::encode(&key), @"01000100000000000000000000000000000001");
+        insta::assert_snapshot!(hex::encode(FormatVersionKey::encode()), @"0000");
+        insta::assert_snapshot!(hex::encode(&key), @"000100000000000000000000000000000001");
 
         let table = TableKey {
             catalog_id: &catalog,
@@ -328,7 +339,7 @@ mod tests {
         let scan = table.records();
 
         insta::assert_snapshot!(hex::encode(&scan.prefix), @"010000000000000000000000000000000111111111111111111111111111111111");
-        insta::assert_snapshot!(hex::encode(table.wal_batch(257)), @"01000000000000000000000000000000011111111111111111111111111111111101020000000000000101");
+        insta::assert_snapshot!(hex::encode(table.wal_batch(257)), @"010000000000000000000000000000000111111111111111111111111111111111020000000000000101");
 
         let range = absolute_range(scan);
         let keys = [
@@ -350,51 +361,6 @@ mod tests {
             assert!(!absolute_range(other_catalog.records()).contains(key));
         }
 
-        let version_offset = table.records().prefix.len();
-        let versions_in_range: Vec<_> = [0x00, 0x01, 0x02, 0xff]
-            .into_iter()
-            .map(|version| {
-                let mut key = table.wal_batch(257).to_vec();
-                key[version_offset] = version;
-                let key = Bytes::from(key);
-                (
-                    version,
-                    range.contains(&key),
-                    absolute_range(neighbor.records()).contains(&key),
-                    absolute_range(other_catalog.records()).contains(&key),
-                )
-            })
-            .collect();
-
-        insta::assert_debug_snapshot!(versions_in_range, @r"
-        [
-            (
-                0,
-                true,
-                false,
-                false,
-            ),
-            (
-                1,
-                true,
-                false,
-                false,
-            ),
-            (
-                2,
-                true,
-                false,
-                false,
-            ),
-            (
-                255,
-                true,
-                false,
-                false,
-            ),
-        ]
-        ");
-
         let target = Target {
             catalog_id: catalog.clone(),
             table_uuid: table.table_uuid,
@@ -410,6 +376,7 @@ mod tests {
         }
         .encode();
 
+        assert!(!range.contains(&FormatVersionKey::encode()));
         assert!(!range.contains(&CatalogKey { id: &catalog }.encode()));
         assert!(!range.contains(&ready_key));
         assert!(!range.contains(&worker_key));
@@ -417,6 +384,7 @@ mod tests {
         let ready_range = absolute_range(ReadyWorkKey::scan());
 
         assert!(ready_range.contains(&ready_key));
+        assert!(!ready_range.contains(&FormatVersionKey::encode()));
         assert!(!ready_range.contains(&worker_key));
 
         for key in &keys {

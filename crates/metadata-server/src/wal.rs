@@ -20,11 +20,12 @@ pub(crate) async fn action(
     let id = CatalogId::new(id)?;
 
     match request {
-        WalRequest::Commit { batch } => {
+        WalRequest::Commit { table_ident, batch } => {
             metadata
                 .wal_append(
                     &id,
                     table_uuid,
+                    &table_ident,
                     batch.schema_id,
                     &batch.location,
                     batch.timestamp,

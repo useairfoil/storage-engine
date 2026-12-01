@@ -14,6 +14,9 @@ use std::{sync::Arc, time::Duration};
 pub use catalog::{
     CatalogConfig, CatalogConfigUpdate, CatalogId, RestCatalogConfig, RestCatalogUpdate,
 };
+#[cfg(feature = "test-util")]
+pub use encoding::testing;
+use encoding::{FormatVersionKey, FormatVersionValue, decode, encode};
 pub use files::{VersionedDataFile, VersionedDeletionVector};
 use object_store::{ObjectStore, path::Path};
 pub use reconciliation::{
@@ -23,7 +26,7 @@ pub use reconciliation::{
 use se_common::clock::SystemClock;
 use se_secret_store::SecretStore;
 use slatedb::{
-    Db,
+    Db, IsolationLevel,
     config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings},
 };
 pub use status::{
@@ -31,7 +34,7 @@ pub use status::{
     TableStatus, TableTaskFailure, TableTaskState, TableTaskStatus, TableWalGcStatus,
     TableWalStatus,
 };
-pub use table::TableDebugState;
+pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
     CHECKPOINT_INTERVAL_PROPERTY, DataFileMetadata, DeletionVectorMetadata,
     DeletionVectorReplacement, IndexDelta, MaterializationInput, MaterializationResult, Scheduled,
@@ -40,6 +43,8 @@ pub use tasks::{
 };
 use tracing::instrument;
 pub use wal::{BatchDescriptor, BatchMetadata};
+
+pub const FORMAT_VERSION: u32 = 1;
 
 #[derive(Clone)]
 pub struct Metadata {
@@ -73,6 +78,21 @@ pub enum Error {
 
     #[error("table is being deleted: {0}")]
     TableDeleting(uuid::Uuid),
+
+    #[error("table is halted: {0}")]
+    TableHalted(uuid::Uuid),
+
+    #[error("loaded table UUID {actual} does not match tracked table UUID {expected}")]
+    TableUuidMismatch {
+        expected: uuid::Uuid,
+        actual: uuid::Uuid,
+    },
+
+    #[error("table identifier {actual} does not match tracked table {expected}")]
+    TableIdentMismatch {
+        expected: iceberg::TableIdent,
+        actual: iceberg::TableIdent,
+    },
 
     #[error(
         "invalid airfoil.checkpoint.interval-sec: {0:?}; expected whole seconds between 0 and 900 inclusive"
@@ -120,6 +140,15 @@ pub enum Error {
     #[error("invalid metadata encoding: {0}")]
     InvalidEncoding(&'static str),
 
+    #[error("protobuf decoding error: {0}")]
+    ProtobufDecode(#[from] prost::DecodeError),
+
+    #[error("unsupported metadata format version {found}; expected {supported}")]
+    UnsupportedFormatVersion { found: u32, supported: u32 },
+
+    #[error("metadata database is not empty and is missing a format version")]
+    MissingFormatVersion,
+
     #[error("Iceberg commit encoding error: {0}")]
     PreparedCommitEncoding(serde_json::Error),
 }
@@ -152,21 +181,26 @@ impl Metadata {
             .build()
             .await?;
 
-        Ok(Self::from_db(db, secret_store, clock))
+        Self::from_db(db, secret_store, clock).await
     }
 
-    /// Takes ownership of a pre-built database, preserving its configuration and data.
+    /// Takes ownership of a pre-built database after verifying or initializing its format version.
     #[instrument(name = "metadata.from_db", skip_all)]
-    pub fn from_db(
+    pub async fn from_db(
         db: Db,
         secret_store: Arc<dyn SecretStore>,
         clock: Arc<dyn SystemClock>,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        if let Err(err) = ensure_format_version(&db).await {
+            let _ = db.close().await;
+            return Err(err);
+        }
+
+        Ok(Self {
             db,
             secret_store,
             clock,
-        }
+        })
     }
 
     /// Returns the store used for secrets such as catalog configuration.
@@ -181,4 +215,34 @@ impl Metadata {
 
         Ok(())
     }
+}
+
+async fn ensure_format_version(db: &Db) -> Result<()> {
+    let tx = db.begin(IsolationLevel::SerializableSnapshot).await?;
+    let key = FormatVersionKey::encode();
+
+    if let Some(bytes) = tx.get(&key).await? {
+        let stored: FormatVersionValue = decode(&bytes)?;
+        if stored.version != FORMAT_VERSION {
+            return Err(Error::UnsupportedFormatVersion {
+                found: stored.version,
+                supported: FORMAT_VERSION,
+            });
+        }
+        return Ok(());
+    }
+
+    if tx.scan(..).await?.next().await?.is_some() {
+        return Err(Error::MissingFormatVersion);
+    }
+
+    tx.put(
+        key,
+        encode(&FormatVersionValue {
+            version: FORMAT_VERSION,
+        })?,
+    )?;
+    tx.commit().await?;
+
+    Ok(())
 }
