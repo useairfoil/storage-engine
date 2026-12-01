@@ -277,7 +277,12 @@ impl WalTargetArgs {
 
         debug!(table.ident = %self.table, table.uuid = %table_uuid, "loaded table metadata");
 
-        Ok(WalClient::new(metadata, catalog_id, table_uuid))
+        Ok(WalClient::new(
+            metadata,
+            catalog_id,
+            table_uuid,
+            self.table.clone(),
+        ))
     }
 }
 

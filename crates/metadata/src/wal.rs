@@ -1,5 +1,6 @@
 use bytesize::ByteSize;
 use chrono::{DateTime, Utc};
+use iceberg::TableIdent;
 use serde::{Deserialize, Serialize};
 use slatedb::{ErrorKind, IsolationLevel};
 use tracing::{info, instrument};
@@ -70,14 +71,17 @@ impl Metadata {
         fields(
             catalog.id = %catalog_id,
             table.uuid = %table_uuid,
+            table.ident = %table_ident,
             args.schema_id = schema_id,
             args.wal_size_bytes = wal_size_bytes,
         )
     )]
+    #[allow(clippy::too_many_arguments)]
     pub async fn wal_append(
         &self,
         catalog_id: &CatalogId,
         table_uuid: Uuid,
+        table_ident: &TableIdent,
         schema_id: i32,
         location: &str,
         timestamp: DateTime<Utc>,
@@ -86,6 +90,7 @@ impl Metadata {
         info!(
             catalog.id = %catalog_id,
             table.uuid = %table_uuid,
+            table.ident = %table_ident,
             args.schema_id = schema_id,
             args.wal_size = %ByteSize::b(wal_size_bytes),
             "appending wal batch"
@@ -126,6 +131,15 @@ impl Metadata {
                 .ok_or(Error::TableNotResolved(table_uuid))?;
             if work.deletion.is_some() {
                 return Err(Error::TableDeleting(table_uuid));
+            }
+            if work.halted {
+                return Err(Error::TableHalted(table_uuid));
+            }
+            if work.table_ident != *table_ident {
+                return Err(Error::TableIdentMismatch {
+                    expected: work.table_ident,
+                    actual: table_ident.clone(),
+                });
             }
             if let Some((key, value)) = work.enqueue(catalog_id, table_uuid, self.clock.now())? {
                 tx.put(key, value)?;

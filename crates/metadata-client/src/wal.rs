@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use iceberg::TableIdent;
 pub use se_wal::WalRequest;
 use se_wal::{BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, Error, Result};
 use uuid::Uuid;
@@ -12,15 +13,22 @@ pub struct WalClient {
     metadata: Arc<dyn MetadataClient>,
     catalog_id: CatalogId,
     table_uuid: Uuid,
+    table_ident: TableIdent,
 }
 
 impl WalClient {
-    /// Scopes a metadata client to a catalog and table UUID for WAL operations.
-    pub fn new(metadata: Arc<dyn MetadataClient>, catalog_id: CatalogId, table_uuid: Uuid) -> Self {
+    /// Scopes a metadata client to a catalog, table UUID, and table identifier for WAL operations.
+    pub fn new(
+        metadata: Arc<dyn MetadataClient>,
+        catalog_id: CatalogId,
+        table_uuid: Uuid,
+        table_ident: TableIdent,
+    ) -> Self {
         Self {
             metadata,
             catalog_id,
             table_uuid,
+            table_ident,
         }
     }
 }
@@ -29,7 +37,7 @@ impl WalClient {
 impl BatchCommit for WalClient {
     async fn commit(&self, batch: BatchMetadata) -> Result<()> {
         self.metadata
-            .wal_append(&self.catalog_id, self.table_uuid, batch)
+            .wal_append(&self.catalog_id, self.table_uuid, &self.table_ident, batch)
             .await
     }
 }

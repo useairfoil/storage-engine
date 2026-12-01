@@ -2,6 +2,7 @@ mod common;
 
 use chrono::DateTime;
 use common::TestEnvironment;
+use iceberg::TableIdent;
 use se_metadata::{CatalogId, Task};
 use uuid::Uuid;
 
@@ -18,15 +19,24 @@ async fn concurrent_wal_appends_assign_contiguous_sequences_and_preserve_metadat
     let table = Uuid::from_bytes([17; 16]);
     let timestamp = DateTime::from_timestamp(-2, 16_909_060).ok_or("invalid time")?;
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
 
     futures::future::try_join_all((0..16).map(|i| {
         let metadata = &metadata;
         let catalog = &catalog;
+        let ident = &ident;
 
         async move {
             metadata
-                .wal_append(catalog, table, -17, &format!("wal/{i}"), timestamp, 1234)
+                .wal_append(
+                    catalog,
+                    table,
+                    ident,
+                    -17,
+                    &format!("wal/{i}"),
+                    timestamp,
+                    1234,
+                )
                 .await
         }
     }))
@@ -84,7 +94,7 @@ async fn concurrent_wal_appends_assign_contiguous_sequences_and_preserve_metadat
     insta::assert_debug_snapshot!(epoch_before, @"1");
 
     metadata
-        .wal_append(&catalog, table, 5, "new/\0\x01é", timestamp, 5678)
+        .wal_append(&catalog, table, &ident, 5, "new/\0\x01é", timestamp, 5678)
         .await?;
 
     let debug = metadata.debug_table(&catalog, table).await?;
@@ -132,17 +142,26 @@ async fn wal_appends_are_isolated_across_catalogs_and_tables()
     let table = Uuid::from_bytes([17; 16]);
     let other_table = Uuid::from_bytes([18; 16]);
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
-    common::resolve(&metadata, &server, &other_catalog, table).await?;
-    common::resolve(&metadata, &server, &catalog, other_table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
+    let other_catalog_ident = common::resolve(&metadata, &server, &other_catalog, table).await?;
+    let other_ident = common::resolve(&metadata, &server, &catalog, other_table).await?;
 
     metadata
-        .wal_append(&catalog, table, 1, "primary", DateTime::UNIX_EPOCH, 10)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "primary",
+            DateTime::UNIX_EPOCH,
+            10,
+        )
         .await?;
     metadata
         .wal_append(
             &other_catalog,
             table,
+            &other_catalog_ident,
             2,
             "other-catalog",
             DateTime::UNIX_EPOCH,
@@ -153,6 +172,7 @@ async fn wal_appends_are_isolated_across_catalogs_and_tables()
         .wal_append(
             &catalog,
             other_table,
+            &other_ident,
             3,
             "other-table",
             DateTime::UNIX_EPOCH,
@@ -219,9 +239,10 @@ async fn wal_append_rejects_unresolved_table() -> Result<(), Box<dyn std::error:
 
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(99);
+    let ident = common::table_ident(table);
 
     let error = metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 0)
+        .wal_append(&catalog, table, &ident, 1, "wal/0", DateTime::UNIX_EPOCH, 0)
         .await
         .unwrap_err();
     insta::assert_snapshot!(
@@ -253,7 +274,7 @@ async fn wal_append_rejects_corrupted_or_exhausted_wal_state()
     ]
     .concat();
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
 
     let mut errors = Vec::new();
     for raw_state in [
@@ -262,7 +283,15 @@ async fn wal_append_rejects_corrupted_or_exhausted_wal_state()
     ] {
         db.put(&state_key, raw_state).await?;
         let error = metadata
-            .wal_append(&catalog, table, 9, "rejected", DateTime::UNIX_EPOCH, 0)
+            .wal_append(
+                &catalog,
+                table,
+                &ident,
+                9,
+                "rejected",
+                DateTime::UNIX_EPOCH,
+                0,
+            )
             .await
             .unwrap_err();
         errors.push(error.to_string());
@@ -298,7 +327,7 @@ async fn wal_read_after_paginates_and_handles_boundary_inputs()
     // Unresolved and empty tables return no batches rather than an error.
     insta::assert_debug_snapshot!(metadata.wal_read_after(&catalog, table, None, 10).await?, @"[]");
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
     insta::assert_debug_snapshot!(metadata.wal_read_after(&catalog, table, None, 10).await?, @"[]");
 
     for i in 0..5 {
@@ -306,6 +335,7 @@ async fn wal_read_after_paginates_and_handles_boundary_inputs()
             .wal_append(
                 &catalog,
                 table,
+                &ident,
                 1,
                 &format!("wal/{i}"),
                 DateTime::UNIX_EPOCH,
@@ -352,15 +382,31 @@ async fn wal_append_rejects_deleting_table() -> Result<(), Box<dyn std::error::E
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(99);
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
     metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 10)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            10,
+        )
         .await?;
 
     metadata.delete_table(&catalog, table).await?;
 
     let error = metadata
-        .wal_append(&catalog, table, 1, "wal/1", DateTime::UNIX_EPOCH, 20)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/1",
+            DateTime::UNIX_EPOCH,
+            20,
+        )
         .await
         .unwrap_err();
     insta::assert_snapshot!(
@@ -372,6 +418,45 @@ async fn wal_append_rejects_deleting_table() -> Result<(), Box<dyn std::error::E
     insta::assert_compact_debug_snapshot!(
         remaining.iter().map(|batch| batch.sequence).collect::<Vec<_>>(),
         @"[0]"
+    );
+
+    metadata.close().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn wal_append_rejects_mismatched_table_ident() -> Result<(), Box<dyn std::error::Error>> {
+    let TestEnvironment {
+        metadata, server, ..
+    } = TestEnvironment::new().await?;
+    let catalog = CatalogId::from(Uuid::from_u128(1));
+    let table = Uuid::from_u128(99);
+
+    common::resolve(&metadata, &server, &catalog, table).await?;
+
+    let stale = TableIdent::from_strs(["test", "stale"])?;
+    let error = metadata
+        .wal_append(
+            &catalog,
+            table,
+            &stale,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            10,
+        )
+        .await
+        .unwrap_err();
+    insta::assert_snapshot!(
+        error,
+        @"table identifier test.stale does not match tracked table test.00000000-0000-0000-0000-000000000063"
+    );
+    assert!(
+        metadata
+            .wal_read_after(&catalog, table, None, 10)
+            .await?
+            .is_empty()
     );
 
     metadata.close().await?;
@@ -394,11 +479,19 @@ async fn wal_cleanup_drains_materialized_batches_reschedules_and_is_idempotent()
     let reconciler = Uuid::from_u128(2);
     let cleaner = Uuid::from_u128(3);
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
 
     for (schema, location) in [(1, "wal/0"), (1, "wal/1"), (2, "wal/2")] {
         metadata
-            .wal_append(&catalog, table, schema, location, DateTime::UNIX_EPOCH, 10)
+            .wal_append(
+                &catalog,
+                table,
+                &ident,
+                schema,
+                location,
+                DateTime::UNIX_EPOCH,
+                10,
+            )
             .await?;
     }
 
@@ -528,9 +621,17 @@ async fn wal_cleanup_fences_expired_and_wrong_kind_tokens() -> Result<(), Box<dy
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(42);
 
-    common::resolve(&metadata, &server, &catalog, table).await?;
+    let ident = common::resolve(&metadata, &server, &catalog, table).await?;
     metadata
-        .wal_append(&catalog, table, 1, "wal/0", DateTime::UNIX_EPOCH, 10)
+        .wal_append(
+            &catalog,
+            table,
+            &ident,
+            1,
+            "wal/0",
+            DateTime::UNIX_EPOCH,
+            10,
+        )
         .await?;
 
     clock.set(16_000);

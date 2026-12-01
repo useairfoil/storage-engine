@@ -35,6 +35,7 @@ use crate::{
 };
 
 /// Prepares last-write-wins rows and cumulative deletion vectors without advancing the index.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     table: &Table,
     wal: Arc<dyn BatchRead>,
@@ -142,6 +143,7 @@ fn deduplicate_wal_batches(
 
 /// Maps keys to new physical row locations and collects the old positions they replace.
 #[instrument(skip_all)]
+#[allow(clippy::type_complexity)]
 async fn build_row_updates_and_deletions(
     data_files: &[DataFileMetadata],
     ordered_batches: &[RecordBatch],

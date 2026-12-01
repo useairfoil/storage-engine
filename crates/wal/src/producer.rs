@@ -97,6 +97,7 @@ struct BatchWriterTask {
 
 impl Producer {
     /// Creates a WAL producer for batches sharing the supplied Arrow schema.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         options: ProducerOptions,
         catalog_id: CatalogId,

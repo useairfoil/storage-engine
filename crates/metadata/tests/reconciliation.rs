@@ -874,6 +874,7 @@ impl ReconciliationFixture {
             .wal_append(
                 &self.catalog,
                 self.table.metadata().uuid(),
+                self.table.identifier(),
                 0,
                 "wal",
                 DateTime::UNIX_EPOCH,

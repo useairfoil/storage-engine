@@ -72,6 +72,7 @@ Values do not participate in key ordering and use little-endian integers.
 
 | Type                             | Encoding                                                         |
 | -------------------------------- | ---------------------------------------------------------------- |
+| `bool`                           | `0x00` for `false`; `0x01` for `true`                            |
 | `u8`, `u32`, `i32`, `u64`, `i64` | Fixed-width little-endian integer                                |
 | `UUID`, `Ulid`, `CatalogId`      | Raw 16 bytes, not a textual identifier                           |
 | `String`                         | Byte length as u32, followed by UTF-8 bytes                      |

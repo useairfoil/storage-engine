@@ -14,7 +14,7 @@ use se_common::{
 };
 use se_iceberg::storage::ObjectStoreStorageFactory;
 use se_ingestion::Ingestor;
-use se_metadata::{CatalogConfig, CatalogId, Metadata};
+use se_metadata::{CatalogConfig, CatalogId, Metadata, TableLifecycle, TableStatus};
 use se_metadata_client::{HttpMetadataClient, MetadataClient};
 use se_secret_store::memory::InMemorySecretStore;
 use se_worker::Worker;
@@ -280,6 +280,32 @@ impl TestEnvironment {
                     && state.wal.is_empty()
                 {
                     return Ok(());
+                }
+                self.clock.sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            result = wait => result,
+            _ = self.clock.sleep(PUBLICATION_TIMEOUT) => {
+                let state = self.metadata.debug_table(&self.catalog_id, table.metadata().uuid()).await?;
+                Err(Error::PublicationTimeout(serde_json::to_string_pretty(&state)?))
+            }
+        }
+    }
+
+    /// Waits for the table to enter the halted lifecycle state.
+    pub async fn wait_for_halted(&self, table: &Table) -> Result<TableStatus> {
+        let wait = async {
+            loop {
+                if self.worker.is_finished() {
+                    return Err(Error::WorkerStopped);
+                }
+                let status = self
+                    .metadata
+                    .table_status(&self.catalog_id, table.metadata().uuid())
+                    .await?;
+                if status.lifecycle == TableLifecycle::Halted {
+                    return Ok(status);
                 }
                 self.clock.sleep(Duration::from_millis(100)).await;
             }

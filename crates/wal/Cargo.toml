@@ -13,6 +13,7 @@ arrow-array.workspace = true
 arrow-ipc = { workspace = true, features = ["zstd"] }
 arrow-schema.workspace = true
 async-trait.workspace = true
+iceberg.workspace = true
 object_store.workspace = true
 se-common.workspace = true
 se-metadata.workspace = true

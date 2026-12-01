@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use iceberg::{TableIdent, spec::TableMetadata};
 use se_iceberg::storage::ObjectStoreStorageFactory;
-use serde::Serialize;
-use slatedb::{ErrorKind, IsolationLevel};
+use serde::{Deserialize, Serialize};
+use slatedb::{DbTransaction, ErrorKind, IsolationLevel};
 use tracing::{info, instrument};
 use uuid::Uuid;
 
@@ -13,8 +13,14 @@ use crate::{
     encoding::{
         ReadyWorkKey, TableKey, TableRecordType, WalStateValue, WorkerAssignmentKey, decode, encode,
     },
-    tasks::{self, Scheduled, TableWork, Target, TaskKind},
+    tasks::{self, PersistedTaskFailure, Scheduled, TableWork, Target, TaskKind},
 };
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePatch {
+    pub table_ident: TableIdent,
+}
 
 #[derive(Serialize)]
 pub struct TableDebugState {
@@ -42,34 +48,17 @@ impl Metadata {
     ) -> Result<TableMetadata> {
         info!(catalog.id = %catalog_id, table.ident = %table, "resolving table");
 
-        let config = self
-            .get_catalog(catalog_id)
-            .await?
-            .ok_or_else(|| Error::CatalogNotFound(catalog_id.clone()))?;
-        let catalog = config
-            .to_catalog(catalog_id, Arc::new(ObjectStoreStorageFactory))
-            .await?;
-        let metadata = catalog.load_table(table).await?.metadata().clone();
-        let checkpoint_interval_sec = metadata
-            .properties()
-            .get(tasks::CHECKPOINT_INTERVAL_PROPERTY)
-            .map(|value| {
-                value
-                    .parse::<u64>()
-                    .ok()
-                    .filter(|seconds| *seconds <= 900)
-                    .ok_or_else(|| Error::InvalidCheckpointInterval(value.clone()))
-            })
-            .transpose()?
-            .unwrap_or(tasks::DEFAULT_CHECKPOINT_INTERVAL_SEC);
-        let key = TableKey {
+        let metadata = self.load_catalog_table(catalog_id, table).await?;
+        let checkpoint_interval_sec = parse_checkpoint_interval(&metadata)?;
+        let table_key = TableKey {
             catalog_id,
             table_uuid: metadata.uuid(),
-        }
-        .record(TableRecordType::TableWork);
+        };
+        let key = table_key.record(TableRecordType::TableWork);
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
             let mut work: TableWork = tx
                 .get(&key)
                 .await?
@@ -79,9 +68,17 @@ impl Metadata {
             if work.deletion.is_some() {
                 return Err(Error::TableDeleting(metadata.uuid()));
             }
-            work.table_ident = table.clone();
+            if work.halted {
+                if !can_unhalt_on_lookup(&tx, &table_key).await? {
+                    return Err(Error::TableHalted(metadata.uuid()));
+                }
+
+                unhalt_table(&tx, &table_key, &mut work, now).await?;
+            }
+            work.rebind_ident(&tx, catalog_id, metadata.uuid(), table, now)
+                .await?;
             work.checkpoint_interval_sec = checkpoint_interval_sec;
-            work.checkpoint_eligible_at(self.clock.now())?;
+            work.checkpoint_eligible_at(now)?;
             tx.put(key.clone(), encode(&work)?)?;
 
             match tx.commit().await {
@@ -91,6 +88,112 @@ impl Metadata {
                     }
 
                     return Ok(metadata);
+                }
+                Err(error) if error.kind() == ErrorKind::Transaction => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Updates a tracked table's Airfoil metadata binding after verifying it against the catalog.
+    #[instrument(name = "metadata.update_table", skip_all, fields(catalog.id = %catalog_id, table.uuid = %table_uuid, table.ident = %patch.table_ident))]
+    pub async fn update_table(
+        &self,
+        catalog_id: &CatalogId,
+        table_uuid: Uuid,
+        patch: TablePatch,
+    ) -> Result<()> {
+        info!(catalog.id = %catalog_id, table.uuid = %table_uuid, table.ident = %patch.table_ident, "updating table");
+
+        let metadata = self
+            .load_catalog_table(catalog_id, &patch.table_ident)
+            .await?;
+        if metadata.uuid() != table_uuid {
+            return Err(Error::TableUuidMismatch {
+                expected: table_uuid,
+                actual: metadata.uuid(),
+            });
+        }
+
+        let checkpoint_interval_sec = parse_checkpoint_interval(&metadata)?;
+        let table_key = TableKey {
+            catalog_id,
+            table_uuid,
+        };
+        let key = table_key.record(TableRecordType::TableWork);
+
+        loop {
+            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
+            let mut work: TableWork = decode(
+                &tx.get(&key)
+                    .await?
+                    .ok_or(Error::TableNotResolved(table_uuid))?,
+            )?;
+
+            if work.deletion.is_some() {
+                return Err(Error::TableDeleting(table_uuid));
+            }
+
+            work.rebind_ident(&tx, catalog_id, table_uuid, &patch.table_ident, now)
+                .await?;
+            work.checkpoint_interval_sec = checkpoint_interval_sec;
+            work.checkpoint_eligible_at(now)?;
+
+            if work.halted && can_unhalt_on_lookup(&tx, &table_key).await? {
+                unhalt_table(&tx, &table_key, &mut work, now).await?;
+            }
+
+            tx.put(key.clone(), encode(&work)?)?;
+
+            match tx.commit().await {
+                Ok(handle) => {
+                    if let Some(handle) = handle {
+                        handle.await_durable().await?;
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == ErrorKind::Transaction => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    /// Resumes a halted table, clearing ingestion task failures and re-enqueuing pending work.
+    pub async fn resume_table(&self, catalog_id: &CatalogId, table_uuid: Uuid) -> Result<()> {
+        info!(catalog.id = %catalog_id, table.uuid = %table_uuid, "resuming table");
+
+        let table = TableKey {
+            catalog_id,
+            table_uuid,
+        };
+        let key = table.record(TableRecordType::TableWork);
+
+        loop {
+            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let mut work: TableWork = decode(
+                &tx.get(&key)
+                    .await?
+                    .ok_or(Error::TableNotResolved(table_uuid))?,
+            )?;
+
+            if work.deletion.is_some() {
+                return Err(Error::TableDeleting(table_uuid));
+            }
+            if !work.halted {
+                self.db.flush().await?;
+                return Ok(());
+            }
+
+            unhalt_table(&tx, &table, &mut work, self.clock.now()).await?;
+            tx.put(key.clone(), encode(&work)?)?;
+
+            match tx.commit().await {
+                Ok(handle) => {
+                    if let Some(handle) = handle {
+                        handle.await_durable().await?;
+                    }
+                    return Ok(());
                 }
                 Err(error) if error.kind() == ErrorKind::Transaction => continue,
                 Err(error) => return Err(error.into()),
@@ -166,6 +269,7 @@ impl Metadata {
                 }
             }
 
+            work.halted = false;
             work.reconciliation_plan = None;
             work.deletion = Some(Scheduled {
                 eligible_at,
@@ -339,4 +443,82 @@ impl Metadata {
                 .transpose()?,
         })
     }
+
+    async fn load_catalog_table(
+        &self,
+        catalog_id: &CatalogId,
+        table: &TableIdent,
+    ) -> Result<TableMetadata> {
+        let config = self
+            .get_catalog(catalog_id)
+            .await?
+            .ok_or_else(|| Error::CatalogNotFound(catalog_id.clone()))?;
+        let catalog = config
+            .to_catalog(catalog_id, Arc::new(ObjectStoreStorageFactory))
+            .await?;
+
+        Ok(catalog.load_table(table).await?.metadata().clone())
+    }
+}
+
+fn parse_checkpoint_interval(metadata: &TableMetadata) -> Result<u64> {
+    Ok(metadata
+        .properties()
+        .get(tasks::CHECKPOINT_INTERVAL_PROPERTY)
+        .map(|value| {
+            value
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| *seconds <= 900)
+                .ok_or_else(|| Error::InvalidCheckpointInterval(value.clone()))
+        })
+        .transpose()?
+        .unwrap_or(tasks::DEFAULT_CHECKPOINT_INTERVAL_SEC))
+}
+
+async fn can_unhalt_on_lookup(tx: &DbTransaction, table: &TableKey<'_>) -> Result<bool> {
+    let mut has_lookup_failure = false;
+
+    for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
+        if let Some(bytes) = tx.get(&table.task_failure(kind)).await? {
+            let failure: PersistedTaskFailure = decode(&bytes)?;
+            if failure.code.is_non_transient() {
+                if failure.code.is_resolved_by_table_lookup() {
+                    has_lookup_failure = true;
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+
+    Ok(has_lookup_failure)
+}
+
+async fn unhalt_table(
+    tx: &DbTransaction,
+    table: &TableKey<'_>,
+    work: &mut TableWork,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<()> {
+    work.halted = false;
+
+    for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
+        tx.delete(table.task_failure(kind))?;
+    }
+
+    let wal_state: WalStateValue = tx
+        .get(table.record(TableRecordType::WalState))
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+
+    work.enqueue_pending_after_resume(
+        tx,
+        table.catalog_id,
+        table.table_uuid,
+        wal_state.next_sequence,
+        now,
+    )
 }

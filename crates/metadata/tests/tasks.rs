@@ -1470,8 +1470,17 @@ async fn append_wal(
     schema_id: i32,
     location: &str,
 ) -> Result<(), Error> {
+    let ident = common::table_ident(table);
     metadata
-        .wal_append(catalog, table, schema_id, location, DateTime::UNIX_EPOCH, 0)
+        .wal_append(
+            catalog,
+            table,
+            &ident,
+            schema_id,
+            location,
+            DateTime::UNIX_EPOCH,
+            0,
+        )
         .await
 }
 

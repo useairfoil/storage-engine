@@ -23,6 +23,12 @@ pub struct TestEnvironment {
     pub metadata: Metadata,
 }
 
+/// Returns the default test table identifier for a UUID.
+pub fn table_ident(uuid: Uuid) -> TableIdent {
+    // PANIC: Fixed namespace and UUID string form a valid Iceberg table identifier.
+    TableIdent::from_strs(["test", &uuid.to_string()]).expect("valid test table ident")
+}
+
 /// Resolves a test table through the provided mock Iceberg REST catalog.
 pub async fn resolve(
     metadata: &Metadata,

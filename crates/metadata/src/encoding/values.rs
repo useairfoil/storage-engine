@@ -109,6 +109,7 @@ record!(BatchMetadata {
 });
 record!(TableWork {
     table_ident,
+    halted,
     deletion,
     checkpoint_interval_sec,
     materialized_next,
@@ -211,6 +212,20 @@ record!(PersistedTaskFailure {
     failed_at,
     consecutive_failures,
 });
+
+impl Value for bool {
+    fn encode_into(&self, bytes: &mut BytesMut) -> Result<()> {
+        u8::from(*self).encode_into(bytes)
+    }
+
+    fn decode_from(bytes: &mut &[u8]) -> Result<Self> {
+        match u8::decode_from(bytes)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::InvalidEncoding("invalid bool")),
+        }
+    }
+}
 
 impl Value for String {
     fn encode_into(&self, bytes: &mut BytesMut) -> Result<()> {
@@ -741,6 +756,7 @@ mod tests {
 
             let work = TableWork {
                 table_ident: token.table_ident.clone(),
+                halted: true,
                 deletion: Some(Scheduled {
                     eligible_at: time,
                     assignment: None,
@@ -868,6 +884,11 @@ mod tests {
             &[1],
         ]
         .concat();
+
+        assert!(matches!(
+            decode::<bool>(&[2]),
+            Err(Error::InvalidEncoding(_))
+        ));
 
         assert!(matches!(
             decode::<Option<u64>>(&[2]),

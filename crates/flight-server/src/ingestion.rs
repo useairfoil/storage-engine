@@ -292,6 +292,7 @@ fn write_status(error: WriteError) -> Status {
     match error {
         WriteError::InvalidSchema => Status::invalid_argument(error.to_string()),
         WriteError::EmptyBatch => Status::invalid_argument(error.to_string()),
+        WriteError::Fenced => Status::failed_precondition(error.to_string()),
         WriteError::Write | WriteError::Flush => Status::internal(error.to_string()),
         _ => Status::internal("failed to write record batch"),
     }
@@ -300,6 +301,9 @@ fn write_status(error: WriteError) -> Status {
 fn ingestion_status(error: IngestionError) -> Status {
     match error {
         IngestionError::TableNotFound(_) => Status::not_found("table not found"),
+        IngestionError::TableUnavailable(_) => {
+            Status::failed_precondition("table is not accepting writes")
+        }
         _ => Status::internal("failed to create table ingestor"),
     }
 }

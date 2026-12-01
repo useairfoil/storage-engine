@@ -31,7 +31,7 @@ pub use status::{
     TableStatus, TableTaskFailure, TableTaskState, TableTaskStatus, TableWalGcStatus,
     TableWalStatus,
 };
-pub use table::TableDebugState;
+pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
     CHECKPOINT_INTERVAL_PROPERTY, DataFileMetadata, DeletionVectorMetadata,
     DeletionVectorReplacement, IndexDelta, MaterializationInput, MaterializationResult, Scheduled,
@@ -73,6 +73,21 @@ pub enum Error {
 
     #[error("table is being deleted: {0}")]
     TableDeleting(uuid::Uuid),
+
+    #[error("table is halted: {0}")]
+    TableHalted(uuid::Uuid),
+
+    #[error("loaded table UUID {actual} does not match tracked table UUID {expected}")]
+    TableUuidMismatch {
+        expected: uuid::Uuid,
+        actual: uuid::Uuid,
+    },
+
+    #[error("table identifier {actual} does not match tracked table {expected}")]
+    TableIdentMismatch {
+        expected: iceberg::TableIdent,
+        actual: iceberg::TableIdent,
+    },
 
     #[error(
         "invalid airfoil.checkpoint.interval-sec: {0:?}; expected whole seconds between 0 and 900 inclusive"

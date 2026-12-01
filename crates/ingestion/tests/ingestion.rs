@@ -1,8 +1,13 @@
 mod common;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use common::{TestContext, TestMetadata, batch, catalog, namespace};
+use common::{TableResolution, TestContext, TestMetadata, batch, catalog, namespace};
+use futures::TryStreamExt;
+use iceberg::spec::{
+    FormatVersion, NestedField, PartitionSpec, PrimitiveType, Schema, SortOrder,
+    TableMetadataBuilder, Type,
+};
 use se_common::{clock::SystemClock, rand::SeRand};
 use se_ingestion::Ingestor;
 use se_metadata::CatalogId;
@@ -172,4 +177,109 @@ async fn should_wait_for_commit_and_propagate_commit_failure() {
     insta::assert_compact_debug_snapshot!(closed.unwrap_err(), @r#"Wal(Commit("rejected"))"#);
     insta::assert_compact_debug_snapshot!(written.unwrap_err(), @"Flush");
     ctx.ingestor.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn should_evict_fenced_producer_and_re_resolve_recreated_table() {
+    let ctx = TestContext::default();
+    let old_uuid = ctx.metadata.uuid();
+    let old_table = ctx
+        .ingestor
+        .for_table(catalog(), namespace(), "table".into())
+        .await
+        .unwrap();
+
+    // Fence the old table UUID and verify flushing returns Fenced, evicts the cache, and deletes the upload.
+    ctx.client.fence(catalog(), old_uuid);
+    let mut write = Box::pin(old_table.write(batch(&ctx.metadata, vec!["stale"])));
+    tokio::select! {
+        biased;
+        // PANIC: Write must wait for the producer flush interval.
+        result = &mut write => panic!("write completed before flush: {result:?}"),
+        _ = async {} => {},
+    }
+    ctx.clock.advance(Duration::from_secs(1)).await;
+    insta::assert_compact_debug_snapshot!(write.await.unwrap_err(), @"Fenced");
+    assert_eq!(
+        ctx.store
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Subsequent writes on the evicted TableIngestor fail immediately with Fenced.
+    insta::assert_compact_debug_snapshot!(
+        old_table.write(batch(&ctx.metadata, vec!["after-evict"])).await.unwrap_err(),
+        @"Fenced"
+    );
+
+    // Because the slot was evicted, for_table re-resolves against metadata.
+    ctx.client.set_resolution(TableResolution::NotFound);
+    insta::assert_compact_debug_snapshot!(
+        ctx.ingestor.for_table(catalog(), namespace(), "table".into()).await.unwrap_err(),
+        @r#"TableNotFound(TableIdent { namespace: NamespaceIdent(["namespace", "nested"]), name: "table" })"#
+    );
+
+    ctx.client.set_resolution(TableResolution::Unavailable);
+    insta::assert_compact_debug_snapshot!(
+        ctx.ingestor.for_table(catalog(), namespace(), "table".into()).await.unwrap_err(),
+        @r#"TableUnavailable(TableIdent { namespace: NamespaceIdent(["namespace", "nested"]), name: "table" })"#
+    );
+
+    // Recreating the table with a new UUID allows ingestion to seamlessly switch to the new table.
+    let new_uuid = Uuid::from_u128(999);
+    let new_schema = Schema::builder()
+        .with_fields(vec![Arc::new(NestedField::required(
+            1,
+            "value",
+            Type::Primitive(PrimitiveType::String),
+        ))])
+        .build()
+        .unwrap();
+    let recreated_metadata = TableMetadataBuilder::new(
+        new_schema,
+        PartitionSpec::unpartition_spec().into_unbound(),
+        SortOrder::unsorted_order(),
+        "s3://bucket/table-v2".into(),
+        FormatVersion::V2,
+        HashMap::new(),
+    )
+    .unwrap()
+    .assign_uuid(new_uuid)
+    .build()
+    .unwrap()
+    .metadata;
+    ctx.client
+        .set_resolution(TableResolution::Found(Box::new(recreated_metadata.clone())));
+
+    let new_table = ctx
+        .ingestor
+        .for_table(catalog(), namespace(), "table".into())
+        .await
+        .unwrap();
+    let fresh_batch = batch(&recreated_metadata, vec!["fresh"]);
+    let mut fresh_write = Box::pin(new_table.write(fresh_batch));
+    tokio::select! {
+        biased;
+        // PANIC: Write must wait for commit.
+        result = &mut fresh_write => panic!("write acknowledged early: {result:?}"),
+        _ = async {} => {},
+    }
+
+    ctx.ingestor.close().await.unwrap();
+    fresh_write.await.unwrap();
+
+    assert_eq!(
+        ctx.wal_for_uuid(catalog(), old_uuid).batches().await.len(),
+        0
+    );
+    let new_batches = ctx.wal_for_uuid(catalog(), new_uuid).batches().await;
+    assert_eq!(new_batches.len(), 1);
+    assert_eq!(
+        new_batches[0].metadata.location.rsplit_once('/').unwrap().0,
+        format!("catalogs/00000000-0000-0000-0000-000000000001/tables/{new_uuid}/wal")
+    );
 }
