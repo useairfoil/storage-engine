@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 use iceberg::{TableIdent, spec::FormatVersion};
 use object_store::memory::InMemory;
@@ -9,6 +9,7 @@ use se_iceberg::testing::{MockRestCatalog, test_table};
 use se_metadata::{
     CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, Error, MaterializationResult, Metadata,
     RestCatalogConfig, Task, TaskAssignment,
+    testing::{GoldenFixture, build_golden_fixture, decode_golden_fixture},
 };
 use se_secret_store::testing::MockSecretStore;
 use slatedb::Db;
@@ -120,6 +121,35 @@ pub async fn complete_empty_materialization(
         .await
 }
 
+/// Returns the path to a golden fixture file under `tests/fixtures/`.
+pub fn golden_fixture_path(file_name: &str) -> PathBuf {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|_| env!("CARGO_MANIFEST_DIR").to_owned());
+    PathBuf::from(manifest_dir)
+        .join("tests")
+        .join("fixtures")
+        .join(file_name)
+}
+
+/// Loads a frozen golden fixture, verifies key compatibility, and decodes its values.
+pub fn load_and_verify_golden_fixture(
+    file_name: &str,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let raw = fs::read_to_string(golden_fixture_path(file_name))?;
+    let fixture: GoldenFixture = serde_json::from_str(&raw)?;
+    let current = build_golden_fixture()?;
+
+    for (name, expected_hex) in &fixture.keys {
+        let actual_hex = current
+            .keys
+            .get(name)
+            .unwrap_or_else(|| panic!("missing current key encoder for fixture key {name:?}"));
+        assert_eq!(actual_hex, expected_hex, "key encoding changed for {name}");
+    }
+
+    Ok(decode_golden_fixture(&fixture)?)
+}
+
 impl TestEnvironment {
     /// Creates an isolated test environment with its mock clock initialized to `1000` ms.
     pub async fn new() -> Result<Self, Box<dyn std::error::Error>> {
@@ -133,7 +163,7 @@ impl TestEnvironment {
         let secrets = Arc::new(MockSecretStore::new());
         let clock = Arc::new(MockSystemClock::with_time(timestamp_ms));
         let server = MockRestCatalog::start().await?;
-        let metadata = Metadata::from_db(db.clone(), secrets.clone(), clock.clone());
+        let metadata = Metadata::from_db(db.clone(), secrets.clone(), clock.clone()).await?;
 
         Ok(Self {
             store,
@@ -168,7 +198,8 @@ impl TestEnvironment {
     pub async fn reopen(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.metadata.close().await?;
         let db = Db::open("metadata", self.store.clone()).await?;
-        self.metadata = Metadata::from_db(db.clone(), self.secrets.clone(), self.clock.clone());
+        self.metadata =
+            Metadata::from_db(db.clone(), self.secrets.clone(), self.clock.clone()).await?;
         self.db = db;
 
         Ok(())

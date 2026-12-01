@@ -270,7 +270,7 @@ async fn wal_append_rejects_corrupted_or_exhausted_wal_state()
         b"\x01".as_slice(),
         catalog.as_uuid().as_bytes(),
         table.as_bytes(),
-        b"\x01\x01",
+        b"\x01",
     ]
     .concat();
 
@@ -278,8 +278,11 @@ async fn wal_append_rejects_corrupted_or_exhausted_wal_state()
 
     let mut errors = Vec::new();
     for raw_state in [
-        vec![0],
-        [u64::MAX.to_le_bytes(), 7_u64.to_le_bytes()].concat(),
+        vec![0xff, 0xff],
+        // Protobuf encoding of WalStateValue { next_sequence: u64::MAX, materializer_epoch: 7 }.
+        vec![
+            0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01, 0x10, 0x07,
+        ],
     ] {
         db.put(&state_key, raw_state).await?;
         let error = metadata
@@ -305,7 +308,7 @@ async fn wal_append_rejects_corrupted_or_exhausted_wal_state()
 
     insta::assert_debug_snapshot!(errors, @r#"
     [
-        "invalid metadata encoding: truncated value",
+        "protobuf decoding error: failed to decode Protobuf message: invalid varint",
         "WAL sequence numbers exhausted",
     ]
     "#);

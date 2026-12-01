@@ -16,7 +16,8 @@ use uuid::Uuid;
 use crate::{
     BatchMetadata, CatalogId, Error, Metadata, ReconciliationPlan, Result,
     encoding::{
-        ReadyWorkKey, TableKey, TableRecordType, WalStateValue, WorkerAssignmentKey, decode, encode,
+        ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType, WalStateValue,
+        WorkerAssignmentKey, decode, encode,
     },
 };
 
@@ -261,6 +262,7 @@ pub(crate) struct MaterializationReceipt {
     pub(crate) completed_at: DateTime<Utc>,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(crate) struct WalCleanupReceipt {
     pub(crate) token: TaskToken,
     pub(crate) completed_at: DateTime<Utc>,
@@ -853,8 +855,9 @@ impl Metadata {
         ] {
             let cursor_key = table.receipt_prune_cursor(kind);
             let mut scan = table.scan(kind);
-            if let Some(cursor) = tx.get(&cursor_key).await? {
-                scan.suffix.0 = Bound::Excluded(cursor);
+            if let Some(bytes) = tx.get(&cursor_key).await? {
+                let cursor: ReceiptPruneCursorValue = decode(&bytes)?;
+                scan.suffix.0 = Bound::Excluded(cursor.key_suffix);
             }
             let prefix_len = scan.prefix.len();
             let mut entries = tx.scan_prefix(scan.prefix, scan.suffix).await?;
@@ -874,8 +877,8 @@ impl Metadata {
                     tx.delete(entry.key)?;
                 }
             }
-            if let Some(cursor) = cursor {
-                tx.put(cursor_key, cursor)?;
+            if let Some(key_suffix) = cursor {
+                tx.put(cursor_key, encode(&ReceiptPruneCursorValue { key_suffix })?)?;
             } else {
                 tx.delete(cursor_key)?;
             }
@@ -1244,22 +1247,13 @@ impl TableWork {
 }
 
 impl TaskKind {
+    /// Returns the persisted key tag for this task kind (append-only; never renumber or reuse).
     pub(crate) fn tag(self) -> u8 {
         match self {
             Self::Materialize => 0,
             Self::Reconcile => 1,
             Self::DeleteTable => 2,
             Self::GarbageCollectWal => 3,
-        }
-    }
-
-    pub(crate) fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::Materialize),
-            1 => Some(Self::Reconcile),
-            2 => Some(Self::DeleteTable),
-            3 => Some(Self::GarbageCollectWal),
-            _ => None,
         }
     }
 }

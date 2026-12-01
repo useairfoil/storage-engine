@@ -1137,7 +1137,7 @@ async fn completion_retry_waits_for_durable_acceptance() -> Result<(), Box<dyn s
         })
         .build()
         .await?;
-    let metadata = Metadata::from_db(db, secrets.clone(), clock.clone());
+    let metadata = Metadata::from_db(db, secrets.clone(), clock.clone()).await?;
     let mut result = common::empty_materialization_result(&assignment)?;
     result.index_delta = Some(assignment.token.attempt_id);
 
@@ -1182,7 +1182,7 @@ async fn completion_retry_waits_for_durable_acceptance() -> Result<(), Box<dyn s
         crashed.put(&object.location, bytes.into()).await?;
     }
 
-    let recovered = Metadata::from_db(Db::open("metadata", crashed).await?, secrets, clock);
+    let recovered = Metadata::from_db(Db::open("metadata", crashed).await?, secrets, clock).await?;
     assert_eq!(
         recovered.debug_table(&catalog, table).await?.index_deltas,
         expected

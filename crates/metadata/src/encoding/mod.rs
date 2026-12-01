@@ -1,15 +1,20 @@
 //! Persistent metadata schema:
 //!
-//! - ordered binary keys and little-endian binary values.
-//! - Table keys use scope | catalog ID | table UUID | version | record type | suffix.
-//! - Table-wide scans omit the version so all versions stay in one table partition.
-//! - Global keys use a separate scope for catalogs and scheduler indexes.
-//! - Key strings are escaped and terminated; value strings and collections have u32 lengths.
-//! - UUIDs and ULIDs occupy 16 bytes; timestamps retain seconds and nanoseconds.
-//! - Only embedded Iceberg commit payloads use length-prefixed JSON.
+//! - Ordered binary keys and protobuf binary values.
+//! - Global keys use scope | record type | suffix, including a FormatVersion record checked on open.
+//! - Table keys use scope | catalog ID | table UUID | record type | suffix.
+//! - Key strings are escaped and terminated; UUIDs and ULIDs occupy 16 raw bytes.
+//! - Only embedded Iceberg commit payloads use JSON inside protobuf byte fields.
 
 mod keys;
+mod pb;
+#[cfg(feature = "test-util")]
+pub mod testing;
 mod values;
 
-pub(crate) use keys::{CatalogKey, ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey};
-pub(crate) use values::{CatalogValue, WalStateValue, decode, encode};
+pub(crate) use keys::{
+    CatalogKey, FormatVersionKey, ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey,
+};
+pub(crate) use values::{
+    CatalogValue, FormatVersionValue, ReceiptPruneCursorValue, WalStateValue, decode, encode,
+};
