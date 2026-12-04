@@ -1,8 +1,8 @@
 mod common;
 
 #[test]
-fn v0_3_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-    let decoded = common::load_and_verify_golden_fixture("v0.3.json")?;
+fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
+    let decoded = common::load_and_verify_golden_fixture("v0.4.json")?;
     insta::assert_yaml_snapshot!(decoded, @r#"
     batch_metadata:
       location: wal/0000000042.batch
@@ -11,7 +11,7 @@ fn v0_3_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       wal_size_bytes: 4096
     catalog_secret_id: 014D2PF2DBSQQZXQ5TK1V58CGG
     format_version:
-      version: 1
+      version: 2
     index_delta:
       id: 00000000-0000-0000-0000-000000000006
       range:
@@ -95,50 +95,118 @@ fn v0_3_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
           updates:
             airfoil.revision: "7"
     receipt_prune_cursor_hex: "00000000000000000000000000000004"
-    table_work:
+    table_state:
       checkpoint_interval_sec: 15
-      deletion:
-        assignment: ~
-        eligible_at: "2023-11-14T22:13:20.123456789Z"
       desired_revision: 8
-      halted: true
-      materialization:
-        assignment:
-          eligible_at: "2023-11-14T22:13:20.123456789Z"
-          expires_at: "2023-11-14T22:13:20.123456789Z"
-          task:
-            epoch: 9
-            range:
-              end: 25
-              start: 10
-            schema_id: -7
-            type: materialize
-          token:
-            attempt_id: 00000000-0000-0000-0000-000000000004
-            catalog_id: 00000000-0000-0000-0000-000000000001
-            table_ident:
-              name: events
-              namespace:
-                - analytics
-                - prod
-            table_uuid: 00000000-0000-0000-0000-000000000002
-            worker_id: 00000000-0000-0000-0000-000000000003
-        eligible_at: "2023-11-14T22:13:20.123456789Z"
+      index_rebase_seq: 1
+      lifecycle:
+        ingestion:
+          materialization:
+            assignment:
+              eligible_at: "2023-11-14T22:13:20.123456789Z"
+              expires_at: "2023-11-14T22:13:20.123456789Z"
+              task:
+                epoch: 9
+                range:
+                  end: 25
+                  start: 10
+                schema_id: -7
+                type: materialize
+              token:
+                attempt_id: 00000000-0000-0000-0000-000000000004
+                catalog_id: 00000000-0000-0000-0000-000000000001
+                table_ident:
+                  name: events
+                  namespace:
+                    - analytics
+                    - prod
+                table_uuid: 00000000-0000-0000-0000-000000000002
+                worker_id: 00000000-0000-0000-0000-000000000003
+            state: running
+          mode: normal
+          reconciliation:
+            plan:
+              base_revision: 3
+              base_snapshot_id: 987654321
+              id: 00000000-0000-0000-0000-000000000005
+              target_revision: 7
+            state: prepared
+            task:
+              eligible_at: "2023-11-14T22:13:20.123456789Z"
+              state: waiting
+        state: active
+        wal_cleanup: ~
       materialized_next: 25
       reconciled_revision: 7
       reconciled_snapshot_id: 987654321
-      reconciliation: ~
-      reconciliation_plan:
-        base_revision: 3
-        base_snapshot_id: 987654321
-        id: 00000000-0000-0000-0000-000000000005
-        target_revision: 7
       table_ident:
         name: events
         namespace:
           - analytics
           - prod
-      wal_cleanup: ~
+    table_state_deleting:
+      checkpoint_interval_sec: 15
+      desired_revision: 8
+      index_rebase_seq: 1
+      lifecycle:
+        state: deleting
+        task:
+          eligible_at: "2023-11-14T22:13:20.123456789Z"
+          state: waiting
+      materialized_next: 25
+      reconciled_revision: 7
+      reconciled_snapshot_id: 987654321
+      table_ident:
+        name: events
+        namespace:
+          - analytics
+          - prod
+    table_state_halted:
+      checkpoint_interval_sec: 15
+      desired_revision: 8
+      index_rebase_seq: 1
+      lifecycle:
+        state: halted
+        suspended:
+          kind: reconciliation
+          plan:
+            base_revision: 3
+            base_snapshot_id: 987654321
+            id: 00000000-0000-0000-0000-000000000005
+            target_revision: 7
+          prepared: true
+        wal_cleanup: ~
+      materialized_next: 25
+      reconciled_revision: 7
+      reconciled_snapshot_id: 987654321
+      table_ident:
+        name: events
+        namespace:
+          - analytics
+          - prod
+    table_state_rebasing:
+      checkpoint_interval_sec: 15
+      desired_revision: 8
+      index_rebase_seq: 1
+      lifecycle:
+        ingestion:
+          mode: rebasing
+          rebase_id: 00000000-0000-0000-0000-000000000006
+          task:
+            eligible_at: "2023-11-14T22:13:20.123456789Z"
+            state: waiting
+        state: active
+        wal_cleanup:
+          eligible_at: "2023-11-14T22:13:20.123456789Z"
+          state: waiting
+      materialized_next: 25
+      reconciled_revision: 7
+      reconciled_snapshot_id: 987654321
+      table_ident:
+        name: events
+        namespace:
+          - analytics
+          - prod
     targets:
       - catalog_id: 00000000-0000-0000-0000-000000000001
         kind: Materialize

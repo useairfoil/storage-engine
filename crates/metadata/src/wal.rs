@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::{
     CatalogId, Error, Metadata, Result,
     encoding::{TableKey, TableRecordType, WalStateValue, decode, encode},
-    tasks::TableWork,
+    state::TableStateMachine,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,29 +122,9 @@ impl Metadata {
             tx.put(table.wal_batch(sequence), batch.clone())?;
             tx.put(state_key.clone(), encode(&state)?)?;
 
-            let work_key = table.record(TableRecordType::TableWork);
-            let mut work: TableWork = tx
-                .get(&work_key)
-                .await?
-                .map(|bytes| decode(&bytes))
-                .transpose()?
-                .ok_or(Error::TableNotResolved(table_uuid))?;
-            if work.deletion.is_some() {
-                return Err(Error::TableDeleting(table_uuid));
-            }
-            if work.halted {
-                return Err(Error::TableHalted(table_uuid));
-            }
-            if work.table_ident != *table_ident {
-                return Err(Error::TableIdentMismatch {
-                    expected: work.table_ident,
-                    actual: table_ident.clone(),
-                });
-            }
-            if let Some((key, value)) = work.enqueue(catalog_id, table_uuid, self.clock.now())? {
-                tx.put(key, value)?;
-            }
-            tx.put(work_key, encode(&work)?)?;
+            let mut machine = TableStateMachine::load(&tx, table).await?;
+            machine.on_wal_append(table_ident, self.clock.now())?;
+            machine.save(&tx).await?;
 
             match tx.commit().await {
                 Ok(handle) => {

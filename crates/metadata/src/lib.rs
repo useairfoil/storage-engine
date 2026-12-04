@@ -5,6 +5,7 @@ mod encoding;
 mod files;
 mod rebase;
 mod reconciliation;
+mod state;
 mod status;
 mod table;
 mod tasks;
@@ -33,6 +34,9 @@ use slatedb::{
     Db, IsolationLevel,
     config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings},
 };
+pub use state::{
+    IngestionState, LifecycleState, ReconciliationState, ScheduledTask, SuspendedWork, TableState,
+};
 pub use status::{
     TableHealth, TableIcebergStatus, TableIngestionStatus, TableLifecycle, TableMaintenanceStatus,
     TableStatus, TableTaskFailure, TableTaskState, TableTaskStatus, TableWalGcStatus,
@@ -41,14 +45,14 @@ pub use status::{
 pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
     CHECKPOINT_INTERVAL_PROPERTY, DataFileMetadata, DeletionVectorMetadata,
-    DeletionVectorReplacement, IndexDelta, MaterializationInput, MaterializationResult, Scheduled,
-    TableWork, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode, TaskRequest,
-    TaskToken, WalDeletion, WalRange,
+    DeletionVectorReplacement, IndexDelta, MaterializationInput, MaterializationResult, Task,
+    TaskAssignment, TaskAssignmentResponse, TaskFailureCode, TaskRequest, TaskToken, WalDeletion,
+    WalRange,
 };
 use tracing::instrument;
 pub use wal::{BatchDescriptor, BatchMetadata};
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone)]
 pub struct Metadata {

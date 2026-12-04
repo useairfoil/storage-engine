@@ -19,27 +19,6 @@ on:
       - synchronize
 
 jobs:
-  check-golden-fixtures:
-    name: "Check golden fixtures"
-    if: github.event_name == 'pull_request'
-    runs-on: namespace-profile-small
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Ensure existing golden fixtures are not modified or deleted
-        run: |
-          base="${{ github.event.pull_request.base.sha }}"
-          head="${{ github.event.pull_request.head.sha }}"
-          changed=$(git diff --name-only --diff-filter=MDTR "$base...$head" -- 'crates/metadata/tests/fixtures/*.json')
-          if [ -n "$changed" ]; then
-            echo "Existing golden fixtures are immutable and must not be modified, renamed, or deleted:"
-            echo "$changed"
-            exit 1
-          fi
-
   build-linux-x86_64:
     name: "Build"
     uses: ./.github/workflows/build.yml

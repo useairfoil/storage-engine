@@ -128,8 +128,17 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
         fixture.revisions().await?,
         @"Revisions { reconciled: 2, desired: 2 }"
     );
-    assert!(debug.state.reconciliation.is_none());
-    assert!(debug.state.reconciliation_plan.is_none());
+    assert!(matches!(
+        debug.state.lifecycle,
+        se_metadata::LifecycleState::Active {
+            ingestion: se_metadata::IngestionState::Normal {
+                reconciliation: se_metadata::ReconciliationState::Idle,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(debug.state.reconciliation_plan().is_none());
     assert!(debug.prepared_commit.is_none());
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
 
@@ -786,6 +795,146 @@ async fn reconciliation_completion_clears_previous_failure()
       failure: ~
     "#
     );
+
+    fixture.close().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn halt_and_resume_preserves_prepared_reconciliation_and_allows_wal_gc()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ReconciliationFixture::new().await?;
+    let table_uuid = fixture.table.metadata().uuid();
+
+    fixture.materialize_files(&["first"]).await?;
+
+    let first = fixture.claim_reconciliation(1).await?;
+    let input = fixture
+        .env
+        .metadata
+        .reconciliation_input(&first.token)
+        .await?;
+    let prepared = prepare_append(&fixture.published_table(), &input).await?;
+
+    // Persist PreparedCommit via a failed catalog commit, then halt on a non-transient error.
+    fixture
+        .env
+        .server
+        .fail_next_commit(CommitFault::FailBeforeApply);
+    assert!(
+        fixture
+            .env
+            .metadata
+            .complete_reconciliation(&first.token, prepared.clone())
+            .await
+            .is_err()
+    );
+    fixture
+        .env
+        .metadata
+        .fail_task(
+            &first.token,
+            se_metadata::TaskFailureCode::ReconciliationConflict,
+        )
+        .await?;
+
+    let halted = fixture.debug_table().await?;
+    assert!(matches!(
+        &halted.state.lifecycle,
+        se_metadata::LifecycleState::Halted {
+            suspended: se_metadata::SuspendedWork::Reconciliation {
+                plan,
+                prepared: true,
+            },
+            wal_cleanup: Some(_),
+        } if plan == &input.plan
+    ));
+    assert_eq!(halted.prepared_commit.as_ref(), Some(&prepared));
+
+    // WAL GC continues independently while the table is halted.
+    fixture.advance_clock(60_000);
+    let gc = fixture
+        .env
+        .metadata
+        .claim_task(Uuid::from_u128(2))
+        .await?
+        .ok_or("missing wal gc task while halted")?;
+    assert!(matches!(
+        gc.task,
+        se_metadata::Task::GarbageCollectWal { .. }
+    ));
+    fixture.env.metadata.complete_wal_cleanup(&gc.token).await?;
+    assert!(fixture.debug_table().await?.state.wal_cleanup().is_none());
+
+    // Resuming restores ReconciliationState::Prepared with the same pinned plan and commit.
+    fixture
+        .env
+        .metadata
+        .resume_table(&fixture.catalog, table_uuid)
+        .await?;
+    let resumed_debug = fixture.debug_table().await?;
+    assert!(matches!(
+        &resumed_debug.state.lifecycle,
+        se_metadata::LifecycleState::Active {
+            ingestion: se_metadata::IngestionState::Normal {
+                reconciliation: se_metadata::ReconciliationState::Prepared {
+                    plan,
+                    task: se_metadata::ScheduledTask::Waiting { .. },
+                },
+                ..
+            },
+            wal_cleanup: None,
+        } if plan == &input.plan
+    ));
+
+    let resumed = fixture.claim_reconciliation(3).await?;
+    let resumed_input = fixture
+        .env
+        .metadata
+        .reconciliation_input(&resumed.token)
+        .await?;
+    assert_eq!(resumed_input.plan, input.plan);
+    assert_eq!(resumed_input.prepared, Some(prepared.clone()));
+
+    fixture
+        .env
+        .metadata
+        .complete_reconciliation(&resumed.token, prepared)
+        .await?;
+    assert_eq!(fixture.debug_table().await?.state.reconciled_revision, 1);
+
+    // Deleting a table in Prepared state clears PreparedCommit immediately.
+    fixture.materialize_files(&["second"]).await?;
+    let second = fixture.claim_reconciliation(4).await?;
+    let second_input = fixture
+        .env
+        .metadata
+        .reconciliation_input(&second.token)
+        .await?;
+    let second_prepared = prepare_append(&fixture.published_table(), &second_input).await?;
+    fixture
+        .env
+        .server
+        .fail_next_commit(CommitFault::FailBeforeApply);
+    assert!(
+        fixture
+            .env
+            .metadata
+            .complete_reconciliation(&second.token, second_prepared)
+            .await
+            .is_err()
+    );
+    assert!(fixture.debug_table().await?.prepared_commit.is_some());
+
+    fixture
+        .env
+        .metadata
+        .delete_table(&fixture.catalog, table_uuid)
+        .await?;
+    let deleting = fixture.debug_table().await?;
+    assert!(deleting.state.is_deleting());
+    assert!(deleting.prepared_commit.is_none());
 
     fixture.close().await?;
 

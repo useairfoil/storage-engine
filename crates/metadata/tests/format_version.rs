@@ -23,7 +23,7 @@ async fn open_initializes_format_version_and_reopens_cleanly()
         .get(FORMAT_VERSION_KEY)
         .await?
         .expect("format version key written on open");
-    insta::assert_snapshot!(hex::encode(&raw), @"0801");
+    insta::assert_snapshot!(hex::encode(&raw), @"0802");
     db.close().await?;
 
     let reopened = Metadata::new("metadata", store, secrets, clock).await?;
@@ -36,8 +36,8 @@ async fn open_initializes_format_version_and_reopens_cleanly()
 async fn open_rejects_unsupported_format_version() -> Result<(), Box<dyn std::error::Error>> {
     let store = Arc::new(InMemory::new());
     let db = Db::open("metadata", store.clone()).await?;
-    // Protobuf encoding of FormatVersionProto { version: Some(2) }.
-    db.put(FORMAT_VERSION_KEY, [0x08, 0x02]).await?;
+    // Protobuf encoding of FormatVersionProto { version: Some(3) }.
+    db.put(FORMAT_VERSION_KEY, [0x08, 0x03]).await?;
     db.close().await?;
 
     let result = Metadata::new(
@@ -51,7 +51,7 @@ async fn open_rejects_unsupported_format_version() -> Result<(), Box<dyn std::er
     assert!(matches!(
         result,
         Err(Error::UnsupportedFormatVersion {
-            found: 2,
+            found: 3,
             supported: FORMAT_VERSION,
         })
     ));

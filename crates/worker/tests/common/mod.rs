@@ -303,7 +303,7 @@ impl WorkerHarness {
                 .metadata
                 .debug_table(&self.catalog_id, table_uuid)
                 .await?;
-            if state.state.halted {
+            if state.state.is_halted() {
                 let status = self
                     .metadata
                     .table_status(&self.catalog_id, table_uuid)
@@ -334,7 +334,10 @@ impl WorkerHarness {
     }
 
     /// Polls until all queued WAL deletions for the table have been garbage collected.
-    pub async fn wait_for_wal_gc(&self, table_uuid: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn wait_for_wal_gc(
+        &self,
+        table_uuid: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let status = self
@@ -345,8 +348,7 @@ impl WorkerHarness {
                 .metadata
                 .debug_table(&self.catalog_id, table_uuid)
                 .await?;
-            if status.maintenance.wal_gc.pending_batches == 0
-                && state.state.wal_cleanup.is_none()
+            if status.maintenance.wal_gc.pending_batches == 0 && state.state.wal_cleanup().is_none()
             {
                 return Ok(());
             }
@@ -406,14 +408,17 @@ impl WorkerHarness {
     }
 
     /// Polls until the table is marked halted in metadata.
-    pub async fn wait_for_halted(&self, table_uuid: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+    pub async fn wait_for_halted(
+        &self,
+        table_uuid: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             let state = self
                 .metadata
                 .debug_table(&self.catalog_id, table_uuid)
                 .await?;
-            if state.state.halted {
+            if state.state.is_halted() {
                 return Ok(());
             }
             if tokio::time::Instant::now() > deadline {
@@ -557,11 +562,7 @@ pub async fn write_parquet(
         writer.close()?;
     }
     let size = buf.len() as u64;
-    table
-        .file_io()
-        .new_output(path)?
-        .write(buf.into())
-        .await?;
+    table.file_io().new_output(path)?.write(buf.into()).await?;
 
     Ok(DataFileBuilder::default()
         .content(DataContentType::Data)
@@ -591,11 +592,7 @@ pub async fn read_parquet_batches(
     let parquet_schema = builder.parquet_schema();
     let mut id_to_col = HashMap::new();
     for idx in 0..parquet_schema.num_columns() {
-        let field_id = parquet_schema
-            .column(idx)
-            .self_type()
-            .get_basic_info()
-            .id();
+        let field_id = parquet_schema.column(idx).self_type().get_basic_info().id();
         id_to_col.insert(field_id, idx);
     }
 
@@ -607,7 +604,14 @@ pub async fn read_parquet_batches(
 pub async fn verify_snapshot_files(
     catalog: &RestCatalog,
     ident: &TableIdent,
-) -> Result<(Table, BTreeMap<String, DataFile>, BTreeMap<String, RoaringTreemap>), Box<dyn std::error::Error>> {
+) -> Result<
+    (
+        Table,
+        BTreeMap<String, DataFile>,
+        BTreeMap<String, RoaringTreemap>,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let table = catalog.load_table(ident).await?;
     let (live_data, live_dvs) = live_manifest_files(&table).await?;
 
@@ -646,11 +650,7 @@ pub async fn verify_snapshot_files(
 }
 
 /// Verifies Iceberg `lower_bounds` and `upper_bounds` for an `i64` column when populated.
-pub fn assert_long_bounds(
-    file: &DataFile,
-    field_id: i32,
-    values: impl IntoIterator<Item = i64>,
-) {
+pub fn assert_long_bounds(file: &DataFile, field_id: i32, values: impl IntoIterator<Item = i64>) {
     let mut iter = values.into_iter();
     let Some(first) = iter.next() else {
         return;

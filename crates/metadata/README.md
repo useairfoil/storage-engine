@@ -55,7 +55,7 @@ Table = catalog_id: UUID + table_uuid: UUID
 | ------ | ----------------------- | ---------------------------------------------------- | ------------------------- |
 | `0x01` | WAL state               | none                                                 | `WalStateValue`           |
 | `0x02` | WAL batch               | `sequence: u64`                                      | `BatchMetadata`           |
-| `0x03` | Table work              | none                                                 | `TableWork`               |
+| `0x03` | Table state             | none                                                 | `TableState`              |
 | `0x04` | Data file               | `path: TerminatedBytes`                              | `VersionedDataFile`       |
 | `0x05` | Deletion-vector history | `target_file: TerminatedBytes + added_revision: u64` | `VersionedDeletionVector` |
 | `0x06` | Current deletion vector | `target_file: TerminatedBytes`                       | `VersionedDeletionVector` |
@@ -66,6 +66,8 @@ Table = catalog_id: UUID + table_uuid: UUID
 | `0x0b` | WAL cleanup receipt     | `attempt_id: UUID`                                   | `WalCleanupReceipt`       |
 | `0x0c` | Receipt prune cursor    | `TableRecordType: u8`                                | `ReceiptPruneCursorValue` |
 | `0x0d` | Task failure            | `TaskKind: u8`                                       | `PersistedTaskFailure`    |
+| `0x0e` | Pending rebase          | none                                                 | `PendingRebase`           |
+| `0x0f` | Index rebase delta      | `seq: u64`                                           | `IndexRebaseDelta`        |
 
 Ready-work timestamps use signed Unix seconds with the sign bit flipped, then encoded as big-endian u64, followed by big-endian nanoseconds.
 This orders times before and after the Unix epoch correctly.
@@ -80,16 +82,16 @@ On open (`Metadata::new` / `Metadata::from_db`), the store checks the global `Fo
 Values are encoded as protobufs using dedicated persistence schemas:
 
 - **Schema evolution:** Fields are identified by numeric tags. Additive changes (adding optional/defaulted fields or deprecating old ones) are backward-compatible without bumping `FORMAT_VERSION`. Never reuse removed tag numbers or change the wire type of an existing tag.
-- **Explicit presence:** Scalar fields whose default is non-zero or distinct from `0` (such as `TableWork::checkpoint_interval_sec`) use `optional` fields.
+- **Explicit presence:** Scalar fields whose default is non-zero or distinct from `0` (such as `TableState::checkpoint_interval_sec`) use `optional` fields.
 - **Identifiers & timestamps:** `Uuid`, `Ulid`, and `CatalogId` are stored as raw 16-byte `bytes` fields. Timestamps use a `Timestamp` message (`seconds: sint64`, `nanos: uint32`).
-- **Enums & tagged variants:** Persisted enums reserve `0` as `Unspecified` so unset or unknown values are rejected on decode. `Task` uses a protobuf `oneof` where each variant has its own message wrapper.
+- **Enums & tagged variants:** Persisted enums reserve `0` as `Unspecified` so unset or unknown values are rejected on decode. Tagged enums (`Task`, `LifecycleState`, `IngestionState`, `ReconciliationState`, `SuspendedWork`, `ScheduledTask`) use protobuf `oneof`s where each variant has its own message wrapper.
 - **Maps:** `BTreeMap` fields use `prost`'s `btree_map` encoding for deterministic output.
 
 ### Backward-compatibility fixtures
 
-Immutable golden fixtures live under `tests/fixtures/` (one file per release, starting with `v0.3.json`) and are verified by `tests/golden_v*.rs`.
-Existing fixture files must never be modified; when cutting a new release, generate a new file with:
+Golden fixtures live under `tests/fixtures/` (one file per release, starting with `v0.4.json`) and are verified by `tests/golden_v*.rs`.
+When cutting a new release, generate a new file with:
 
 ```bash
-GOLDEN_VERSION=v0.4 cargo test -p se-metadata --test golden generate_golden_fixture -- --ignored
+GOLDEN_VERSION=v0.5 cargo test -p se-metadata --test golden generate_golden_fixture -- --ignored
 ```

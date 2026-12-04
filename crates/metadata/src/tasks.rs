@@ -4,7 +4,6 @@ use std::{
     time::Duration,
 };
 
-use bytes::Bytes;
 use chrono::{DateTime, TimeDelta, Utc};
 use iceberg::{TableIdent, spec::DataFileFormat};
 use se_common::id::IdGenerator;
@@ -14,23 +13,24 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    BatchMetadata, CatalogId, Error, IndexRebaseDelta, Metadata, RebaseRequest, RebaseResult,
-    ReconciliationPlan, Result,
+    BatchMetadata, CatalogId, Error, IndexRebaseDelta, LifecycleState, Metadata, RebaseRequest,
+    RebaseResult, ReconciliationPlan, Result, TableState,
     encoding::{
         ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType, WalStateValue,
         WorkerAssignmentKey, decode, encode,
     },
+    state::{ClaimedLane, TableStateMachine},
 };
 
 pub const CHECKPOINT_INTERVAL_PROPERTY: &str = "airfoil.checkpoint.interval-sec";
 
 pub(crate) const DEFAULT_CHECKPOINT_INTERVAL_SEC: u64 = 60;
+pub(crate) const RECONCILIATION_DELAY: TimeDelta = TimeDelta::seconds(5);
+pub(crate) const WAL_CLEANUP_DELAY: TimeDelta = TimeDelta::seconds(60);
 
 const LEASE_DURATION: TimeDelta = TimeDelta::seconds(30);
 const RETRY_BASE_DELAY_SECS: u64 = 5;
 const MAX_RETRY_DELAY_SECS: u64 = 300;
-const RECONCILIATION_DELAY: TimeDelta = TimeDelta::seconds(5);
-const WAL_CLEANUP_DELAY: TimeDelta = TimeDelta::seconds(60);
 const WAL_CLEANUP_BATCH_SIZE: usize = 128;
 const RECEIPT_RETENTION: TimeDelta = TimeDelta::hours(24);
 const RECEIPT_PRUNE_BATCH_SIZE: usize = 128;
@@ -231,40 +231,6 @@ pub enum TaskFailureCode {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct TableWork {
-    pub table_ident: TableIdent,
-    #[serde(default)]
-    pub halted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deletion: Option<Scheduled>,
-    #[serde(default = "default_checkpoint_interval_sec")]
-    pub checkpoint_interval_sec: u64,
-    pub materialized_next: u64,
-    #[serde(default)]
-    pub desired_revision: u64,
-    #[serde(default)]
-    pub reconciled_revision: u64,
-    #[serde(default)]
-    pub reconciled_snapshot_id: Option<i64>,
-    pub materialization: Option<Scheduled>,
-    #[serde(default)]
-    pub reconciliation: Option<Scheduled>,
-    #[serde(default)]
-    pub reconciliation_plan: Option<ReconciliationPlan>,
-    pub wal_cleanup: Option<Scheduled>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_rebase: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub index_rebase_seq: u64,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Scheduled {
-    pub eligible_at: DateTime<Utc>,
-    pub assignment: Option<TaskAssignment>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Target {
     pub(crate) catalog_id: CatalogId,
     pub(crate) table_uuid: Uuid,
@@ -341,23 +307,21 @@ impl Metadata {
                 catalog_id: &target.catalog_id,
                 table_uuid: target.table_uuid,
             };
-            let key = table.record(TableRecordType::TableWork);
-            let mut work: TableWork = decode(&tx.get(&key).await?.ok_or(Error::InvalidTaskState)?)?;
-            let scheduled = work.scheduled(target.kind).ok_or(Error::InvalidTaskState)?;
-            if scheduled.eligible_at > now {
+            let mut machine = TableStateMachine::load_optional(&tx, table)
+                .await?
+                .ok_or(Error::InvalidTaskState)?;
+            let Some(inspection) =
+                machine.inspect_claim(target.kind, now, || rand::rng().gen_uuid())?
+            else {
                 return Ok(None);
-            }
-            let eligible_at = scheduled.eligible_at;
+            };
+            let crate::state::ClaimInspection {
+                lane,
+                eligible_at,
+                expired_at,
+            } = inspection;
 
-            if let Some(old) = &scheduled.assignment {
-                let old_key = WorkerAssignmentKey::for_token(&old.token).encode();
-                if let Some(bytes) = tx.get(&old_key).await? {
-                    let worker: TaskAssignment = decode(&bytes)?;
-                    if worker.token == old.token {
-                        tx.delete(old_key)?;
-                    }
-                }
-
+            if let Some(failed_at) = expired_at {
                 let failure_key = table.task_failure(target.kind);
                 let previous: Option<PersistedTaskFailure> = tx
                     .get(&failure_key)
@@ -370,15 +334,15 @@ impl Metadata {
                     failure_key,
                     encode(&PersistedTaskFailure {
                         code: TaskFailureCode::LeaseExpired,
-                        failed_at: old.expires_at,
+                        failed_at,
                         consecutive_failures,
                     })?,
                 )?;
             }
 
-            let task = match target.kind {
-                TaskKind::DeleteTable => Task::DeleteTable,
-                TaskKind::GarbageCollectWal => {
+            let task = match lane {
+                ClaimedLane::DeleteTable => Task::DeleteTable,
+                ClaimedLane::GarbageCollectWal => {
                     let scan = table.scan(TableRecordType::WalDeletion);
                     let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
                     let mut batches = Vec::new();
@@ -393,90 +357,49 @@ impl Metadata {
                     }
                     Task::GarbageCollectWal { batches }
                 }
-                TaskKind::Reconcile => {
-                    let plan = work
-                        .reconciliation_plan
-                        .get_or_insert_with(|| ReconciliationPlan {
-                            id: rand::rng().gen_uuid(),
-                            base_revision: work.reconciled_revision,
-                            target_revision: work.desired_revision,
-                            base_snapshot_id: work.reconciled_snapshot_id,
-                        });
-                    Task::Reconcile { plan: plan.clone() }
+                ClaimedLane::Reconcile { plan } => Task::Reconcile { plan },
+                ClaimedLane::RebaseIndex { rebase_id } => {
+                    let epoch = next_materializer_epoch(&tx, &table).await?;
+                    Task::RebaseIndex { epoch, rebase_id }
                 }
-                TaskKind::Materialize => {
-                    let state_key = table.record(TableRecordType::WalState);
-                    let mut state: WalStateValue = tx
-                        .get(&state_key)
-                        .await?
-                        .map(|bytes| decode(&bytes))
-                        .transpose()?
-                        .unwrap_or_default();
-                    state.materializer_epoch = state
-                        .materializer_epoch
-                        .checked_add(1)
-                        .ok_or(Error::WalEpochExhausted)?;
-                    tx.put(state_key, encode(&state)?)?;
-
-                    if let Some(rebase_id) = work.pending_rebase {
-                        Task::RebaseIndex {
-                            epoch: state.materializer_epoch,
-                            rebase_id,
+                ClaimedLane::Materialize => {
+                    let epoch = next_materializer_epoch(&tx, &table).await?;
+                    let start = machine.state().materialized_next;
+                    let scan = table.wal_batches(start..);
+                    let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+                    let mut schema_id = None;
+                    let mut end = start;
+                    while let Some(batch) = batches.next().await? {
+                        let descriptor: BatchMetadata = decode(&batch.value)?;
+                        if schema_id.is_some_and(|id| id != descriptor.schema_id) {
+                            break;
                         }
-                    } else {
-                        let scan = table.wal_batches(work.materialized_next..);
-                        let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-                        let mut schema_id = None;
-                        let mut end = work.materialized_next;
-                        while let Some(batch) = batches.next().await? {
-                            let descriptor: BatchMetadata = decode(&batch.value)?;
-                            if schema_id.is_some_and(|id| id != descriptor.schema_id) {
-                                break;
-                            }
-                            schema_id = Some(descriptor.schema_id);
-                            end = end.checked_add(1).ok_or(Error::WalSequenceExhausted)?;
-                        }
-                        Task::Materialize {
-                            epoch: state.materializer_epoch,
-                            range: WalRange {
-                                start: work.materialized_next,
-                                end,
-                            },
-                            schema_id: schema_id.ok_or(Error::InvalidTaskState)?,
-                        }
+                        schema_id = Some(descriptor.schema_id);
+                        end = end.checked_add(1).ok_or(Error::WalSequenceExhausted)?;
+                    }
+                    Task::Materialize {
+                        epoch,
+                        range: WalRange { start, end },
+                        schema_id: schema_id.ok_or(Error::InvalidTaskState)?,
                     }
                 }
             };
+
             let assignment = TaskAssignment {
                 token: TaskToken {
                     worker_id,
                     catalog_id: target.catalog_id.clone(),
                     table_uuid: target.table_uuid,
-                    table_ident: work.table_ident.clone(),
+                    table_ident: machine.state().table_ident.clone(),
                     attempt_id: rand::rng().gen_uuid(),
                 },
                 eligible_at: Some(eligible_at),
                 expires_at: now + LEASE_DURATION,
                 task,
             };
-            tx.delete(entry.key)?;
-            work.set_scheduled(
-                target.kind,
-                Some(Scheduled {
-                    eligible_at: assignment.expires_at,
-                    assignment: Some(assignment.clone()),
-                }),
-            );
-            tx.put(
-                ReadyWorkKey {
-                    target: &target,
-                    at: assignment.expires_at,
-                }
-                .encode(),
-                encode(&target)?,
-            )?;
-            tx.put(key, encode(&work)?)?;
-            tx.put(worker_key, encode(&assignment)?)?;
+
+            machine.assign(target.kind, assignment.clone())?;
+            machine.save(&tx).await?;
 
             match tx.commit().await {
                 Ok(handle) => {
@@ -512,45 +435,20 @@ impl Metadata {
                 self.db.flush().await?;
                 return Ok(());
             }
-            let (mut work, assignment) = self.active_assignment(&tx, token).await?;
+            let (work, assignment) = self.active_assignment(&tx, token).await?;
             let Task::GarbageCollectWal { batches } = assignment.task else {
                 return Err(Error::InvalidTaskResult);
             };
             self.prune_completion_receipts(&tx, token, now).await?;
-            let target = Target {
-                catalog_id: token.catalog_id.clone(),
-                table_uuid: token.table_uuid,
-                kind: TaskKind::GarbageCollectWal,
-            };
-            let scheduled = work.wal_cleanup.take().ok_or(Error::InvalidTaskState)?;
-            tx.delete(
-                ReadyWorkKey {
-                    target: &target,
-                    at: scheduled.eligible_at,
-                }
-                .encode(),
-            )?;
             for batch in batches {
                 tx.delete(table.wal_deletion(batch.sequence))?;
             }
             let scan = table.scan(TableRecordType::WalDeletion);
             let mut remaining = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-            if remaining.next().await?.is_some() {
-                let eligible_at = self.clock.now();
-                work.wal_cleanup = Some(Scheduled {
-                    eligible_at,
-                    assignment: None,
-                });
-                tx.put(
-                    ReadyWorkKey {
-                        target: &target,
-                        at: eligible_at,
-                    }
-                    .encode(),
-                    encode(&target)?,
-                )?;
-            }
-            tx.put(table.record(TableRecordType::TableWork), encode(&work)?)?;
+            let has_remaining = remaining.next().await?.is_some();
+
+            let mut machine = TableStateMachine::from_state(table, work);
+            machine.complete_wal_cleanup(&tx, has_remaining, self.clock.now())?;
             tx.put(
                 receipt_key,
                 encode(&WalCleanupReceipt {
@@ -558,8 +456,7 @@ impl Metadata {
                     completed_at: now,
                 })?,
             )?;
-            tx.delete(table.task_failure(TaskKind::GarbageCollectWal))?;
-            tx.delete(WorkerAssignmentKey::for_token(token).encode())?;
+            machine.save(&tx).await?;
             match tx.commit().await {
                 Ok(handle) => {
                     if let Some(handle) = handle {
@@ -577,9 +474,25 @@ impl Metadata {
     pub async fn heartbeat_task(&self, token: &TaskToken) -> Result<TaskAssignment> {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "heartbeating metadata task");
 
-        self.update_task(token, None, None)
-            .await?
-            .ok_or(Error::TaskFenced)
+        let table = TableKey::for_token(token);
+        loop {
+            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
+            let (work, assignment) = self.active_assignment(&tx, token).await?;
+            let mut machine = TableStateMachine::from_state(table, work);
+            let updated = machine.heartbeat(assignment.task.kind(), now + LEASE_DURATION)?;
+            machine.save(&tx).await?;
+            match tx.commit().await {
+                Ok(handle) => {
+                    if let Some(handle) = handle {
+                        handle.await_durable().await?;
+                    }
+                    return Ok(updated);
+                }
+                Err(error) if error.kind() == ErrorKind::Transaction => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Atomically accepts files and index deltas with WAL acknowledgment, allowing exact retries.
@@ -590,8 +503,93 @@ impl Metadata {
     ) -> Result<()> {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "completing materialization");
 
-        self.update_task(token, Some(result), None).await?;
-        Ok(())
+        let table = TableKey::for_token(token);
+        loop {
+            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
+            if self.ignore_task_result(&tx, token).await? {
+                return Ok(());
+            }
+            validate_result(&result)?;
+            if result.index_delta.is_some_and(|id| id != token.attempt_id) {
+                return Err(Error::InvalidTaskResult);
+            }
+            let receipt_key = table.materialization_receipt(token.attempt_id);
+            if let Some(bytes) = tx.get(&receipt_key).await? {
+                let receipt: MaterializationReceipt = decode(&bytes)?;
+                if receipt.token != *token || receipt.result != result {
+                    return Err(Error::InvalidTaskResult);
+                }
+                if receipt_expired(receipt.completed_at, now) {
+                    return Err(Error::TaskFenced);
+                }
+                // Reading an in-memory receipt must not authorize index application early.
+                self.db.flush().await?;
+                return Ok(());
+            }
+            let (work, assignment) = self.active_assignment(&tx, token).await?;
+            let Task::Materialize {
+                range, schema_id, ..
+            } = assignment.task
+            else {
+                return Err(Error::InvalidTaskResult);
+            };
+            if result.range != range || result.schema_id != schema_id {
+                return Err(Error::InvalidTaskResult);
+            }
+            self.prune_completion_receipts(&tx, token, now).await?;
+            let revision = work
+                .desired_revision
+                .checked_add(1)
+                .ok_or(Error::TableRevisionExhausted)?;
+            crate::files::apply_materialization(&tx, token, &result, revision).await?;
+            tx.put(
+                receipt_key,
+                encode(&MaterializationReceipt {
+                    token: token.clone(),
+                    result: result.clone(),
+                    completed_at: now,
+                })?,
+            )?;
+            if let Some(id) = result.index_delta {
+                let delta_key = table.index_delta(range.start);
+                // TODO: prune accepted references after durable application acknowledgment.
+                tx.put(delta_key, encode(&IndexDelta { id, range })?)?;
+            }
+            let scan = table.wal_batches(range.start..range.end);
+            let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+            while let Some(batch) = batches.next().await? {
+                let sequence = table.wal_sequence(&batch.key)?;
+                tx.put(
+                    table.wal_deletion(sequence),
+                    encode(&WalDeletion {
+                        sequence,
+                        metadata: decode(&batch.value)?,
+                        queued_at: now,
+                    })?,
+                )?;
+                tx.delete(batch.key)?;
+            }
+            let state: WalStateValue = decode(
+                &tx.get(table.record(TableRecordType::WalState))
+                    .await?
+                    .ok_or(Error::InvalidTaskState)?,
+            )?;
+
+            let mut machine = TableStateMachine::from_state(table, work);
+            machine.complete_materialization(&tx, range.end, revision, state.next_sequence, now)?;
+            machine.save(&tx).await?;
+            match tx.commit().await {
+                Ok(handle) => {
+                    if let Some(handle) = handle {
+                        handle.await_durable().await?;
+                    }
+                    return Ok(());
+                }
+                Err(error) if error.kind() == ErrorKind::Transaction => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Returns accepted index deltas needed before the active materialization range.
@@ -636,244 +634,25 @@ impl Metadata {
     pub async fn fail_task(&self, token: &TaskToken, failure: TaskFailureCode) -> Result<()> {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "failing metadata task");
 
-        self.update_task(token, None, Some(failure)).await?;
-        Ok(())
-    }
-
-    async fn update_task(
-        &self,
-        token: &TaskToken,
-        result: Option<MaterializationResult>,
-        failure: Option<TaskFailureCode>,
-    ) -> Result<Option<TaskAssignment>> {
         let table = TableKey::for_token(token);
-        let key = table.record(TableRecordType::TableWork);
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             let now = self.clock.now();
-            if (result.is_some() || failure.is_some())
-                && self.ignore_task_result(&tx, token).await?
-            {
-                return Ok(None);
+            if self.ignore_task_result(&tx, token).await? {
+                return Ok(());
             }
-            if let Some(result) = &result {
-                validate_result(result)?;
-                if result.index_delta.is_some_and(|id| id != token.attempt_id) {
-                    return Err(Error::InvalidTaskResult);
-                }
-            }
-            let receipt_key = table.materialization_receipt(token.attempt_id);
-            if let Some(result) = &result
-                && let Some(bytes) = tx.get(&receipt_key).await?
-            {
-                let receipt: MaterializationReceipt = decode(&bytes)?;
-                if receipt.token != *token || receipt.result != *result {
-                    return Err(Error::InvalidTaskResult);
-                }
-                if receipt_expired(receipt.completed_at, now) {
-                    return Err(Error::TaskFenced);
-                }
-                // Reading an in-memory receipt must not authorize index application early.
-                self.db.flush().await?;
-                return Ok(None);
-            }
-            let (mut work, mut assignment) = self.active_assignment(&tx, token).await?;
-            let kind = assignment.task.kind();
-            let target = Target {
-                catalog_id: token.catalog_id.clone(),
-                table_uuid: token.table_uuid,
-                kind,
-            };
-            let scheduled = work.scheduled(kind).ok_or(Error::TaskFenced)?;
-            tx.delete(
-                ReadyWorkKey {
-                    target: &target,
-                    at: scheduled.eligible_at,
-                }
-                .encode(),
-            )?;
-
-            if let Some(code) = failure {
-                let failure_key = table.task_failure(kind);
-                let previous: Option<PersistedTaskFailure> = tx
-                    .get(&failure_key)
-                    .await?
-                    .map(|bytes| decode(&bytes))
-                    .transpose()?;
-                let consecutive_failures =
-                    previous.map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
-
-                tx.put(
-                    failure_key,
-                    encode(&PersistedTaskFailure {
-                        code,
-                        failed_at: now,
-                        consecutive_failures,
-                    })?,
-                )?;
-
-                tx.delete(WorkerAssignmentKey::for_token(token).encode())?;
-
-                if code.is_non_transient()
-                    && matches!(kind, TaskKind::Materialize | TaskKind::Reconcile)
-                {
-                    work.halted = true;
-                    work.set_scheduled(kind, None);
-
-                    let other = if kind == TaskKind::Materialize {
-                        TaskKind::Reconcile
-                    } else {
-                        TaskKind::Materialize
-                    };
-                    if let Some(other_scheduled) = work.take_scheduled(other) {
-                        let other_target = Target {
-                            catalog_id: token.catalog_id.clone(),
-                            table_uuid: token.table_uuid,
-                            kind: other,
-                        };
-                        tx.delete(
-                            ReadyWorkKey {
-                                target: &other_target,
-                                at: other_scheduled.eligible_at,
-                            }
-                            .encode(),
-                        )?;
-                        if let Some(other_assignment) = other_scheduled.assignment {
-                            let other_worker_key =
-                                WorkerAssignmentKey::for_token(&other_assignment.token).encode();
-                            if tx
-                                .get(&other_worker_key)
-                                .await?
-                                .map(|bytes| decode::<TaskAssignment>(&bytes))
-                                .transpose()?
-                                .as_ref()
-                                == Some(&other_assignment)
-                            {
-                                tx.delete(other_worker_key)?;
-                            }
-                        }
-                    }
-                } else {
-                    work.set_scheduled(
-                        kind,
-                        Some(Scheduled {
-                            eligible_at: now + retry_delay(consecutive_failures),
-                            assignment: None,
-                        }),
-                    );
-                }
-            } else if let Some(result) = &result {
-                let Task::Materialize {
-                    range, schema_id, ..
-                } = assignment.task
-                else {
-                    return Err(Error::InvalidTaskResult);
-                };
-                if result.range != range || result.schema_id != schema_id {
-                    return Err(Error::InvalidTaskResult);
-                }
-                self.prune_completion_receipts(&tx, token, now).await?;
-                let revision = work
-                    .desired_revision
-                    .checked_add(1)
-                    .ok_or(Error::TableRevisionExhausted)?;
-                crate::files::apply_materialization(&tx, token, result, revision).await?;
-                tx.put(
-                    receipt_key,
-                    encode(&MaterializationReceipt {
-                        token: token.clone(),
-                        result: result.clone(),
-                        completed_at: now,
-                    })?,
-                )?;
-                if let Some(id) = result.index_delta {
-                    let delta_key = table.index_delta(range.start);
-                    // TODO: prune accepted references after durable application acknowledgment.
-                    tx.put(delta_key, encode(&IndexDelta { id, range })?)?;
-                }
-                work.desired_revision = revision;
-                work.enqueue_reconciliation(&tx, token, now)?;
-                let scan = table.wal_batches(range.start..range.end);
-                let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-                while let Some(batch) = batches.next().await? {
-                    let sequence = table.wal_sequence(&batch.key)?;
-                    tx.put(
-                        table.wal_deletion(sequence),
-                        encode(&WalDeletion {
-                            sequence,
-                            metadata: decode(&batch.value)?,
-                            queued_at: now,
-                        })?,
-                    )?;
-                    tx.delete(batch.key)?;
-                }
-                if work.wal_cleanup.is_none() {
-                    let eligible_at = now + WAL_CLEANUP_DELAY;
-                    let target = Target {
-                        catalog_id: token.catalog_id.clone(),
-                        table_uuid: token.table_uuid,
-                        kind: TaskKind::GarbageCollectWal,
-                    };
-                    work.wal_cleanup = Some(Scheduled {
-                        eligible_at,
-                        assignment: None,
-                    });
-                    tx.put(
-                        ReadyWorkKey {
-                            target: &target,
-                            at: eligible_at,
-                        }
-                        .encode(),
-                        encode(&target)?,
-                    )?;
-                }
-                work.materialized_next = range.end;
-                let state: WalStateValue = decode(
-                    &tx.get(table.record(TableRecordType::WalState))
-                        .await?
-                        .ok_or(Error::InvalidTaskState)?,
-                )?;
-                work.materialization = if range.end < state.next_sequence {
-                    Some(Scheduled {
-                        eligible_at: work.checkpoint_eligible_at(now)?,
-                        assignment: None,
-                    })
-                } else {
-                    None
-                };
-                tx.delete(table.task_failure(TaskKind::Materialize))?;
-                tx.delete(WorkerAssignmentKey::for_token(token).encode())?;
-            } else {
-                assignment.expires_at = now + LEASE_DURATION;
-                work.set_scheduled(
-                    kind,
-                    Some(Scheduled {
-                        eligible_at: assignment.expires_at,
-                        assignment: Some(assignment.clone()),
-                    }),
-                );
-                tx.put(
-                    WorkerAssignmentKey::for_token(token).encode(),
-                    encode(&assignment)?,
-                )?;
-            }
-            if let Some(scheduled) = work.scheduled(kind) {
-                tx.put(
-                    ReadyWorkKey {
-                        target: &target,
-                        at: scheduled.eligible_at,
-                    }
-                    .encode(),
-                    encode(&target)?,
-                )?;
-            }
-            tx.put(key.clone(), encode(&work)?)?;
+            let (work, assignment) = self.active_assignment(&tx, token).await?;
+            let mut machine = TableStateMachine::from_state(table, work);
+            machine
+                .fail(&tx, assignment.task.kind(), failure, now, retry_delay)
+                .await?;
+            machine.save(&tx).await?;
             match tx.commit().await {
                 Ok(handle) => {
                     if let Some(handle) = handle {
                         handle.await_durable().await?;
                     }
-                    return Ok((result.is_none() && failure.is_none()).then_some(assignment));
+                    return Ok(());
                 }
                 Err(error) if error.kind() == ErrorKind::Transaction => continue,
                 Err(error) => return Err(error.into()),
@@ -930,9 +709,9 @@ impl Metadata {
         &self,
         tx: &DbTransaction,
         token: &TaskToken,
-    ) -> Result<(TableWork, TaskAssignment)> {
-        let work: TableWork = decode(
-            &tx.get(TableKey::for_token(token).record(TableRecordType::TableWork))
+    ) -> Result<(TableState, TaskAssignment)> {
+        let state: TableState = decode(
+            &tx.get(TableKey::for_token(token).record(TableRecordType::TableState))
                 .await?
                 .ok_or(Error::TaskFenced)?,
         )?;
@@ -941,15 +720,14 @@ impl Metadata {
                 .await?
                 .ok_or(Error::TaskFenced)?,
         )?;
-        let assignment = work
-            .scheduled(worker.task.kind())
-            .and_then(|scheduled| scheduled.assignment.as_ref())
+        let assignment = state
+            .lane_assignment(worker.task.kind())
             .ok_or(Error::TaskFenced)?;
         if assignment != &worker || worker.token != *token || worker.expires_at <= self.clock.now()
         {
             return Err(Error::TaskFenced);
         }
-        Ok((work, worker))
+        Ok((state, worker))
     }
 
     pub(crate) async fn ignore_task_result(
@@ -958,20 +736,19 @@ impl Metadata {
         token: &TaskToken,
     ) -> Result<bool> {
         let Some(bytes) = tx
-            .get(TableKey::for_token(token).record(TableRecordType::TableWork))
+            .get(TableKey::for_token(token).record(TableRecordType::TableState))
             .await?
         else {
             self.db.flush().await?;
             return Ok(true);
         };
-        let work: TableWork = decode(&bytes)?;
-        let ignored = work.deletion.as_ref().is_some_and(|scheduled| {
-            scheduled
-                .assignment
-                .as_ref()
-                .map(|assignment| &assignment.token)
-                != Some(token)
-        });
+        let state: TableState = decode(&bytes)?;
+        let ignored = match &state.lifecycle {
+            LifecycleState::Deleting { task } => {
+                task.assignment().map(|assignment| &assignment.token) != Some(token)
+            }
+            LifecycleState::Active { .. } | LifecycleState::Halted { .. } => false,
+        };
         if ignored {
             self.db.flush().await?;
         }
@@ -1046,294 +823,6 @@ impl Task {
     }
 }
 
-impl TableWork {
-    pub(crate) fn new(table_ident: TableIdent) -> Self {
-        Self {
-            table_ident,
-            halted: false,
-            deletion: None,
-            checkpoint_interval_sec: default_checkpoint_interval_sec(),
-            materialized_next: 0,
-            desired_revision: 0,
-            reconciled_revision: 0,
-            reconciled_snapshot_id: None,
-            materialization: None,
-            reconciliation: None,
-            reconciliation_plan: None,
-            wal_cleanup: None,
-            pending_rebase: None,
-            index_rebase_seq: 0,
-        }
-    }
-
-    pub(crate) fn enqueue(
-        &mut self,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        now: DateTime<Utc>,
-    ) -> Result<Option<(Bytes, Bytes)>> {
-        if self.halted || self.deletion.is_some() || self.materialization.is_some() {
-            return Ok(None);
-        }
-        let eligible_at = self.checkpoint_eligible_at(now)?;
-        self.materialization = Some(Scheduled {
-            eligible_at,
-            assignment: None,
-        });
-        let target = Target {
-            catalog_id: catalog_id.clone(),
-            table_uuid,
-            kind: TaskKind::Materialize,
-        };
-        Ok(Some((
-            ReadyWorkKey {
-                target: &target,
-                at: eligible_at,
-            }
-            .encode(),
-            encode(&target)?,
-        )))
-    }
-
-    pub(crate) fn checkpoint_eligible_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        i64::try_from(self.checkpoint_interval_sec)
-            .ok()
-            .and_then(TimeDelta::try_seconds)
-            .and_then(|interval| now.checked_add_signed(interval))
-            .ok_or_else(|| {
-                Error::InvalidCheckpointInterval(self.checkpoint_interval_sec.to_string())
-            })
-    }
-
-    pub(crate) fn scheduled(&self, kind: TaskKind) -> Option<&Scheduled> {
-        match kind {
-            TaskKind::DeleteTable => self.deletion.as_ref(),
-            TaskKind::GarbageCollectWal => self.wal_cleanup.as_ref(),
-            TaskKind::Materialize => self.materialization.as_ref(),
-            TaskKind::Reconcile => self.reconciliation.as_ref(),
-        }
-    }
-
-    fn set_scheduled(&mut self, kind: TaskKind, scheduled: Option<Scheduled>) {
-        match kind {
-            TaskKind::DeleteTable => self.deletion = scheduled,
-            TaskKind::GarbageCollectWal => self.wal_cleanup = scheduled,
-            TaskKind::Materialize => self.materialization = scheduled,
-            TaskKind::Reconcile => self.reconciliation = scheduled,
-        }
-    }
-
-    fn take_scheduled(&mut self, kind: TaskKind) -> Option<Scheduled> {
-        match kind {
-            TaskKind::DeleteTable => self.deletion.take(),
-            TaskKind::GarbageCollectWal => self.wal_cleanup.take(),
-            TaskKind::Materialize => self.materialization.take(),
-            TaskKind::Reconcile => self.reconciliation.take(),
-        }
-    }
-
-    pub(crate) fn enqueue_reconciliation(
-        &mut self,
-        tx: &DbTransaction,
-        token: &TaskToken,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        if !self.halted
-            && self.deletion.is_none()
-            && self.pending_rebase.is_none()
-            && self.reconciliation.is_none()
-            && self.desired_revision > self.reconciled_revision
-        {
-            let eligible_at = now + RECONCILIATION_DELAY;
-            let target = Target {
-                catalog_id: token.catalog_id.clone(),
-                table_uuid: token.table_uuid,
-                kind: TaskKind::Reconcile,
-            };
-            self.reconciliation = Some(Scheduled {
-                eligible_at,
-                assignment: None,
-            });
-            tx.put(
-                ReadyWorkKey {
-                    target: &target,
-                    at: eligible_at,
-                }
-                .encode(),
-                encode(&target)?,
-            )?;
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn cancel_scheduled(
-        &mut self,
-        tx: &DbTransaction,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        kind: TaskKind,
-    ) -> Result<()> {
-        let Some(scheduled) = self.take_scheduled(kind) else {
-            return Ok(());
-        };
-        let target = Target {
-            catalog_id: catalog_id.clone(),
-            table_uuid,
-            kind,
-        };
-        tx.delete(
-            ReadyWorkKey {
-                target: &target,
-                at: scheduled.eligible_at,
-            }
-            .encode(),
-        )?;
-        if let Some(assignment) = scheduled.assignment {
-            let worker_key = WorkerAssignmentKey::for_token(&assignment.token).encode();
-            if tx
-                .get(&worker_key)
-                .await?
-                .map(|bytes| decode::<TaskAssignment>(&bytes))
-                .transpose()?
-                .as_ref()
-                == Some(&assignment)
-            {
-                tx.delete(worker_key)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) fn schedule_now(
-        &mut self,
-        tx: &DbTransaction,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        kind: TaskKind,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        let target = Target {
-            catalog_id: catalog_id.clone(),
-            table_uuid,
-            kind,
-        };
-        self.set_scheduled(
-            kind,
-            Some(Scheduled {
-                eligible_at: now,
-                assignment: None,
-            }),
-        );
-        tx.put(
-            ReadyWorkKey {
-                target: &target,
-                at: now,
-            }
-            .encode(),
-            encode(&target)?,
-        )?;
-        Ok(())
-    }
-
-    pub(crate) fn enqueue_pending_after_resume(
-        &mut self,
-        tx: &DbTransaction,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        next_sequence: u64,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        if self.pending_rebase.is_some() {
-            if self.materialization.is_none() {
-                self.schedule_now(tx, catalog_id, table_uuid, TaskKind::Materialize, now)?;
-            }
-            return Ok(());
-        }
-
-        if self.materialization.is_none() && self.materialized_next < next_sequence {
-            self.schedule_now(tx, catalog_id, table_uuid, TaskKind::Materialize, now)?;
-        }
-
-        if self.reconciliation.is_none() && self.desired_revision > self.reconciled_revision {
-            self.schedule_now(tx, catalog_id, table_uuid, TaskKind::Reconcile, now)?;
-        }
-
-        Ok(())
-    }
-
-    pub(crate) async fn rebind_ident(
-        &mut self,
-        tx: &DbTransaction,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        new_ident: &TableIdent,
-        now: DateTime<Utc>,
-    ) -> Result<()> {
-        if self.table_ident == *new_ident {
-            return Ok(());
-        }
-
-        for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
-            let Some(scheduled) = self.scheduled(kind) else {
-                continue;
-            };
-            let Some(assignment) = &scheduled.assignment else {
-                continue;
-            };
-            if assignment.token.table_ident == *new_ident {
-                continue;
-            }
-
-            let target = Target {
-                catalog_id: catalog_id.clone(),
-                table_uuid,
-                kind,
-            };
-            let old_eligible_at = scheduled.eligible_at;
-            let old_assignment = assignment.clone();
-
-            tx.delete(
-                ReadyWorkKey {
-                    target: &target,
-                    at: old_eligible_at,
-                }
-                .encode(),
-            )?;
-
-            let worker_key = WorkerAssignmentKey::for_token(&old_assignment.token).encode();
-            if tx
-                .get(&worker_key)
-                .await?
-                .map(|bytes| decode::<TaskAssignment>(&bytes))
-                .transpose()?
-                .as_ref()
-                == Some(&old_assignment)
-            {
-                tx.delete(worker_key)?;
-            }
-
-            self.set_scheduled(
-                kind,
-                Some(Scheduled {
-                    eligible_at: now,
-                    assignment: None,
-                }),
-            );
-            tx.put(
-                ReadyWorkKey {
-                    target: &target,
-                    at: now,
-                }
-                .encode(),
-                encode(&target)?,
-            )?;
-        }
-
-        self.table_ident = new_ident.clone();
-        Ok(())
-    }
-}
-
 impl TaskKind {
     /// Returns the persisted key tag for this task kind (append-only; never renumber or reuse).
     pub(crate) fn tag(self) -> u8 {
@@ -1344,6 +833,23 @@ impl TaskKind {
             Self::GarbageCollectWal => 3,
         }
     }
+}
+
+async fn next_materializer_epoch(tx: &DbTransaction, table: &TableKey<'_>) -> Result<u64> {
+    let state_key = table.record(TableRecordType::WalState);
+    let mut state: WalStateValue = tx
+        .get(&state_key)
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?
+        .unwrap_or_default();
+    state.materializer_epoch = state
+        .materializer_epoch
+        .checked_add(1)
+        .ok_or(Error::WalEpochExhausted)?;
+    tx.put(state_key, encode(&state)?)?;
+
+    Ok(state.materializer_epoch)
 }
 
 fn retry_delay(consecutive_failures: u32) -> TimeDelta {
@@ -1357,14 +863,6 @@ fn retry_delay(consecutive_failures: u32) -> TimeDelta {
 
 fn receipt_expired(completed_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - completed_at >= RECEIPT_RETENTION
-}
-
-fn default_checkpoint_interval_sec() -> u64 {
-    DEFAULT_CHECKPOINT_INTERVAL_SEC
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }
 
 // Tagged enums buffer JSON objects, losing serde_json's numeric map-key conversion.

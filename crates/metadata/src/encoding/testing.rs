@@ -14,13 +14,11 @@ use super::{
 };
 use crate::{
     BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    Error, FORMAT_VERSION, IndexDelta, MaterializationResult, PreparedCommit, ReconciliationPlan,
-    Result, Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile,
+    Error, FORMAT_VERSION, IndexDelta, IngestionState, LifecycleState, MaterializationResult,
+    PreparedCommit, ReconciliationPlan, ReconciliationState, Result, ScheduledTask, SuspendedWork,
+    TableState, Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile,
     VersionedDeletionVector, WalDeletion, WalRange,
-    tasks::{
-        MaterializationReceipt, PersistedTaskFailure, Scheduled, TableWork, Target, TaskKind,
-        WalCleanupReceipt,
-    },
+    tasks::{MaterializationReceipt, PersistedTaskFailure, Target, TaskKind, WalCleanupReceipt},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -36,7 +34,10 @@ struct DecodedFixture {
     wal_state: WalStateValue,
     receipt_prune_cursor_hex: String,
     batch_metadata: BatchMetadata,
-    table_work: TableWork,
+    table_state: TableState,
+    table_state_rebasing: TableState,
+    table_state_halted: TableState,
+    table_state_deleting: TableState,
     targets: Vec<Target>,
     task_assignments: Vec<TaskAssignment>,
     versioned_data_files: Vec<VersionedDataFile>,
@@ -59,7 +60,10 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
         wal_state: decode_hex(&fixture.values, "wal_state")?,
         receipt_prune_cursor_hex: hex::encode(&receipt_prune_cursor.key_suffix),
         batch_metadata: decode_hex(&fixture.values, "batch_metadata")?,
-        table_work: decode_hex(&fixture.values, "table_work")?,
+        table_state: decode_hex(&fixture.values, "table_state")?,
+        table_state_rebasing: decode_hex(&fixture.values, "table_state_rebasing")?,
+        table_state_halted: decode_hex(&fixture.values, "table_state_halted")?,
+        table_state_deleting: decode_hex(&fixture.values, "table_state_deleting")?,
         targets: vec![
             decode_hex(&fixture.values, "target_materialize")?,
             decode_hex(&fixture.values, "target_reconcile")?,
@@ -158,8 +162,8 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         ),
         ("wal_batch".into(), hex::encode(table_key.wal_batch(42))),
         (
-            "table_work".into(),
-            hex::encode(table_key.record(TableRecordType::TableWork)),
+            "table_state".into(),
+            hex::encode(table_key.record(TableRecordType::TableState)),
         ),
         (
             "data_file".into(),
@@ -278,27 +282,60 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         },
     };
 
-    let table_work = TableWork {
-        table_ident,
-        halted: true,
-        deletion: Some(Scheduled {
-            eligible_at: timestamp,
-            assignment: None,
-        }),
+    let table_state = TableState {
+        table_ident: table_ident.clone(),
         checkpoint_interval_sec: 15,
         materialized_next: 25,
         desired_revision: 8,
         reconciled_revision: 7,
         reconciled_snapshot_id: Some(987_654_321),
-        materialization: Some(Scheduled {
-            eligible_at: timestamp,
-            assignment: Some(assignment_materialize.clone()),
-        }),
-        reconciliation: None,
-        reconciliation_plan: Some(plan),
-        wal_cleanup: None,
-        pending_rebase: None,
-        index_rebase_seq: 0,
+        index_rebase_seq: 1,
+        lifecycle: LifecycleState::Active {
+            ingestion: IngestionState::Normal {
+                materialization: Some(ScheduledTask::Running {
+                    assignment: Box::new(assignment_materialize.clone()),
+                }),
+                reconciliation: ReconciliationState::Prepared {
+                    plan: plan.clone(),
+                    task: ScheduledTask::Waiting {
+                        eligible_at: timestamp,
+                    },
+                },
+            },
+            wal_cleanup: None,
+        },
+    };
+    let table_state_rebasing = TableState {
+        lifecycle: LifecycleState::Active {
+            ingestion: IngestionState::Rebasing {
+                rebase_id: delta_id,
+                task: ScheduledTask::Waiting {
+                    eligible_at: timestamp,
+                },
+            },
+            wal_cleanup: Some(ScheduledTask::Waiting {
+                eligible_at: timestamp,
+            }),
+        },
+        ..table_state.clone()
+    };
+    let table_state_halted = TableState {
+        lifecycle: LifecycleState::Halted {
+            suspended: SuspendedWork::Reconciliation {
+                plan,
+                prepared: true,
+            },
+            wal_cleanup: None,
+        },
+        ..table_state.clone()
+    };
+    let table_state_deleting = TableState {
+        lifecycle: LifecycleState::Deleting {
+            task: ScheduledTask::Waiting {
+                eligible_at: timestamp,
+            },
+        },
+        ..table_state.clone()
     };
 
     let materialization_receipt = MaterializationReceipt {
@@ -358,7 +395,19 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             })?,
         ),
         ("batch_metadata".into(), encode_hex(&batch_metadata)?),
-        ("table_work".into(), encode_hex(&table_work)?),
+        ("table_state".into(), encode_hex(&table_state)?),
+        (
+            "table_state_rebasing".into(),
+            encode_hex(&table_state_rebasing)?,
+        ),
+        (
+            "table_state_halted".into(),
+            encode_hex(&table_state_halted)?,
+        ),
+        (
+            "table_state_deleting".into(),
+            encode_hex(&table_state_deleting)?,
+        ),
         (
             "target_materialize".into(),
             encode_hex(&target_materialize)?,

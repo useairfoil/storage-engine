@@ -11,7 +11,7 @@ use crate::{
     DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, Error, IndexDelta,
     Metadata, Result, Task, TaskToken, VersionedDataFile, VersionedDeletionVector,
     encoding::{TableKey, TableRecordType, WalStateValue, decode, encode},
-    tasks::TaskKind,
+    state::TableStateMachine,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,7 +81,6 @@ impl Metadata {
         validate_rebase_request(&request)?;
 
         let table = TableKey::for_token(token);
-        let work_key = table.record(TableRecordType::TableWork);
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
@@ -91,45 +90,27 @@ impl Metadata {
                 return Ok(());
             }
 
-            let (mut work, assignment) = self.active_assignment(&tx, token).await?;
+            let (work, assignment) = self.active_assignment(&tx, token).await?;
             let Task::Reconcile { plan } = assignment.task else {
                 return Err(Error::InvalidTaskResult);
             };
 
-            if work.reconciliation_plan.as_ref() != Some(&plan)
-                || plan.base_snapshot_id != request.base_snapshot_id
-            {
+            if plan.base_snapshot_id != request.base_snapshot_id {
                 return Err(Error::TaskFenced);
             }
 
-            // Release the current reconciliation attempt and discard any stale prepared commit.
-            work.cancel_scheduled(&tx, &token.catalog_id, token.table_uuid, TaskKind::Reconcile)
-                .await?;
-            work.reconciliation_plan = None;
-            tx.delete(table.record(TableRecordType::PreparedCommit))?;
-            tx.delete(table.task_failure(TaskKind::Reconcile))?;
-
+            let mut machine = TableStateMachine::from_state(table, work);
             if request.requires_index_rebase {
                 let pending = PendingRebase::from_request(plan.base_revision, &request);
-                work.pending_rebase = Some(pending.id);
-                tx.put(table.record(TableRecordType::PendingRebase), encode(&pending)?)?;
-
-                // Fence any active materializer and dispatch the rebase immediately on its lane.
-                work.cancel_scheduled(
+                machine.begin_rebase(
                     &tx,
-                    &token.catalog_id,
-                    token.table_uuid,
-                    TaskKind::Materialize,
-                )
-                .await?;
-                work.schedule_now(
-                    &tx,
-                    &token.catalog_id,
-                    token.table_uuid,
-                    TaskKind::Materialize,
+                    &plan,
+                    request.target_snapshot_id,
+                    Some(&pending),
                     now,
                 )?;
             } else {
+                machine.begin_rebase(&tx, &plan, request.target_snapshot_id, None, now)?;
                 apply_baseline_data_files(
                     &tx,
                     &table,
@@ -138,20 +119,9 @@ impl Metadata {
                     &request.added_data_files,
                 )
                 .await?;
-                work.reconciled_snapshot_id = Some(request.target_snapshot_id);
-
-                if work.desired_revision > work.reconciled_revision {
-                    work.schedule_now(
-                        &tx,
-                        &token.catalog_id,
-                        token.table_uuid,
-                        TaskKind::Reconcile,
-                        now,
-                    )?;
-                }
             }
 
-            tx.put(work_key.clone(), encode(&work)?)?;
+            machine.save(&tx).await?;
             if commit_tx(tx).await? {
                 return Ok(());
             }
@@ -179,7 +149,7 @@ impl Metadata {
             return Err(Error::InvalidTaskResult);
         };
 
-        if work.pending_rebase != Some(rebase_id) {
+        if work.pending_rebase() != Some(rebase_id) {
             return Err(Error::InvalidTaskState);
         }
         if applied_through > work.materialized_next || rebase_seq > work.index_rebase_seq {
@@ -216,7 +186,6 @@ impl Metadata {
         validate_rebase_result(token, &result)?;
 
         let table = TableKey::for_token(token);
-        let work_key = table.record(TableRecordType::TableWork);
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
@@ -226,7 +195,7 @@ impl Metadata {
                 return Ok(());
             }
 
-            let (mut work, assignment) = match self.active_assignment(&tx, token).await {
+            let (work, assignment) = match self.active_assignment(&tx, token).await {
                 Ok(active) => active,
                 Err(Error::TaskFenced)
                     if self
@@ -242,30 +211,27 @@ impl Metadata {
             let Task::RebaseIndex { rebase_id, .. } = assignment.task else {
                 return Err(Error::InvalidTaskResult);
             };
-            if work.pending_rebase != Some(rebase_id) || result.rebase_id != rebase_id {
+            if work.pending_rebase() != Some(rebase_id) || result.rebase_id != rebase_id {
                 return Err(Error::InvalidTaskResult);
             }
 
             let pending = load_pending_rebase(&tx, &table, rebase_id).await?;
 
             // Bump desired_revision when writing new rebased DVs so history keys never collide.
-            let dv_revision = if result.deletion_vectors.is_empty() {
+            let desired_revision = if result.deletion_vectors.is_empty() {
                 work.desired_revision
             } else {
-                work.desired_revision = work
-                    .desired_revision
-                    .checked_add(1)
-                    .ok_or(Error::TableRevisionExhausted)?;
                 work.desired_revision
+                    .checked_add(1)
+                    .ok_or(Error::TableRevisionExhausted)?
             };
 
-            apply_upsert_rebase(&tx, &table, &pending, &result, dv_revision).await?;
+            apply_upsert_rebase(&tx, &table, &pending, &result, desired_revision).await?;
 
             let next_seq = work
                 .index_rebase_seq
                 .checked_add(1)
                 .ok_or(Error::TableRevisionExhausted)?;
-            work.index_rebase_seq = next_seq;
             tx.put(
                 table.index_rebase_delta(next_seq),
                 encode(&IndexRebaseDelta {
@@ -275,19 +241,6 @@ impl Metadata {
                 })?,
             )?;
 
-            work.reconciled_snapshot_id = Some(pending.target_snapshot_id);
-            work.pending_rebase = None;
-            tx.delete(table.record(TableRecordType::PendingRebase))?;
-            tx.delete(table.task_failure(TaskKind::Materialize))?;
-
-            work.cancel_scheduled(
-                &tx,
-                &token.catalog_id,
-                token.table_uuid,
-                TaskKind::Materialize,
-            )
-            .await?;
-
             let wal_state: WalStateValue = tx
                 .get(table.record(TableRecordType::WalState))
                 .await?
@@ -295,24 +248,19 @@ impl Metadata {
                 .transpose()?
                 .unwrap_or_default();
 
-            if work.materialized_next < wal_state.next_sequence
-                && let Some((ready_key, ready_value)) =
-                    work.enqueue(&token.catalog_id, token.table_uuid, now)?
-            {
-                tx.put(ready_key, ready_value)?;
-            }
-
-            if work.reconciliation.is_none() && work.desired_revision > work.reconciled_revision {
-                work.schedule_now(
-                    &tx,
-                    &token.catalog_id,
-                    token.table_uuid,
-                    TaskKind::Reconcile,
-                    now,
-                )?;
-            }
-
-            tx.put(work_key.clone(), encode(&work)?)?;
+            let mut machine = TableStateMachine::from_state(table, work);
+            machine.complete_rebase(
+                &tx,
+                crate::state::RebaseCompletion {
+                    rebase_id,
+                    target_snapshot_id: pending.target_snapshot_id,
+                    desired_revision,
+                    index_rebase_seq: next_seq,
+                    next_sequence: wal_state.next_sequence,
+                },
+                now,
+            )?;
+            machine.save(&tx).await?;
             if commit_tx(tx).await? {
                 return Ok(());
             }

@@ -35,8 +35,8 @@ pub(crate) enum TableRecordType {
     WalState = 0x01,
     // Key: TableKey::wal_batch(sequence: u64); value: BatchMetadata.
     WalBatch = 0x02,
-    // Key: TableKey::record(TableWork); value: TableWork.
-    TableWork = 0x03,
+    // Key: TableKey::record(TableState); value: TableState.
+    TableState = 0x03,
     // Key: TableKey::data_file(path: &str); value: VersionedDataFile.
     DataFile = 0x04,
     // Key: TableKey::deletion_vector(target: &str, revision: u64); value: VersionedDeletionVector.
@@ -367,7 +367,7 @@ mod tests {
         let keys = [
             table.record(TableRecordType::WalState),
             table.wal_batch(257),
-            table.record(TableRecordType::TableWork),
+            table.record(TableRecordType::TableState),
             table.data_file("data/\0é"),
             table.deletion_vector("data/\0é", 256),
             table.current_deletion_vector("data/\0é"),

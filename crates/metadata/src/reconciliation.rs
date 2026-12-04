@@ -11,9 +11,10 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    Error, Metadata, Result, Task, TaskToken, VersionedDataFile, VersionedDeletionVector,
-    encoding::{ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, decode, encode},
-    tasks::{TableWork, Target, TaskKind},
+    Error, IngestionState, LifecycleState, Metadata, ReconciliationState, Result, Task, TaskToken,
+    VersionedDataFile, VersionedDeletionVector,
+    encoding::{TableKey, TableRecordType, decode},
+    state::{PrepareCommitOutcome, TableStateMachine},
 };
 
 pub const RECONCILIATION_ID_PROPERTY: &str = "airfoil.reconciliation-id";
@@ -48,13 +49,29 @@ impl Metadata {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "reading reconciliation input");
 
         let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-        let (work, assignment) = self.active_assignment(&tx, token).await?;
+        let (state, assignment) = self.active_assignment(&tx, token).await?;
         let Task::Reconcile { plan } = assignment.task else {
             return Err(Error::InvalidTaskResult);
         };
-        if work.reconciliation_plan.as_ref() != Some(&plan) {
-            return Err(Error::InvalidTaskState);
-        }
+        let is_prepared = match &state.lifecycle {
+            LifecycleState::Active {
+                ingestion:
+                    IngestionState::Normal {
+                        reconciliation: ReconciliationState::Planned { plan: active, .. },
+                        ..
+                    },
+                ..
+            } if active == &plan => false,
+            LifecycleState::Active {
+                ingestion:
+                    IngestionState::Normal {
+                        reconciliation: ReconciliationState::Prepared { plan: active, .. },
+                        ..
+                    },
+                ..
+            } if active == &plan => true,
+            _ => return Err(Error::InvalidTaskState),
+        };
         let table = TableKey::for_token(token);
         let mut files = Vec::new();
         let scan = table.scan(TableRecordType::DataFile);
@@ -100,11 +117,15 @@ impl Metadata {
                 removed_vectors.push(vector);
             }
         }
-        let prepared = tx
-            .get(table.record(TableRecordType::PreparedCommit))
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
+        let prepared = if is_prepared {
+            Some(decode(
+                &tx.get(table.record(TableRecordType::PreparedCommit))
+                    .await?
+                    .ok_or(Error::InvalidTaskState)?,
+            )?)
+        } else {
+            None
+        };
         Ok(ReconciliationInput {
             plan,
             files,
@@ -147,27 +168,33 @@ impl Metadata {
             if self.ignore_task_result(&tx, token).await? {
                 return Ok(());
             }
-            let (work, _) = self.active_assignment(&tx, token).await?;
-            if work.reconciliation_plan.as_ref() != Some(&input.plan) {
-                return Err(Error::TaskFenced);
-            }
-            if let Some(bytes) = tx.get(&prepared_key).await? {
-                let prepared: PreparedCommit = decode(&bytes)?;
-                if prepared != commit {
-                    return Err(Error::InvalidPreparedCommit);
-                }
-                break;
-            }
-            tx.put(prepared_key.clone(), encode(&commit)?)?;
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
+            let (state, _) = self.active_assignment(&tx, token).await?;
+            let mut machine = TableStateMachine::from_state(table_key, state);
+            match machine.mark_commit_prepared(&tx, &input.plan, &commit)? {
+                PrepareCommitOutcome::AlreadyPrepared => {
+                    let prepared: PreparedCommit = decode(
+                        &tx.get(&prepared_key)
+                            .await?
+                            .ok_or(Error::InvalidTaskState)?,
+                    )?;
+                    if prepared != commit {
+                        return Err(Error::InvalidPreparedCommit);
                     }
                     break;
                 }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
+                PrepareCommitOutcome::NewlyPrepared => {
+                    machine.save(&tx).await?;
+                    match tx.commit().await {
+                        Ok(handle) => {
+                            if let Some(handle) = handle {
+                                handle.await_durable().await?;
+                            }
+                            break;
+                        }
+                        Err(error) if error.kind() == ErrorKind::Transaction => continue,
+                        Err(error) => return Err(error.into()),
+                    }
+                }
             }
         }
 
@@ -183,8 +210,7 @@ impl Metadata {
         if table.metadata().uuid() != token.table_uuid {
             return Err(Error::ReconciliationConflict);
         }
-        let already_committed =
-            commit_in_ancestry(table.metadata(), snapshot_id, &input.plan);
+        let already_committed = commit_in_ancestry(table.metadata(), snapshot_id, &input.plan);
         if !already_committed {
             if table.metadata().current_snapshot_id() != input.plan.base_snapshot_id {
                 return Err(Error::ReconciliationConflict);
@@ -209,52 +235,18 @@ impl Metadata {
         }
 
         // Confirmation follows an observed catalog effect, even if the submitting lease expired.
-        let key = table_key.record(TableRecordType::TableWork);
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             if self.ignore_task_result(&tx, token).await? {
                 return Ok(());
             }
-            let mut work: TableWork = decode(&tx.get(&key).await?.ok_or(Error::TaskFenced)?)?;
-            if work.reconciliation_plan.as_ref() != Some(&input.plan) {
-                return Err(Error::TaskFenced);
-            }
-            let target = Target {
-                catalog_id: token.catalog_id.clone(),
-                table_uuid: token.table_uuid,
-                kind: TaskKind::Reconcile,
-            };
-            if let Some(scheduled) = work.reconciliation.take() {
-                tx.delete(
-                    ReadyWorkKey {
-                        target: &target,
-                        at: scheduled.eligible_at,
-                    }
-                    .encode(),
-                )?;
-                if let Some(assignment) = scheduled.assignment {
-                    let worker_key = WorkerAssignmentKey::for_token(&assignment.token).encode();
-                    if tx
-                        .get(&worker_key)
-                        .await?
-                        .map(|bytes| decode::<crate::TaskAssignment>(&bytes))
-                        .transpose()?
-                        .as_ref()
-                        == Some(&assignment)
-                    {
-                        tx.delete(worker_key)?;
-                    }
-                }
-            }
-            self.prune_completion_receipts(&tx, token, self.clock.now())
-                .await?;
-            work.reconciled_revision = input.plan.target_revision;
-            work.reconciled_snapshot_id = Some(snapshot_id);
-            work.reconciliation_plan = None;
-            work.enqueue_reconciliation(&tx, token, self.clock.now())?;
-            tx.put(key.clone(), encode(&work)?)?;
-            tx.delete(prepared_key.clone())?;
-            tx.delete(table_key.task_failure(TaskKind::Reconcile))?;
+            let mut machine = TableStateMachine::load_optional(&tx, table_key)
+                .await?
+                .ok_or(Error::TaskFenced)?;
+            let now = self.clock.now();
+            self.prune_completion_receipts(&tx, token, now).await?;
+            machine.confirm_reconciliation(&tx, &input.plan, snapshot_id, now)?;
+            machine.save(&tx).await?;
             match tx.commit().await {
                 Ok(handle) => {
                     if let Some(handle) = handle {

@@ -82,7 +82,7 @@ async fn rebases_append_reconciliation_directly_on_external_rewrite()
     assert_eq!(debug.state.reconciled_snapshot_id, Some(s2));
     assert_eq!(debug.state.reconciled_revision, 1);
     assert_eq!(debug.state.desired_revision, 2);
-    assert!(debug.state.pending_rebase.is_none());
+    assert!(debug.state.pending_rebase().is_none());
     assert!(debug.pending_rebase.is_none());
 
     // Next claim immediately dispatches Reconcile anchored at S2 with only F2.
@@ -365,7 +365,7 @@ async fn resuming_halted_table_with_pending_rebase_reschedules_rebase_only()
         .metadata
         .fail_task(&rebase_task.token, TaskFailureCode::TableNotFound)
         .await?;
-    assert!(fixture.debug_table().await?.state.halted);
+    assert!(fixture.debug_table().await?.state.is_halted());
 
     // Resuming must reschedule ONLY RebaseIndex (not Reconcile against stale S1).
     fixture
@@ -697,7 +697,8 @@ async fn replace_snapshot(
         Some(metadata.next_row_id()),
     );
     list_writer.add_manifests([manifest].into_iter())?;
-    let assigned_rows = list_writer.next_row_id().ok_or("missing row ids")? - metadata.next_row_id();
+    let assigned_rows =
+        list_writer.next_row_id().ok_or("missing row ids")? - metadata.next_row_id();
     list_writer.close().await?;
 
     let snapshot = Snapshot::builder()
