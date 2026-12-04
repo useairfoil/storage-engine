@@ -41,4 +41,3 @@ serde.workspace = true
 serde_json.workspace = true
 slatedb.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-typetag.workspace = true

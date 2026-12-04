@@ -4983,11 +4983,13 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "crc32fast",
  "futures",
  "iceberg",
  "iceberg-catalog-rest",
  "insta",
  "object_store 0.14.1",
+ "roaring",
  "se-common",
  "se-iceberg",
  "serde",
@@ -5286,7 +5288,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "typetag",
  "uuid",
 ]
 

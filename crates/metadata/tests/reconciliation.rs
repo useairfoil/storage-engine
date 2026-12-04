@@ -1101,39 +1101,27 @@ async fn prepare_vectors(
 async fn live_manifest_files(
     table: &Table,
 ) -> Result<(Vec<String>, Vec<DeletionVectorMetadata>), Box<dyn std::error::Error>> {
-    let snapshot = table
-        .metadata()
-        .current_snapshot()
-        .ok_or("missing snapshot")?;
-    let manifests = table.manifest_list_reader(snapshot).load().await?;
-    let mut data_files = Vec::new();
-    let mut vectors = Vec::new();
+    let (data, deletes) = se_iceberg::testing::live_manifest_files(table).await?;
+    let mut data_files: Vec<String> = data.into_iter().map(|f| f.file_path().to_owned()).collect();
+    let mut vectors = Vec::with_capacity(deletes.len());
 
-    for manifest in manifests.entries() {
-        let manifest = manifest.load_manifest(table.file_io()).await?;
-        for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
-            let file = entry.data_file();
-            if file.content_type() == DataContentType::Data {
-                data_files.push(file.file_path().to_owned());
-            } else {
-                assert_eq!(file.content_type(), DataContentType::PositionDeletes);
-                assert_eq!(file.file_format(), DataFileFormat::Puffin);
-                vectors.push(DeletionVectorMetadata {
-                    puffin_path: file.file_path().to_owned(),
-                    target_file: file
-                        .referenced_data_file()
-                        .ok_or("missing target")?
-                        .to_owned(),
-                    cardinality: file.record_count(),
-                    file_size: file.file_size_in_bytes(),
-                    offset: file.content_offset().ok_or("missing offset")?.try_into()?,
-                    length: file
-                        .content_size_in_bytes()
-                        .ok_or("missing length")?
-                        .try_into()?,
-                });
-            }
-        }
+    for file in deletes {
+        assert_eq!(file.content_type(), DataContentType::PositionDeletes);
+        assert_eq!(file.file_format(), DataFileFormat::Puffin);
+        vectors.push(DeletionVectorMetadata {
+            puffin_path: file.file_path().to_owned(),
+            target_file: file
+                .referenced_data_file()
+                .ok_or("missing target")?
+                .to_owned(),
+            cardinality: file.record_count(),
+            file_size: file.file_size_in_bytes(),
+            offset: file.content_offset().ok_or("missing offset")?.try_into()?,
+            length: file
+                .content_size_in_bytes()
+                .ok_or("missing length")?
+                .try_into()?,
+        });
     }
 
     data_files.sort();

@@ -1,12 +1,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use iceberg::{
-    Catalog, CatalogBuilder, TableCommit, TableIdent, TableRequirement, TableUpdate,
+    Catalog, CatalogBuilder, TableCommit, TableIdent, TableRequirement,
     io::MemoryStorageFactory,
     spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, MAIN_BRANCH,
-        ManifestListWriter, ManifestWriterBuilder, Operation, Snapshot, SnapshotReference,
-        SnapshotRetention, Struct, Summary,
+        Struct,
     },
     table::Table,
     transaction::Transaction,
@@ -15,7 +14,7 @@ use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalog, RestCatalogBuilde
 use se_iceberg::{
     publication::prepare_upsert,
     rewrite::{ExternalSnapshotOutcome, inspect_external_snapshots},
-    testing::{MockRestCatalog, test_table},
+    testing::{MockRestCatalog, commit_external_replace, test_table},
 };
 use uuid::Uuid;
 
@@ -336,89 +335,7 @@ async fn replace_commit(
     live_data: Vec<DataFile>,
     live_deletes: Vec<DataFile>,
 ) -> Result<Table, Box<dyn std::error::Error>> {
-    let metadata = table.metadata();
-    let token = Uuid::new_v4();
-    let snapshot_id = i64::from_be_bytes(token.as_bytes()[..8].try_into()?) & i64::MAX;
-    let sequence = metadata.next_sequence_number();
-    let root = format!(
-        "{}/metadata/{token}",
-        metadata.location().trim_end_matches('/')
-    );
-    let mut manifests = Vec::new();
-    for (files, is_deletes) in [(live_data, false), (live_deletes, true)] {
-        if files.is_empty() {
-            continue;
-        }
-        let builder = ManifestWriterBuilder::new(
-            table
-                .file_io()
-                .new_output(format!("{root}-{}.avro", manifests.len()))?,
-            Some(snapshot_id),
-            metadata.current_schema().clone(),
-            metadata.default_partition_spec().as_ref().clone(),
-        );
-        let mut writer = if is_deletes {
-            builder.build_v3_deletes()
-        } else {
-            builder.build_v3_data()
-        };
-        for file in files {
-            writer.add_file(file, sequence)?;
-        }
-        manifests.push(writer.write_manifest_file().await?);
-    }
-    let manifest_list = format!("{root}-list.avro");
-    let mut writer = ManifestListWriter::v3(
-        table.file_io().new_output(&manifest_list)?.writer().await?,
-        snapshot_id,
-        metadata.current_snapshot_id(),
-        sequence,
-        Some(metadata.next_row_id()),
-    );
-    writer.add_manifests(manifests.into_iter())?;
-    let assigned_rows = writer.next_row_id().ok_or("missing row ids")? - metadata.next_row_id();
-    writer.close().await?;
-
-    let snapshot = Snapshot::builder()
-        .with_snapshot_id(snapshot_id)
-        .with_parent_snapshot_id(metadata.current_snapshot_id())
-        .with_sequence_number(sequence)
-        .with_schema_id(metadata.current_schema_id())
-        .with_manifest_list(manifest_list)
-        .with_timestamp_ms(metadata.last_updated_ms() + 1)
-        .with_row_range(metadata.next_row_id(), assigned_rows)
-        .with_summary(Summary {
-            operation: Operation::Replace,
-            additional_properties: HashMap::new(),
-        })
-        .build();
-
-    catalog
-        .update_table(
-            TableCommit::builder()
-                .ident(table.identifier().clone())
-                .requirements(vec![
-                    TableRequirement::UuidMatch {
-                        uuid: metadata.uuid(),
-                    },
-                    TableRequirement::RefSnapshotIdMatch {
-                        r#ref: MAIN_BRANCH.into(),
-                        snapshot_id: metadata.current_snapshot_id(),
-                    },
-                ])
-                .updates(vec![
-                    TableUpdate::AddSnapshot { snapshot },
-                    TableUpdate::SetSnapshotRef {
-                        ref_name: MAIN_BRANCH.into(),
-                        reference: SnapshotReference::new(
-                            snapshot_id,
-                            SnapshotRetention::branch(None, None, None),
-                        ),
-                    },
-                ])
-                .build(),
-        )
-        .await?;
+    commit_external_replace(catalog, table, live_data, live_deletes).await?;
     Ok(server
         .table(table.identifier())
         .ok_or("missing updated table")?)

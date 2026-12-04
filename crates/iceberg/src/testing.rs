@@ -14,19 +14,24 @@ use axum::{
     routing::{get, post},
 };
 use iceberg::{
-    NamespaceIdent, TableCommit, TableIdent, TableRequirement, TableUpdate,
-    io::FileIO,
+    Catalog, ErrorKind, NamespaceIdent, TableCommit, TableIdent, TableRequirement, TableUpdate,
+    io::{FileIO, FileIOBuilder, MemoryStorageFactory, Storage, StorageConfig, StorageFactory},
+    puffin::{DELETION_VECTOR_V1, PuffinReader},
     spec::{
-        FormatVersion, NestedField, PrimitiveType, Schema, SortOrder, TableMetadataBuilder, Type,
+        DataContentType, DataFile, FormatVersion, MAIN_BRANCH, ManifestListWriter,
+        ManifestWriterBuilder, NestedField, Operation, PrimitiveType, Schema, Snapshot,
+        SnapshotReference, SnapshotRetention, SortOrder, Summary, TableMetadataBuilder, Type,
         UnboundPartitionSpec,
     },
     table::Table,
 };
-use serde::Deserialize;
+use roaring::RoaringTreemap;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 const NAMESPACE_SEPARATOR: char = '\x1f';
+const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitFault {
@@ -65,6 +70,11 @@ pub struct MockRestCatalog {
     addr: SocketAddr,
     state: Arc<MockCatalogState>,
     handle: tokio::task::JoinHandle<()>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedMemoryStorageFactory {
+    storage: Arc<dyn Storage>,
 }
 
 #[derive(Default)]
@@ -110,12 +120,33 @@ pub fn test_table(
         ))])
         .build()?;
 
+    test_table_with_schema(
+        ident,
+        uuid,
+        schema,
+        SortOrder::unsorted_order(),
+        format_version,
+        properties,
+        FileIO::new_with_memory(),
+    )
+}
+
+/// Builds an in-memory Iceberg table with custom schema, sort order, and FileIO.
+pub fn test_table_with_schema(
+    ident: TableIdent,
+    uuid: Uuid,
+    schema: Schema,
+    sort_order: SortOrder,
+    format_version: FormatVersion,
+    properties: HashMap<String, String>,
+    file_io: FileIO,
+) -> iceberg::Result<Table> {
     let location = format!("memory://{}", ident.name);
     let metadata_location = format!("{location}/metadata/00000-{uuid}.metadata.json");
     let metadata = TableMetadataBuilder::new(
         schema,
         UnboundPartitionSpec::default(),
-        SortOrder::unsorted_order(),
+        sort_order,
         location,
         format_version,
         properties,
@@ -129,8 +160,228 @@ pub fn test_table(
         .identifier(ident)
         .metadata(metadata)
         .metadata_location(metadata_location)
-        .file_io(FileIO::new_with_memory())
+        .file_io(file_io)
         .build()
+}
+
+/// Loads all live data files and delete files from a table's current snapshot.
+pub async fn live_manifest_files(table: &Table) -> iceberg::Result<(Vec<DataFile>, Vec<DataFile>)> {
+    let snapshot = table.metadata().current_snapshot().ok_or_else(|| {
+        iceberg::Error::new(ErrorKind::DataInvalid, "table has no current snapshot")
+    })?;
+    let list = table.manifest_list_reader(snapshot).load().await?;
+    let mut data = Vec::new();
+    let mut deletes = Vec::new();
+
+    for manifest in list.entries() {
+        let entries = manifest.load_manifest(table.file_io()).await?;
+        for entry in entries.entries().iter().filter(|e| e.is_alive()) {
+            let file = entry.data_file().clone();
+            if file.content_type() == DataContentType::Data {
+                data.push(file);
+            } else {
+                deletes.push(file);
+            }
+        }
+    }
+
+    Ok((data, deletes))
+}
+
+/// Reads and validates a Puffin v3 deletion vector including size, magic, CRC32, and cardinality.
+pub async fn read_and_verify_dv(table: &Table, dv: &DataFile) -> iceberg::Result<RoaringTreemap> {
+    let expected_target = dv.referenced_data_file().ok_or_else(|| {
+        iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            "deletion vector missing referenced_data_file",
+        )
+    })?;
+    let input = table.file_io().new_input(dv.file_path())?;
+    let actual_size = input.metadata().await?.size;
+    if actual_size != dv.file_size_in_bytes() {
+        return Err(iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "Puffin file size mismatch for {}: actual={actual_size}, manifest={}",
+                dv.file_path(),
+                dv.file_size_in_bytes()
+            ),
+        ));
+    }
+
+    let reader = PuffinReader::new(input);
+    let meta = reader.file_metadata().await?;
+    let blob_meta = meta
+        .blobs()
+        .iter()
+        .find(|b| {
+            b.blob_type() == DELETION_VECTOR_V1
+                && i64::try_from(b.offset()).ok() == dv.content_offset()
+        })
+        .ok_or_else(|| {
+            iceberg::Error::new(
+                ErrorKind::DataInvalid,
+                "matching deletion-vector-v1 blob not found in Puffin file",
+            )
+        })?;
+
+    if i64::try_from(blob_meta.length()).ok() != dv.content_size_in_bytes()
+        || blob_meta
+            .properties()
+            .get("referenced-data-file")
+            .map(String::as_str)
+            != Some(expected_target.as_str())
+        || blob_meta.properties().get("cardinality").map(String::as_str)
+            != Some(dv.record_count().to_string().as_str())
+    {
+        return Err(iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            "Puffin deletion vector blob metadata mismatch",
+        ));
+    }
+
+    let blob = reader.blob(blob_meta).await?;
+    let data = blob.data();
+    if data.len() < 12 {
+        return Err(iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            "deletion vector blob too short",
+        ));
+    }
+
+    // PANIC: `data.len() >= 12` guarantees a 4-byte length prefix and 4-byte CRC32 trailer.
+    let declared_len = u32::from_be_bytes(data[0..4].try_into().unwrap()) as usize;
+    if declared_len != data.len() - 8 || data[4..8] != DV_MAGIC {
+        return Err(iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            "invalid deletion vector length prefix or magic bytes",
+        ));
+    }
+
+    let payload = &data[4..data.len() - 4];
+    // PANIC: `data.len() >= 12` guarantees a 4-byte trailing CRC32 slice.
+    let stored_crc = u32::from_be_bytes(data[data.len() - 4..].try_into().unwrap());
+    if stored_crc != crc32fast::hash(payload) {
+        return Err(iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            "deletion vector CRC32 checksum mismatch",
+        ));
+    }
+
+    let bitmap = RoaringTreemap::deserialize_from(&data[8..data.len() - 4])
+        .map_err(|err| iceberg::Error::new(ErrorKind::DataInvalid, err.to_string()))?;
+    if bitmap.len() != dv.record_count() {
+        return Err(iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            format!(
+                "deletion vector cardinality mismatch: bitmap={}, manifest={}",
+                bitmap.len(),
+                dv.record_count()
+            ),
+        ));
+    }
+
+    Ok(bitmap)
+}
+
+/// Commits an external Iceberg v3 `Operation::Replace` snapshot containing the supplied live files.
+pub async fn commit_external_replace(
+    catalog: &impl Catalog,
+    table: &Table,
+    live_data: Vec<DataFile>,
+    live_deletes: Vec<DataFile>,
+) -> iceberg::Result<()> {
+    let metadata = table.metadata();
+    let token = Uuid::new_v4();
+    // PANIC: UUID bytes always have length 16, so the first 8 bytes fit `[u8; 8]`.
+    let snapshot_id = i64::from_be_bytes(token.as_bytes()[..8].try_into().unwrap()) & i64::MAX;
+    let sequence = metadata.next_sequence_number();
+    let root = format!(
+        "{}/metadata/{token}",
+        metadata.location().trim_end_matches('/')
+    );
+    let mut manifests = Vec::new();
+
+    for (files, is_deletes) in [(live_data, false), (live_deletes, true)] {
+        if files.is_empty() {
+            continue;
+        }
+        let builder = ManifestWriterBuilder::new(
+            table
+                .file_io()
+                .new_output(format!("{root}-{}.avro", manifests.len()))?,
+            Some(snapshot_id),
+            metadata.current_schema().clone(),
+            metadata.default_partition_spec().as_ref().clone(),
+        );
+        let mut writer = if is_deletes {
+            builder.build_v3_deletes()
+        } else {
+            builder.build_v3_data()
+        };
+        for file in files {
+            writer.add_file(file, sequence)?;
+        }
+        manifests.push(writer.write_manifest_file().await?);
+    }
+
+    let manifest_list = format!("{root}-list.avro");
+    let mut list_writer = ManifestListWriter::v3(
+        table.file_io().new_output(&manifest_list)?.writer().await?,
+        snapshot_id,
+        metadata.current_snapshot_id(),
+        sequence,
+        Some(metadata.next_row_id()),
+    );
+    list_writer.add_manifests(manifests.into_iter())?;
+    let assigned_rows = list_writer
+        .next_row_id()
+        .ok_or_else(|| iceberg::Error::new(ErrorKind::DataInvalid, "missing row ids"))?
+        - metadata.next_row_id();
+    list_writer.close().await?;
+
+    let snapshot = Snapshot::builder()
+        .with_snapshot_id(snapshot_id)
+        .with_parent_snapshot_id(metadata.current_snapshot_id())
+        .with_sequence_number(sequence)
+        .with_schema_id(metadata.current_schema_id())
+        .with_manifest_list(manifest_list)
+        .with_timestamp_ms(metadata.last_updated_ms() + 1)
+        .with_row_range(metadata.next_row_id(), assigned_rows)
+        .with_summary(Summary {
+            operation: Operation::Replace,
+            additional_properties: HashMap::new(),
+        })
+        .build();
+
+    catalog
+        .update_table(
+            TableCommit::builder()
+                .ident(table.identifier().clone())
+                .requirements(vec![
+                    TableRequirement::UuidMatch {
+                        uuid: metadata.uuid(),
+                    },
+                    TableRequirement::RefSnapshotIdMatch {
+                        r#ref: MAIN_BRANCH.into(),
+                        snapshot_id: metadata.current_snapshot_id(),
+                    },
+                ])
+                .updates(vec![
+                    TableUpdate::AddSnapshot { snapshot },
+                    TableUpdate::SetSnapshotRef {
+                        ref_name: MAIN_BRANCH.into(),
+                        reference: SnapshotReference::new(
+                            snapshot_id,
+                            SnapshotRetention::branch(None, None, None),
+                        ),
+                    },
+                ])
+                .build(),
+        )
+        .await?;
+
+    Ok(())
 }
 
 impl MockRestCatalog {
@@ -263,6 +514,42 @@ impl MockRestCatalog {
 impl Drop for MockRestCatalog {
     fn drop(&mut self) {
         self.handle.abort();
+    }
+}
+
+impl SharedMemoryStorageFactory {
+    /// Creates a new storage factory backed by a single shared in-memory storage instance.
+    pub fn new() -> iceberg::Result<Arc<Self>> {
+        let storage = MemoryStorageFactory.build(&StorageConfig::default())?;
+        Ok(Arc::new(Self { storage }))
+    }
+
+    /// Builds a `FileIO` backed by this shared in-memory storage.
+    pub fn file_io(self: &Arc<Self>) -> FileIO {
+        FileIOBuilder::new(self.clone()).build()
+    }
+}
+
+impl Serialize for SharedMemoryStorageFactory {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(
+            "SharedMemoryStorageFactory is not serializable",
+        ))
+    }
+}
+
+impl<'de> Deserialize<'de> for SharedMemoryStorageFactory {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(
+            "SharedMemoryStorageFactory is not deserializable",
+        ))
+    }
+}
+
+#[typetag::serde(name = "se.iceberg.testing.shared_memory_storage_factory")]
+impl StorageFactory for SharedMemoryStorageFactory {
+    fn build(&self, _: &StorageConfig) -> iceberg::Result<Arc<dyn Storage>> {
+        Ok(self.storage.clone())
     }
 }
 
