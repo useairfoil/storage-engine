@@ -9,9 +9,9 @@ mod sort;
 pub mod upsert;
 mod write;
 
+pub use index::TableIndex;
 #[cfg(feature = "test-util")]
 pub use index::testing;
-pub use index::TableIndex;
 
 pub const INDEX_FORMAT_VERSION: u32 = 1;
 

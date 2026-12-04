@@ -260,7 +260,10 @@ async fn load_external_vectors<'a>(
 
     for metadata in vectors {
         let bitmap = read_vector(table, metadata).await?;
-        loaded.insert(metadata.target_file.as_str(), ExternalVector { metadata, bitmap });
+        loaded.insert(
+            metadata.target_file.as_str(),
+            ExternalVector { metadata, bitmap },
+        );
         heartbeat.beat().await?;
     }
 

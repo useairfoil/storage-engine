@@ -58,7 +58,9 @@ async fn append_v2_recovers_from_uncertain_commits_and_garbage_collects_wal()
     assert!(!harness.list_objects(&wal_prefix).await?.is_empty());
 
     // Fault 1: HTTP 500 BEFORE catalog applies commit — worker retries cleanly.
-    harness.server.fail_next_commit(CommitFault::FailBeforeApply);
+    harness
+        .server
+        .fail_next_commit(CommitFault::FailBeforeApply);
     harness.start_workers(1);
     let rev = harness.wait_for_reconciled(table_uuid, 1).await?;
     assert_append_oracle(&harness.catalog, &ident, &oracle).await?;
@@ -123,7 +125,9 @@ async fn upsert_recovers_from_uncertain_dv_replacement_commits()
     harness
         .ingest_batch(table_uuid, &ident, v0_batch(&batch2, false)?)
         .await?;
-    harness.server.fail_next_commit(CommitFault::FailBeforeApply);
+    harness
+        .server
+        .fail_next_commit(CommitFault::FailBeforeApply);
     harness.server.fail_next_commit(CommitFault::ApplyThenFail);
     let rev = harness.wait_for_reconciled(table_uuid, rev + 1).await?;
     assert_upsert_oracle(&harness.catalog, &ident, &oracle).await?;

@@ -12,7 +12,6 @@ use iceberg::{
         SnapshotRetention, Struct, Summary,
     },
     table::Table,
-    transaction::Transaction,
 };
 use se_common::clock::SystemClock;
 use se_iceberg::testing::test_table;
@@ -639,28 +638,23 @@ async fn prepare_append(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut action = Transaction::new(table)
-        .fast_append()
-        .set_commit_uuid(input.plan.id)
-        .set_snapshot_properties(HashMap::from([
+    let prepared = se_iceberg::snapshot::prepare_append(
+        table,
+        input.plan.id,
+        files,
+        HashMap::from([
             (RECONCILIATION_ID_PROPERTY.into(), input.plan.id.to_string()),
             (
                 REVISION_PROPERTY.into(),
                 input.plan.target_revision.to_string(),
             ),
-        ]))
-        .add_data_files(files)
-        .prepare(table)
-        .await?;
-
-    let mut requirements = action.take_requirements();
-    requirements.push(TableRequirement::CurrentSchemaIdMatch {
-        current_schema_id: table.metadata().current_schema_id(),
-    });
+        ]),
+    )
+    .await?;
 
     Ok(PreparedCommit {
-        updates: action.take_updates(),
-        requirements,
+        updates: prepared.updates,
+        requirements: prepared.requirements,
     })
 }
 

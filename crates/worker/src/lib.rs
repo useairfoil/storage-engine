@@ -250,6 +250,17 @@ impl Error {
     }
 }
 
+impl From<se_iceberg::snapshot::Error> for Error {
+    fn from(error: se_iceberg::snapshot::Error) -> Self {
+        match error {
+            se_iceberg::snapshot::Error::Iceberg(error) => Self::Iceberg(error),
+            se_iceberg::snapshot::Error::IncompatibleTable(reason) => {
+                Self::InvalidReconciliation(reason.into())
+            }
+        }
+    }
+}
+
 fn classify_iceberg_error(error: &iceberg::Error) -> TaskFailureCode {
     match error.kind() {
         iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound => {

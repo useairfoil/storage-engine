@@ -231,7 +231,10 @@ pub async fn read_and_verify_dv(table: &Table, dv: &DataFile) -> iceberg::Result
             .get("referenced-data-file")
             .map(String::as_str)
             != Some(expected_target.as_str())
-        || blob_meta.properties().get("cardinality").map(String::as_str)
+        || blob_meta
+            .properties()
+            .get("cardinality")
+            .map(String::as_str)
             != Some(dv.record_count().to_string().as_str())
     {
         return Err(iceberg::Error::new(

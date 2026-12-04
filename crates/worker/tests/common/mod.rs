@@ -469,14 +469,15 @@ impl WorkerHarness {
         if table.metadata().current_snapshot_id() != plan.base_snapshot_id {
             let plan_id = plan.id.to_string();
             let target_revision = plan.target_revision.to_string();
-            let outcome = se_iceberg::rewrite::inspect_external_snapshots(
+            let outcome = se_iceberg::snapshot::inspect_external_snapshots(
                 &table,
                 plan.base_snapshot_id,
                 (se_metadata::RECONCILIATION_ID_PROPERTY, &plan_id),
                 (se_metadata::REVISION_PROPERTY, &target_revision),
             )
             .await?;
-            let se_iceberg::rewrite::ExternalSnapshotOutcome::PureRewrite(rewrite) = outcome else {
+            let se_iceberg::snapshot::ExternalSnapshotOutcome::PureRewrite(rewrite) = outcome
+            else {
                 return Err(format!("unexpected external snapshot outcome: {outcome:?}").into());
             };
             let request = reconciliation::build_rebase_request(&table, rewrite)?;

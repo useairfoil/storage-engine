@@ -110,9 +110,12 @@ impl ProtoValue for IndexStateValue {
         Ok(pb::IndexState {
             applied_through: self.applied_through,
             rebase_seq: self.rebase_seq,
-            identifiers: self.identifiers.as_ref().map(|fields| pb::IdentifierSchema {
-                fields: to_identifier_fields(fields),
-            }),
+            identifiers: self
+                .identifiers
+                .as_ref()
+                .map(|fields| pb::IdentifierSchema {
+                    fields: to_identifier_fields(fields),
+                }),
         })
     }
 

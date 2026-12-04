@@ -36,13 +36,21 @@ async fn worker_rebases_upsert_table_across_external_compaction_and_subsequent_u
     // 1. Ingest batch 1 (id=1,2,3) and let worker materialize + reconcile -> S1.
     harness.start_workers(1);
     harness
-        .ingest_batch(table_uuid, &ident, user_batch(vec![1, 2, 3], vec!["Alice", "Bob", "Carol"])?)
+        .ingest_batch(
+            table_uuid,
+            &ident,
+            user_batch(vec![1, 2, 3], vec!["Alice", "Bob", "Carol"])?,
+        )
         .await?;
     harness.wait_for_reconciled(table_uuid, 1).await?;
 
     // 2. Ingest batch 2 (update id=2 -> "Bob2", insert id=4) -> S2 (F1 + F2 + DV1(F1)).
     harness
-        .ingest_batch(table_uuid, &ident, user_batch(vec![2, 4], vec!["Bob2", "Dave"])?)
+        .ingest_batch(
+            table_uuid,
+            &ident,
+            user_batch(vec![2, 4], vec!["Bob2", "Dave"])?,
+        )
         .await?;
     harness.wait_for_reconciled(table_uuid, 2).await?;
 
@@ -64,7 +72,11 @@ async fn worker_rebases_upsert_table_across_external_compaction_and_subsequent_u
 
     // 3. Ingest batch 3 (update id=1 -> "Alice2", insert id=5) and run Materialize only.
     harness
-        .ingest_batch(table_uuid, &ident, user_batch(vec![1, 5], vec!["Alice2", "Eve"])?)
+        .ingest_batch(
+            table_uuid,
+            &ident,
+            user_batch(vec![1, 5], vec!["Alice2", "Eve"])?,
+        )
         .await?;
     harness.start_workers(1);
     harness.wait_for_desired(table_uuid, 3).await?;
@@ -91,7 +103,10 @@ async fn worker_rebases_upsert_table_across_external_compaction_and_subsequent_u
     let s3_table = harness
         .commit_external_replace(&s2_table, vec![compacted_file, f2], vec![])
         .await?;
-    let s3_id = s3_table.metadata().current_snapshot_id().ok_or("missing S3")?;
+    let s3_id = s3_table
+        .metadata()
+        .current_snapshot_id()
+        .ok_or("missing S3")?;
 
     // 5. Restart worker: Reconcile detects S3 -> RebaseIndex remaps pk-index & rewrites DV -> commits on S3.
     harness.start_workers(1);
@@ -258,7 +273,10 @@ async fn worker_rebases_append_table_directly_across_external_compaction()
     let s2_table = harness
         .commit_external_replace(&s1_table, vec![compacted_file], vec![])
         .await?;
-    let s2_id = s2_table.metadata().current_snapshot_id().ok_or("missing S2")?;
+    let s2_id = s2_table
+        .metadata()
+        .current_snapshot_id()
+        .ok_or("missing S2")?;
 
     // Worker must detect S2, rebase directly without index rebase, and commit on S2.
     harness

@@ -286,8 +286,7 @@ impl TableIndex {
     }
 
     pub(crate) async fn prepared_rebase(&self, id: Uuid) -> Result<Option<RebaseResult>> {
-        let delta: Option<PreparedRebaseDelta> =
-            self.read(&prepared_rebase_delta_key(id)).await?;
+        let delta: Option<PreparedRebaseDelta> = self.read(&prepared_rebase_delta_key(id)).await?;
         if delta.is_some() {
             self.db.flush().await?;
         }

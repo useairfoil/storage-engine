@@ -1,5 +1,5 @@
 use iceberg::table::Table;
-use se_iceberg::rewrite::{ExternalSnapshotOutcome, inspect_external_snapshots};
+use se_iceberg::snapshot::{ExternalSnapshotOutcome, inspect_external_snapshots};
 use se_metadata_client::{
     Heartbeat, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationPlan,
     TaskToken,

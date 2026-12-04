@@ -1,19 +1,16 @@
 use std::collections::{BTreeMap, HashMap};
 
 use iceberg::{
-    TableRequirement,
     spec::{
         DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, PrimitiveLiteral,
         PrimitiveType, Schema, Struct, TableMetadata,
     },
     table::Table,
-    transaction::Transaction,
 };
 use se_common::id::IdGenerator;
 use se_iceberg::{
-    publication::prepare_upsert,
-    rewrite::ExternalRewrite,
     schema::{SchemaExt, TableMode},
+    snapshot::{ExternalRewrite, prepare_append, prepare_upsert},
 };
 use se_metadata_client::{
     DataFileMetadata, DeletionVectorMetadata, ExternalDataFile, Heartbeat, PreparedCommit,
@@ -66,15 +63,8 @@ pub async fn prepare_reconciliation(
     ]);
     // Isolate artifacts from concurrent/expired preparations of the same logical plan.
     let artifact_id = rand::rng().gen_uuid();
-    let (updates, mut requirements) = if added_vectors.is_empty() && removed_vectors.is_empty() {
-        let mut commit = Transaction::new(table)
-            .fast_append()
-            .set_commit_uuid(artifact_id)
-            .set_snapshot_properties(properties)
-            .add_data_files(data_files)
-            .prepare(table)
-            .await?;
-        (commit.take_updates(), commit.take_requirements())
+    let commit = if added_vectors.is_empty() && removed_vectors.is_empty() {
+        prepare_append(table, artifact_id, data_files, properties).await?
     } else {
         let mut vectors = [Vec::new(), Vec::new()];
         for (index, changes) in [added_vectors, removed_vectors].into_iter().enumerate() {
@@ -103,35 +93,13 @@ pub async fn prepare_reconciliation(
             }
         }
         let [added, removed] = vectors;
-        let commit = prepare_upsert(table, artifact_id, data_files, added, removed, properties)
-            .await
-            .map_err(|error| Error::InvalidReconciliation(error.to_string()))?;
-        (
-            commit.updates,
-            vec![
-                TableRequirement::UuidMatch {
-                    uuid: metadata.uuid(),
-                },
-                TableRequirement::RefSnapshotIdMatch {
-                    r#ref: "main".into(),
-                    snapshot_id: plan.base_snapshot_id,
-                },
-            ],
-        )
+        prepare_upsert(table, artifact_id, data_files, added, removed, properties).await?
     };
     heartbeat.beat().await.map_err(Error::Heartbeat)?;
 
-    requirements.extend([
-        TableRequirement::CurrentSchemaIdMatch {
-            current_schema_id: metadata.current_schema_id(),
-        },
-        TableRequirement::DefaultSpecIdMatch {
-            default_spec_id: metadata.default_partition_spec_id(),
-        },
-    ]);
     Ok(PreparedCommit {
-        updates,
-        requirements,
+        updates: commit.updates,
+        requirements: commit.requirements,
     })
 }
 
@@ -252,9 +220,9 @@ fn encode_bounds(bounds: &HashMap<i32, Datum>) -> Result<BTreeMap<i32, Vec<u8>>>
 }
 
 fn extract_deletion_vector_metadata(file: &DataFile) -> Result<DeletionVectorMetadata> {
-    let target_file = file
-        .referenced_data_file()
-        .ok_or_else(|| Error::InvalidReconciliation("vector missing referenced data file".into()))?;
+    let target_file = file.referenced_data_file().ok_or_else(|| {
+        Error::InvalidReconciliation("vector missing referenced data file".into())
+    })?;
     let offset = file
         .content_offset()
         .and_then(|value| u64::try_from(value).ok())

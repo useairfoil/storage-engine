@@ -3,9 +3,7 @@ use std::sync::Arc;
 use object_store::path::Path;
 use se_iceberg::schema::{SchemaExt, TableMode};
 use se_materialization::TableIndex;
-use se_metadata_client::{
-    Heartbeat, IndexDelta, IndexRebaseDelta, TaskToken, WalClient, WalRange,
-};
+use se_metadata_client::{Heartbeat, IndexDelta, IndexRebaseDelta, TaskToken, WalClient, WalRange};
 use tracing::{Instrument, info_span, instrument};
 use uuid::Uuid;
 

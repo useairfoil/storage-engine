@@ -61,10 +61,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
     let target_file = "data/part-0001.parquet";
 
     let keys = BTreeMap::from([
-        (
-            "format_version".into(),
-            hex::encode(format_version_key()),
-        ),
+        ("format_version".into(), hex::encode(format_version_key())),
         ("epoch".into(), hex::encode(epoch_key())),
         ("state".into(), hex::encode(state_key())),
         ("row".into(), hex::encode(row_key(&row_bytes))),

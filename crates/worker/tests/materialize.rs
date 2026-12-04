@@ -352,7 +352,13 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
     let table_uuid = Uuid::from_u128(0x1003);
     let (schema, sort_order) = table_schema(true)?;
     harness
-        .create_table(ident.clone(), table_uuid, schema, sort_order, HashMap::new())
+        .create_table(
+            ident.clone(),
+            table_uuid,
+            schema,
+            sort_order,
+            HashMap::new(),
+        )
         .await?;
 
     let mut work = UpsertWorkload::new(1);

@@ -933,9 +933,24 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
 
     // Run rebase; exact attempt retry must return the exact same prepared RebaseResult.
     let rebase_token = upsert_token(&table)?;
-    let rebase_res = rebase::run(&table, &rebase_token, &pending_rebase, 3, &index, &heartbeat).await?;
-    let retried_res =
-        rebase::run(&table, &rebase_token, &pending_rebase, 3, &index, &heartbeat).await?;
+    let rebase_res = rebase::run(
+        &table,
+        &rebase_token,
+        &pending_rebase,
+        3,
+        &index,
+        &heartbeat,
+    )
+    .await?;
+    let retried_res = rebase::run(
+        &table,
+        &rebase_token,
+        &pending_rebase,
+        3,
+        &index,
+        &heartbeat,
+    )
+    .await?;
     assert_eq!(rebase_res, retried_res);
 
     // Row 1 in compacted file is key 1 (overwritten in unreconciled batch 2), so DV deletes [1].
@@ -956,9 +971,7 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         seq: 1,
         applied_through: 3,
     };
-    recovered
-        .catch_up(&[], &[rebase_delta], &heartbeat)
-        .await?;
+    recovered.catch_up(&[], &[rebase_delta], &heartbeat).await?;
     assert_eq!(recovered.rebase_seq().await?, 1);
 
     // Now materialize batch 3 updating key 3 -> must target compacted_path and cumulatively delete [0, 1]!
