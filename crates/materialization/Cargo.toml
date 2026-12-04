@@ -9,13 +9,20 @@ license.workspace = true
 name = "se_materialization"
 path = "src/lib.rs"
 
+[features]
+test-util = ["dep:hex", "dep:serde", "dep:serde_json"]
+
 [dependencies]
+bytes.workspace = true
 crc32fast.workspace = true
 datafusion = { version = "53.1.0", default-features = false }
 futures.workspace = true
+hex = { workspace = true, optional = true }
 iceberg.workspace = true
 object_store.workspace = true
+opendata-common.workspace = true
 parquet.workspace = true
+prost.workspace = true
 rand.workspace = true
 roaring.workspace = true
 se-common.workspace = true
@@ -23,8 +30,8 @@ se-iceberg.workspace = true
 se-metadata.workspace = true
 se-metadata-client.workspace = true
 se-wal.workspace = true
-serde.workspace = true
-serde_json.workspace = true
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 slatedb.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -33,6 +40,9 @@ uuid.workspace = true
 [dev-dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
+hex.workspace = true
 insta.workspace = true
 parquet.workspace = true
+se-materialization = { path = ".", features = ["test-util"] }
+serde_json.workspace = true
 tokio.workspace = true

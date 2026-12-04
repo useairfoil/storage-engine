@@ -9,7 +9,11 @@ mod sort;
 pub mod upsert;
 mod write;
 
+#[cfg(feature = "test-util")]
+pub use index::testing;
 pub use index::TableIndex;
+
+pub const INDEX_FORMAT_VERSION: u32 = 1;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -46,8 +50,17 @@ pub enum Error {
     #[error("slatedb error: {0}")]
     SlateDb(#[from] slatedb::Error),
 
-    #[error("index encoding error: {0}")]
-    IndexEncoding(#[from] serde_json::Error),
+    #[error("invalid index encoding: {0}")]
+    InvalidEncoding(&'static str),
+
+    #[error("protobuf decoding error: {0}")]
+    ProtobufDecode(#[from] prost::DecodeError),
+
+    #[error("unsupported index format version {found}; expected {supported}")]
+    UnsupportedFormatVersion { found: u32, supported: u32 },
+
+    #[error("table index database is not empty and is missing a format version")]
+    MissingFormatVersion,
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
