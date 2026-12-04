@@ -12,9 +12,9 @@ use uuid::Uuid;
 use super::pb;
 use crate::{
     BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    Error, IndexDelta, MaterializationResult, PreparedCommit, ReconciliationPlan, Result, Task,
-    TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile, VersionedDeletionVector,
-    WalDeletion, WalRange,
+    Error, ExternalDataFile, IndexDelta, IndexRebaseDelta, MaterializationResult, PendingRebase,
+    PreparedCommit, ReconciliationPlan, Result, Task, TaskAssignment, TaskFailureCode, TaskToken,
+    VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
     tasks::{
         DEFAULT_CHECKPOINT_INTERVAL_SEC, MaterializationReceipt, PersistedTaskFailure, Scheduled,
         TableWork, Target, TaskKind, WalCleanupReceipt,
@@ -202,6 +202,8 @@ impl ProtoValue for TableWork {
                 .as_ref()
                 .map(ProtoValue::to_proto)
                 .transpose()?,
+            pending_rebase: self.pending_rebase.map(|id| id.as_bytes().to_vec()),
+            index_rebase_seq: self.index_rebase_seq,
         })
     }
 
@@ -230,6 +232,8 @@ impl ProtoValue for TableWork {
                 .map(ProtoValue::from_proto)
                 .transpose()?,
             wal_cleanup: proto.wal_cleanup.map(ProtoValue::from_proto).transpose()?,
+            pending_rebase: proto.pending_rebase.as_deref().map(decode_uuid).transpose()?,
+            index_rebase_seq: proto.index_rebase_seq,
         })
     }
 }
@@ -713,6 +717,12 @@ impl ProtoValue for Task {
                         .collect::<Result<_>>()?,
                 })
             }
+            Self::RebaseIndex { epoch, rebase_id } => {
+                pb::TaskVariant::RebaseIndex(pb::RebaseIndexTask {
+                    epoch: *epoch,
+                    rebase_id: rebase_id.as_bytes().to_vec(),
+                })
+            }
         };
 
         Ok(pb::Task {
@@ -744,8 +754,110 @@ impl ProtoValue for Task {
                     .map(ProtoValue::from_proto)
                     .collect::<Result<_>>()?,
             }),
+            Some(pb::TaskVariant::RebaseIndex(task)) => Ok(Self::RebaseIndex {
+                epoch: task.epoch,
+                rebase_id: decode_uuid(&task.rebase_id)?,
+            }),
             None => Err(Error::InvalidEncoding("missing task variant")),
         }
+    }
+}
+
+impl ProtoValue for ExternalDataFile {
+    type Proto = pb::ExternalDataFile;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::ExternalDataFile {
+            metadata: Some(self.metadata.to_proto()?),
+            schema_id: self.schema_id,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            metadata: DataFileMetadata::from_proto(
+                proto
+                    .metadata
+                    .ok_or(Error::InvalidEncoding("missing data file metadata"))?,
+            )?,
+            schema_id: proto.schema_id,
+        })
+    }
+}
+
+impl ProtoValue for PendingRebase {
+    type Proto = pb::PendingRebase;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::PendingRebase {
+            id: self.id.as_bytes().to_vec(),
+            base_revision: self.base_revision,
+            base_snapshot_id: self.base_snapshot_id,
+            target_snapshot_id: self.target_snapshot_id,
+            target_schema_id: self.target_schema_id,
+            removed_data_files: self.removed_data_files.clone(),
+            added_data_files: self
+                .added_data_files
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+            removed_delete_files: self
+                .removed_delete_files
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+            added_delete_files: self
+                .added_delete_files
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            id: decode_uuid(&proto.id)?,
+            base_revision: proto.base_revision,
+            base_snapshot_id: proto.base_snapshot_id,
+            target_snapshot_id: proto.target_snapshot_id,
+            target_schema_id: proto.target_schema_id,
+            removed_data_files: proto.removed_data_files,
+            added_data_files: proto
+                .added_data_files
+                .into_iter()
+                .map(ProtoValue::from_proto)
+                .collect::<Result<_>>()?,
+            removed_delete_files: proto
+                .removed_delete_files
+                .into_iter()
+                .map(ProtoValue::from_proto)
+                .collect::<Result<_>>()?,
+            added_delete_files: proto
+                .added_delete_files
+                .into_iter()
+                .map(ProtoValue::from_proto)
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl ProtoValue for IndexRebaseDelta {
+    type Proto = pb::IndexRebaseDelta;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::IndexRebaseDelta {
+            id: self.id.as_bytes().to_vec(),
+            seq: self.seq,
+            applied_through: self.applied_through,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            id: decode_uuid(&proto.id)?,
+            seq: proto.seq,
+            applied_through: proto.applied_through,
+        })
     }
 }
 
@@ -921,10 +1033,27 @@ mod tests {
 
         let zero_interval = TableWork {
             checkpoint_interval_sec: 0,
+            pending_rebase: Some(Uuid::from_u128(99)),
+            index_rebase_seq: 3,
             ..decoded
         };
         let roundtripped: TableWork = decode(&encode(&zero_interval)?)?;
         assert_eq!(roundtripped.checkpoint_interval_sec, 0);
+        assert_eq!(roundtripped.pending_rebase, Some(Uuid::from_u128(99)));
+        assert_eq!(roundtripped.index_rebase_seq, 3);
+
+        let task = Task::RebaseIndex {
+            epoch: 7,
+            rebase_id: Uuid::from_u128(88),
+        };
+        assert_eq!(decode::<Task>(&encode(&task)?)?, task);
+
+        let delta = IndexRebaseDelta {
+            id: Uuid::from_u128(77),
+            seq: 2,
+            applied_through: 15,
+        };
+        assert_eq!(decode::<IndexRebaseDelta>(&encode(&delta)?)?, delta);
 
         Ok(())
     }

@@ -2,6 +2,7 @@
 
 pub mod catalog;
 pub mod publication;
+pub mod rewrite;
 pub mod schema;
 pub mod storage;
 #[cfg(feature = "test-util")]

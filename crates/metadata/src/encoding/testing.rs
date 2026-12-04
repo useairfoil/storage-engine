@@ -297,6 +297,8 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         reconciliation: None,
         reconciliation_plan: Some(plan),
         wal_cleanup: None,
+        pending_rebase: None,
+        index_rebase_seq: 0,
     };
 
     let materialization_receipt = MaterializationReceipt {

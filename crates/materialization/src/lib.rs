@@ -4,6 +4,7 @@ pub mod append;
 mod iceberg;
 mod index;
 mod read;
+pub mod rebase;
 mod sort;
 pub mod upsert;
 mod write;
@@ -20,6 +21,9 @@ pub enum Error {
 
     #[error("arrow error: {0}")]
     Arrow(#[from] datafusion::arrow::error::ArrowError),
+
+    #[error("parquet error: {0}")]
+    Parquet(#[from] parquet::errors::ParquetError),
 
     #[error("wal error: {0}")]
     Wal(#[from] se_wal::Error),

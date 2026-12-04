@@ -240,7 +240,36 @@ impl MetadataClient for TestMetadata {
         &self,
         _: TaskToken,
         _: u64,
+        _: u64,
     ) -> se_metadata_client::Result<se_metadata_client::MaterializationInput> {
+        // PANIC: Ingestion does not materialize tables.
+        unreachable!("ingestion does not materialize tables")
+    }
+
+    async fn request_rebase(
+        &self,
+        _: TaskToken,
+        _: se_metadata_client::RebaseRequest,
+    ) -> se_metadata_client::Result<()> {
+        // PANIC: Ingestion does not reconcile tables.
+        unreachable!("ingestion does not reconcile tables")
+    }
+
+    async fn rebase_input(
+        &self,
+        _: TaskToken,
+        _: u64,
+        _: u64,
+    ) -> se_metadata_client::Result<se_metadata_client::RebaseInput> {
+        // PANIC: Ingestion does not materialize tables.
+        unreachable!("ingestion does not materialize tables")
+    }
+
+    async fn complete_rebase(
+        &self,
+        _: TaskToken,
+        _: se_metadata_client::RebaseResult,
+    ) -> se_metadata_client::Result<()> {
         // PANIC: Ingestion does not materialize tables.
         unreachable!("ingestion does not materialize tables")
     }

@@ -15,6 +15,7 @@ datafusion = { version = "53.1.0", default-features = false }
 futures.workspace = true
 iceberg.workspace = true
 object_store.workspace = true
+parquet.workspace = true
 rand.workspace = true
 roaring.workspace = true
 se-common.workspace = true

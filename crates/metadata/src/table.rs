@@ -8,8 +8,8 @@ use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
-    BatchDescriptor, CatalogId, Error, IndexDelta, Metadata, PreparedCommit, Result,
-    VersionedDataFile, VersionedDeletionVector,
+    BatchDescriptor, CatalogId, Error, IndexDelta, IndexRebaseDelta, Metadata, PendingRebase,
+    PreparedCommit, Result, VersionedDataFile, VersionedDeletionVector,
     encoding::{
         ReadyWorkKey, TableKey, TableRecordType, WalStateValue, WorkerAssignmentKey, decode, encode,
     },
@@ -35,7 +35,11 @@ pub struct TableDebugState {
     pub files: Vec<VersionedDataFile>,
     pub deletion_vectors: Vec<VersionedDeletionVector>,
     pub index_deltas: Vec<IndexDelta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_rebase_deltas: Vec<IndexRebaseDelta>,
     pub prepared_commit: Option<PreparedCommit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_rebase: Option<PendingRebase>,
 }
 
 impl Metadata {
@@ -271,6 +275,8 @@ impl Metadata {
 
             work.halted = false;
             work.reconciliation_plan = None;
+            work.pending_rebase = None;
+            tx.delete(table.record(TableRecordType::PendingRebase))?;
             work.deletion = Some(Scheduled {
                 eligible_at,
                 assignment: None,
@@ -425,6 +431,13 @@ impl Metadata {
             index_deltas.push(decode(&entry.value)?);
         }
 
+        let scan = table.scan(TableRecordType::IndexRebaseDelta);
+        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut index_rebase_deltas = Vec::new();
+        while let Some(entry) = scan.next().await? {
+            index_rebase_deltas.push(decode(&entry.value)?);
+        }
+
         Ok(TableDebugState {
             catalog_id: catalog_id.clone(),
             table_uuid,
@@ -436,8 +449,14 @@ impl Metadata {
             files,
             deletion_vectors,
             index_deltas,
+            index_rebase_deltas,
             prepared_commit: snapshot
                 .get(table.record(TableRecordType::PreparedCommit))
+                .await?
+                .map(|bytes| decode(&bytes))
+                .transpose()?,
+            pending_rebase: snapshot
+                .get(table.record(TableRecordType::PendingRebase))
                 .await?
                 .map(|bytes| decode(&bytes))
                 .transpose()?,

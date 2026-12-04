@@ -26,12 +26,19 @@ arrow-schema.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
+iceberg-catalog-rest.workspace = true
 insta.workspace = true
 parquet.workspace = true
+reqwest.workspace = true
 roaring.workspace = true
 se-common = { workspace = true, features = ["test-util"] }
+se-iceberg = { workspace = true, features = ["test-util"] }
+se-metadata.workspace = true
+se-metadata-server.workspace = true
+se-secret-store = { workspace = true, features = ["test-util"] }
 se-wal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+slatedb.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 typetag.workspace = true

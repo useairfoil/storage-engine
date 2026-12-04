@@ -57,6 +57,10 @@ pub(crate) enum TableRecordType {
     ReceiptPruneCursor = 0x0c,
     // Key: TableKey::task_failure(kind); value: PersistedTaskFailure.
     TaskFailure = 0x0d,
+    // Key: TableKey::record(PendingRebase); value: PendingRebase.
+    PendingRebase = 0x0e,
+    // Key: TableKey::index_rebase_delta(seq: u64); value: IndexRebaseDelta.
+    IndexRebaseDelta = 0x0f,
 }
 
 pub(crate) struct Scan {
@@ -155,12 +159,30 @@ impl<'a> TableKey<'a> {
         bytes.freeze()
     }
 
+    pub fn deletion_vectors_for_target(&self, target: &str) -> Scan {
+        Scan {
+            prefix: self.file(TableRecordType::DeletionVector, target).freeze(),
+            suffix: (Bound::Unbounded, Bound::Unbounded),
+        }
+    }
+
     pub fn index_delta(&self, start: u64) -> Bytes {
         self.numbered(TableRecordType::IndexDelta, start)
     }
 
     pub fn index_deltas_before(&self, sequence: u64) -> Scan {
         self.numbered_scan(TableRecordType::IndexDelta, ..sequence)
+    }
+
+    pub fn index_rebase_delta(&self, seq: u64) -> Bytes {
+        self.numbered(TableRecordType::IndexRebaseDelta, seq)
+    }
+
+    pub fn index_rebase_deltas_after(&self, seq: u64) -> Scan {
+        self.numbered_scan(
+            TableRecordType::IndexRebaseDelta,
+            (Bound::Excluded(seq), Bound::Unbounded),
+        )
     }
 
     pub fn materialization_receipt(&self, attempt_id: Uuid) -> Bytes {

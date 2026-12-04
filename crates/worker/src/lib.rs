@@ -159,6 +159,10 @@ impl Worker {
                 self.materialize(assignment.token, range, schema_id, epoch, heartbeat)
                     .await
             }
+            Task::RebaseIndex { epoch, rebase_id } => {
+                self.rebase_index(assignment.token, epoch, rebase_id, heartbeat)
+                    .await
+            }
             Task::Reconcile { plan } => self.reconcile(assignment.token, plan, heartbeat).await,
             Task::DeleteTable => self.delete_table(assignment.token, heartbeat).await,
             Task::GarbageCollectWal { batches } => {
@@ -200,9 +204,12 @@ impl Error {
             self,
             Self::Metadata(se_metadata_client::Error::TaskFenced)
                 | Self::Heartbeat(se_metadata_client::Error::TaskFenced)
-                | Self::Materialization(se_materialization::Error::Heartbeat(
-                    se_metadata_client::Error::TaskFenced,
-                ))
+                | Self::Materialization(
+                    se_materialization::Error::IndexFenced
+                        | se_materialization::Error::Heartbeat(
+                            se_metadata_client::Error::TaskFenced,
+                        )
+                )
         )
     }
 

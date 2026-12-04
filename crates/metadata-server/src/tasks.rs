@@ -54,13 +54,32 @@ pub(crate) async fn action(
         TaskRequest::MaterializationInput {
             token,
             applied_through,
+            rebase_seq,
         } => {
             return Ok(Json(
                 metadata
-                    .materialization_input(&token, applied_through)
+                    .materialization_input(&token, applied_through, rebase_seq)
                     .await?,
             )
             .into_response());
+        }
+        TaskRequest::RequestRebase { token, request } => {
+            metadata.request_rebase(&token, request).await?;
+        }
+        TaskRequest::RebaseInput {
+            token,
+            applied_through,
+            rebase_seq,
+        } => {
+            return Ok(Json(
+                metadata
+                    .rebase_input(&token, applied_through, rebase_seq)
+                    .await?,
+            )
+            .into_response());
+        }
+        TaskRequest::CompleteRebase { token, result } => {
+            metadata.complete_rebase(&token, result).await?;
         }
         TaskRequest::ReconciliationInput { token } => {
             return Ok(Json(metadata.reconciliation_input(&token).await?).into_response());

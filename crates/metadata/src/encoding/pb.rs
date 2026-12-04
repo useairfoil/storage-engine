@@ -81,6 +81,10 @@ pub(super) struct TableWork {
     pub reconciliation_plan: Option<ReconciliationPlan>,
     #[prost(message, optional, tag = "12")]
     pub wal_cleanup: Option<Scheduled>,
+    #[prost(bytes = "vec", optional, tag = "13")]
+    pub pending_rebase: Option<Vec<u8>>,
+    #[prost(uint64, tag = "14")]
+    pub index_rebase_seq: u64,
 }
 
 #[derive(Message)]
@@ -305,7 +309,7 @@ pub(super) struct PreparedCommit {
 
 #[derive(Message)]
 pub(super) struct Task {
-    #[prost(oneof = "TaskVariant", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "TaskVariant", tags = "1, 2, 3, 4, 5")]
     pub variant: Option<TaskVariant>,
 }
 
@@ -319,6 +323,56 @@ pub(super) enum TaskVariant {
     DeleteTable(DeleteTableTask),
     #[prost(message, tag = "4")]
     GarbageCollectWal(GarbageCollectWalTask),
+    #[prost(message, tag = "5")]
+    RebaseIndex(RebaseIndexTask),
+}
+
+#[derive(Message)]
+pub(super) struct RebaseIndexTask {
+    #[prost(uint64, tag = "1")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub rebase_id: Vec<u8>,
+}
+
+#[derive(Message)]
+pub(super) struct ExternalDataFile {
+    #[prost(message, optional, tag = "1")]
+    pub metadata: Option<DataFileMetadata>,
+    #[prost(sint32, tag = "2")]
+    pub schema_id: i32,
+}
+
+#[derive(Message)]
+pub(super) struct PendingRebase {
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub base_revision: u64,
+    #[prost(sint64, optional, tag = "3")]
+    pub base_snapshot_id: Option<i64>,
+    #[prost(sint64, tag = "4")]
+    pub target_snapshot_id: i64,
+    #[prost(sint32, tag = "5")]
+    pub target_schema_id: i32,
+    #[prost(string, repeated, tag = "6")]
+    pub removed_data_files: Vec<String>,
+    #[prost(message, repeated, tag = "7")]
+    pub added_data_files: Vec<ExternalDataFile>,
+    #[prost(message, repeated, tag = "8")]
+    pub removed_delete_files: Vec<DeletionVectorMetadata>,
+    #[prost(message, repeated, tag = "9")]
+    pub added_delete_files: Vec<DeletionVectorMetadata>,
+}
+
+#[derive(Message)]
+pub(super) struct IndexRebaseDelta {
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    #[prost(uint64, tag = "3")]
+    pub applied_through: u64,
 }
 
 #[derive(Message)]

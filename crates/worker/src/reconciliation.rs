@@ -3,16 +3,21 @@ use std::collections::{BTreeMap, HashMap};
 use iceberg::{
     TableRequirement,
     spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Schema, Struct,
-        TableMetadata,
+        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, PrimitiveLiteral,
+        PrimitiveType, Schema, Struct, TableMetadata,
     },
     table::Table,
     transaction::Transaction,
 };
 use se_common::id::IdGenerator;
-use se_iceberg::publication::prepare_upsert;
+use se_iceberg::{
+    publication::prepare_upsert,
+    rewrite::ExternalRewrite,
+    schema::{SchemaExt, TableMode},
+};
 use se_metadata_client::{
-    Heartbeat, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationPlan,
+    DataFileMetadata, DeletionVectorMetadata, ExternalDataFile, Heartbeat, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, ReconciliationPlan,
     VersionedDataFile, VersionedDeletionVector,
 };
 
@@ -128,6 +133,172 @@ pub async fn prepare_reconciliation(
         updates,
         requirements,
     })
+}
+
+/// Converts a verified external Iceberg rewrite into a metadata rebase request.
+pub fn build_rebase_request(table: &Table, rewrite: ExternalRewrite) -> Result<RebaseRequest> {
+    let metadata = table.metadata();
+    let schema = metadata
+        .schema_by_id(rewrite.target_schema_id)
+        .unwrap_or_else(|| metadata.current_schema());
+
+    let requires_index_rebase = schema.table_mode() == TableMode::Upsert
+        && (!rewrite.removed_data_files.is_empty()
+            || !rewrite.removed_delete_files.is_empty()
+            || !rewrite.added_delete_files.is_empty());
+
+    let removed_data_files = rewrite
+        .removed_data_files
+        .iter()
+        .map(|file| file.file_path().to_owned())
+        .collect();
+    let added_data_files = rewrite
+        .added_data_files
+        .iter()
+        .map(|entry| {
+            Ok(ExternalDataFile {
+                metadata: extract_data_file_metadata(
+                    metadata,
+                    schema,
+                    entry.partition_spec_id,
+                    &entry.file,
+                )?,
+                schema_id: rewrite.target_schema_id,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let removed_delete_files = rewrite
+        .removed_delete_files
+        .iter()
+        .map(extract_deletion_vector_metadata)
+        .collect::<Result<Vec<_>>>()?;
+    let added_delete_files = rewrite
+        .added_delete_files
+        .iter()
+        .map(extract_deletion_vector_metadata)
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(RebaseRequest {
+        base_snapshot_id: rewrite.base_snapshot_id,
+        target_snapshot_id: rewrite.target_snapshot_id,
+        target_schema_id: rewrite.target_schema_id,
+        requires_index_rebase,
+        removed_data_files,
+        added_data_files,
+        removed_delete_files,
+        added_delete_files,
+    })
+}
+
+fn extract_data_file_metadata(
+    metadata: &TableMetadata,
+    schema: &Schema,
+    partition_spec_id: i32,
+    file: &DataFile,
+) -> Result<DataFileMetadata> {
+    let spec = metadata
+        .partition_spec_by_id(partition_spec_id)
+        .ok_or_else(|| {
+            Error::InvalidReconciliation(format!("partition spec {partition_spec_id} not found"))
+        })?;
+    let partition_type = spec.partition_type(schema)?;
+    let partition = partition_type
+        .fields()
+        .iter()
+        .zip(file.partition().fields().iter())
+        .map(|(field, value)| {
+            let encoded = value
+                .as_ref()
+                .map(|literal| {
+                    let primitive = field.field_type.as_primitive_type().ok_or_else(|| {
+                        Error::InvalidReconciliation("partition type is not primitive".into())
+                    })?;
+                    let prim_lit = literal.as_primitive_literal().ok_or_else(|| {
+                        Error::InvalidReconciliation("partition literal is not primitive".into())
+                    })?;
+                    encode_primitive_literal(primitive, &prim_lit)
+                })
+                .transpose()?;
+            Ok((field.id, encoded))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+
+    Ok(DataFileMetadata {
+        path: file.file_path().to_owned(),
+        format: file.file_format(),
+        size: file.file_size_in_bytes(),
+        num_rows: file.record_count(),
+        partition_spec_id,
+        partition,
+        sort_order_id: file.sort_order_id().map(i64::from),
+        column_sizes: copy_u64_map(file.column_sizes()),
+        value_counts: copy_u64_map(file.value_counts()),
+        null_value_counts: copy_u64_map(file.null_value_counts()),
+        nan_value_counts: copy_u64_map(file.nan_value_counts()),
+        lower_bounds: encode_bounds(file.lower_bounds())?,
+        upper_bounds: encode_bounds(file.upper_bounds())?,
+    })
+}
+
+fn copy_u64_map(map: &HashMap<i32, u64>) -> BTreeMap<i32, u64> {
+    map.iter().map(|(&id, &value)| (id, value)).collect()
+}
+
+fn encode_bounds(bounds: &HashMap<i32, Datum>) -> Result<BTreeMap<i32, Vec<u8>>> {
+    bounds
+        .iter()
+        .map(|(&id, value)| Ok((id, value.to_bytes()?.into_vec())))
+        .collect()
+}
+
+fn extract_deletion_vector_metadata(file: &DataFile) -> Result<DeletionVectorMetadata> {
+    let target_file = file
+        .referenced_data_file()
+        .ok_or_else(|| Error::InvalidReconciliation("vector missing referenced data file".into()))?;
+    let offset = file
+        .content_offset()
+        .and_then(|value| u64::try_from(value).ok())
+        .ok_or_else(|| Error::InvalidReconciliation("vector missing valid offset".into()))?;
+    let length = file
+        .content_size_in_bytes()
+        .and_then(|value| u64::try_from(value).ok())
+        .ok_or_else(|| Error::InvalidReconciliation("vector missing valid length".into()))?;
+
+    Ok(DeletionVectorMetadata {
+        puffin_path: file.file_path().to_owned(),
+        target_file,
+        cardinality: file.record_count(),
+        file_size: file.file_size_in_bytes(),
+        offset,
+        length,
+    })
+}
+
+fn encode_primitive_literal(
+    primitive: &PrimitiveType,
+    literal: &PrimitiveLiteral,
+) -> Result<Vec<u8>> {
+    let bytes = match literal {
+        PrimitiveLiteral::Boolean(value) => vec![u8::from(*value)],
+        PrimitiveLiteral::Int(value) => value.to_le_bytes().to_vec(),
+        PrimitiveLiteral::Long(value) => value.to_le_bytes().to_vec(),
+        PrimitiveLiteral::Float(value) => value.0.to_le_bytes().to_vec(),
+        PrimitiveLiteral::Double(value) => value.0.to_le_bytes().to_vec(),
+        PrimitiveLiteral::String(value) => value.as_bytes().to_vec(),
+        PrimitiveLiteral::UInt128(value) => value.to_be_bytes().to_vec(),
+        PrimitiveLiteral::Binary(value) => value.clone(),
+        PrimitiveLiteral::Int128(value) => {
+            Datum::try_from_bytes(&value.to_be_bytes(), primitive.clone())?
+                .to_bytes()?
+                .into_vec()
+        }
+        PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin => {
+            return Err(Error::InvalidReconciliation(
+                "unsupported unbounded partition literal".into(),
+            ));
+        }
+    };
+    Ok(bytes)
 }
 
 fn convert_deletion_vector(

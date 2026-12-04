@@ -12,10 +12,11 @@ use reqwest_tracing::TracingMiddleware;
 use se_common::clock::SystemClock;
 pub use se_metadata::{
     CatalogConfig, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    IndexDelta, MaterializationInput, MaterializationResult, PreparedCommit,
-    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationPlan,
-    RestCatalogConfig, TablePatch, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode,
-    TaskRequest, TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
+    ExternalDataFile, IndexDelta, IndexRebaseDelta, MaterializationInput, MaterializationResult,
+    PendingRebase, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseInput,
+    RebaseRequest, RebaseResult, ReconciliationInput, ReconciliationPlan, RestCatalogConfig,
+    TablePatch, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode, TaskRequest,
+    TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
 };
 use se_wal::{BatchDescriptor, BatchMetadata};
 use serde::Deserialize;
@@ -113,7 +114,22 @@ pub trait MetadataClient: Send + Sync {
         &self,
         token: TaskToken,
         applied_through: u64,
+        rebase_seq: u64,
     ) -> Result<MaterializationInput>;
+
+    /// Records an external Iceberg rewrite, rebasing directly or scheduling an index rebase.
+    async fn request_rebase(&self, token: TaskToken, request: RebaseRequest) -> Result<()>;
+
+    /// Reads the pending rebase payload and any unapplied index deltas before rebasing.
+    async fn rebase_input(
+        &self,
+        token: TaskToken,
+        applied_through: u64,
+        rebase_seq: u64,
+    ) -> Result<RebaseInput>;
+
+    /// Atomically applies external rewrite file metadata, rebased DVs, and the rebase delta.
+    async fn complete_rebase(&self, token: TaskToken, result: RebaseResult) -> Result<()>;
 
     /// Reads the pinned reconciliation input and any already prepared commit.
     async fn reconciliation_input(&self, token: TaskToken) -> Result<ReconciliationInput>;
@@ -441,6 +457,7 @@ impl MetadataClient for HttpMetadataClient {
             worker.id = %token.worker_id,
             attempt.id = %token.attempt_id,
             args.applied_through = applied_through,
+            args.rebase_seq = rebase_seq,
         ),
         err
     )]
@@ -448,15 +465,87 @@ impl MetadataClient for HttpMetadataClient {
         &self,
         token: TaskToken,
         applied_through: u64,
+        rebase_seq: u64,
     ) -> Result<MaterializationInput> {
         Ok(self
             .task_request(TaskRequest::MaterializationInput {
                 token,
                 applied_through,
+                rebase_seq,
             })
             .await?
             .json()
             .await?)
+    }
+
+    #[instrument(
+        name = "metadata_client.request_rebase",
+        skip_all,
+        fields(
+            catalog.id = %token.catalog_id,
+            table.uuid = %token.table_uuid,
+            table.ident = %token.table_ident,
+            worker.id = %token.worker_id,
+            attempt.id = %token.attempt_id,
+            args.target_snapshot_id = request.target_snapshot_id,
+            args.requires_index_rebase = request.requires_index_rebase,
+        ),
+        err
+    )]
+    async fn request_rebase(&self, token: TaskToken, request: RebaseRequest) -> Result<()> {
+        self.task_request(TaskRequest::RequestRebase { token, request })
+            .await?;
+        Ok(())
+    }
+
+    #[instrument(
+        name = "metadata_client.rebase_input",
+        skip_all,
+        fields(
+            catalog.id = %token.catalog_id,
+            table.uuid = %token.table_uuid,
+            table.ident = %token.table_ident,
+            worker.id = %token.worker_id,
+            attempt.id = %token.attempt_id,
+            args.applied_through = applied_through,
+            args.rebase_seq = rebase_seq,
+        ),
+        err
+    )]
+    async fn rebase_input(
+        &self,
+        token: TaskToken,
+        applied_through: u64,
+        rebase_seq: u64,
+    ) -> Result<RebaseInput> {
+        Ok(self
+            .task_request(TaskRequest::RebaseInput {
+                token,
+                applied_through,
+                rebase_seq,
+            })
+            .await?
+            .json()
+            .await?)
+    }
+
+    #[instrument(
+        name = "metadata_client.complete_rebase",
+        skip_all,
+        fields(
+            catalog.id = %token.catalog_id,
+            table.uuid = %token.table_uuid,
+            table.ident = %token.table_ident,
+            worker.id = %token.worker_id,
+            attempt.id = %token.attempt_id,
+            args.rebase_id = %result.rebase_id,
+        ),
+        err
+    )]
+    async fn complete_rebase(&self, token: TaskToken, result: RebaseResult) -> Result<()> {
+        self.task_request(TaskRequest::CompleteRebase { token, result })
+            .await?;
+        Ok(())
     }
 
     #[instrument(

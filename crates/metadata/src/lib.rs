@@ -3,6 +3,7 @@
 mod catalog;
 mod encoding;
 mod files;
+mod rebase;
 mod reconciliation;
 mod status;
 mod table;
@@ -19,6 +20,9 @@ pub use encoding::testing;
 use encoding::{FormatVersionKey, FormatVersionValue, decode, encode};
 pub use files::{VersionedDataFile, VersionedDeletionVector};
 use object_store::{ObjectStore, path::Path};
+pub use rebase::{
+    ExternalDataFile, IndexRebaseDelta, PendingRebase, RebaseInput, RebaseRequest, RebaseResult,
+};
 pub use reconciliation::{
     PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
     ReconciliationPlan,

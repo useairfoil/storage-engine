@@ -864,8 +864,8 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
         .await?
         .ok_or("missing first task")?;
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&first.token, 0).await?,
-        @"MaterializationInput { deltas: [] }"
+        env.metadata.materialization_input(&first.token, 0, 0).await?,
+        @"MaterializationInput { deltas: [], rebase_deltas: [] }"
     );
 
     // Index delta ID must match the assignment's attempt_id.
@@ -906,7 +906,7 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
     };
     assert_eq!(
         env.metadata
-            .materialization_input(&second.token, 0)
+            .materialization_input(&second.token, 0, 0)
             .await?
             .deltas,
         vec![first_delta.clone()]
@@ -914,32 +914,32 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
 
     // Cursors must align to delta boundaries and active materialization tokens.
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 1).await.err(),
+        env.metadata.materialization_input(&second.token, 1, 0).await.err(),
         @"Some(InvalidTaskResult)"
     );
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 3).await.err(),
+        env.metadata.materialization_input(&second.token, 3, 0).await.err(),
         @"Some(InvalidTaskResult)"
     );
     insta::assert_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 2).await?.deltas,
+        env.metadata.materialization_input(&second.token, 2, 0).await?.deltas,
         @"[]"
     );
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&first.token, 0).await.err(),
+        env.metadata.materialization_input(&first.token, 0, 0).await.err(),
         @"Some(TaskFenced)"
     );
 
     let mut forged = second.token.clone();
     forged.attempt_id = first.token.attempt_id;
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&forged, 0).await.err(),
+        env.metadata.materialization_input(&forged, 0, 0).await.err(),
         @"Some(TaskFenced)"
     );
 
     // Reconciliation assignments cannot read materialization input.
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&reconcile.token, 0).await.err(),
+        env.metadata.materialization_input(&reconcile.token, 0, 0).await.err(),
         @"Some(InvalidTaskResult)"
     );
 
@@ -964,14 +964,14 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
     ];
     assert_eq!(
         env.metadata
-            .materialization_input(&third.token, 0)
+            .materialization_input(&third.token, 0, 0)
             .await?
             .deltas,
         expected
     );
     assert_eq!(
         env.metadata
-            .materialization_input(&third.token, 2)
+            .materialization_input(&third.token, 2, 0)
             .await?
             .deltas,
         expected[1..]
@@ -1068,7 +1068,7 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
         expected
     );
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 0).await.err(),
+        env.metadata.materialization_input(&second.token, 0, 0).await.err(),
         @"Some(TaskFenced)"
     );
 
@@ -1080,7 +1080,7 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
         .ok_or("missing recovered task")?;
     assert_eq!(
         env.metadata
-            .materialization_input(&recovered.token, 0)
+            .materialization_input(&recovered.token, 0, 0)
             .await?
             .deltas,
         expected

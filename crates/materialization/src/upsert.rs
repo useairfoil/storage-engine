@@ -4,7 +4,7 @@ use std::{
 };
 
 use datafusion::arrow::{
-    array::{RecordBatch, UInt64Array},
+    array::{ArrayRef, RecordBatch, UInt64Array},
     compute::{concat_batches, take_record_batch},
     row::{RowConverter, SortField},
 };
@@ -219,6 +219,10 @@ fn row_keys(batch: &RecordBatch, schema: &Schema, ids: &[i32]) -> Result<Vec<Vec
     let columns = RecordBatchProjector::from_iceberg_schema(Arc::new(schema.clone()), ids)?
         .project_column(batch.columns())?;
 
+    row_keys_from_columns(&columns)
+}
+
+pub(crate) fn row_keys_from_columns(columns: &[ArrayRef]) -> Result<Vec<Vec<u8>>> {
     if columns.iter().any(|column| column.null_count() != 0) {
         return Err(Error::InvalidIndexState);
     }
@@ -231,13 +235,13 @@ fn row_keys(batch: &RecordBatch, schema: &Schema, ids: &[i32]) -> Result<Vec<Vec
     )?;
 
     Ok(converter
-        .convert_columns(&columns)?
+        .convert_columns(columns)?
         .iter()
         .map(|row| row.as_ref().to_vec())
         .collect())
 }
 
-async fn write_vector(
+pub(crate) async fn write_vector(
     table: &Table,
     target: &str,
     positions: &RoaringTreemap,

@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use iceberg::{
     TableCommit, TableRequirement, TableUpdate,
-    spec::{MAIN_BRANCH, Operation, Snapshot},
+    spec::{MAIN_BRANCH, Operation, Snapshot, TableMetadata},
 };
 use se_iceberg::storage::ObjectStoreStorageFactory;
 use serde::{Deserialize, Serialize};
@@ -179,23 +179,12 @@ impl Metadata {
         let catalog = config
             .to_catalog(&token.catalog_id, Arc::new(ObjectStoreStorageFactory))
             .await?;
-        let mut table = catalog.load_table(&token.table_ident).await?;
+        let table = catalog.load_table(&token.table_ident).await?;
         if table.metadata().uuid() != token.table_uuid {
             return Err(Error::ReconciliationConflict);
         }
-        let already_committed = table.metadata().current_snapshot().is_some_and(|current| {
-            current.snapshot_id() == snapshot_id
-                && current
-                    .summary()
-                    .additional_properties
-                    .get(RECONCILIATION_ID_PROPERTY)
-                    == Some(&input.plan.id.to_string())
-                && current
-                    .summary()
-                    .additional_properties
-                    .get(REVISION_PROPERTY)
-                    == Some(&input.plan.target_revision.to_string())
-        });
+        let already_committed =
+            commit_in_ancestry(table.metadata(), snapshot_id, &input.plan);
         if !already_committed {
             if table.metadata().current_snapshot_id() != input.plan.base_snapshot_id {
                 return Err(Error::ReconciliationConflict);
@@ -203,7 +192,7 @@ impl Metadata {
             for requirement in &commit.requirements {
                 requirement.check(Some(table.metadata()))?;
             }
-            table = catalog
+            let updated = catalog
                 .update_table(
                     TableCommit::builder()
                         .ident(token.table_ident.clone())
@@ -212,8 +201,8 @@ impl Metadata {
                         .build(),
                 )
                 .await?;
-            if table.metadata().uuid() != token.table_uuid
-                || table.metadata().current_snapshot_id() != Some(snapshot_id)
+            if updated.metadata().uuid() != token.table_uuid
+                || updated.metadata().current_snapshot_id() != Some(snapshot_id)
             {
                 return Err(Error::ReconciliationConflict);
             }
@@ -332,4 +321,44 @@ fn validate_commit<'a>(
         return Err(Error::InvalidPreparedCommit);
     }
     Ok(snapshot)
+}
+
+fn commit_in_ancestry(
+    metadata: &TableMetadata,
+    snapshot_id: i64,
+    plan: &ReconciliationPlan,
+) -> bool {
+    let plan_id = plan.id.to_string();
+    let target_revision = plan.target_revision.to_string();
+    let mut current_id = metadata.current_snapshot_id();
+    let mut seen = HashSet::new();
+
+    while let Some(id) = current_id {
+        if !seen.insert(id) {
+            return false;
+        }
+        if Some(id) == plan.base_snapshot_id {
+            return false;
+        }
+        let Some(snapshot) = metadata.snapshot_by_id(id) else {
+            return false;
+        };
+        if snapshot.snapshot_id() == snapshot_id
+            && snapshot
+                .summary()
+                .additional_properties
+                .get(RECONCILIATION_ID_PROPERTY)
+                == Some(&plan_id)
+            && snapshot
+                .summary()
+                .additional_properties
+                .get(REVISION_PROPERTY)
+                == Some(&target_revision)
+        {
+            return true;
+        }
+        current_id = snapshot.parent_snapshot_id();
+    }
+
+    false
 }
