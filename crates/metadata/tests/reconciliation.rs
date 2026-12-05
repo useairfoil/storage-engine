@@ -824,6 +824,99 @@ async fn halt_and_resume_preserves_prepared_reconciliation_and_allows_wal_gc()
     Ok(())
 }
 
+#[tokio::test]
+async fn prunes_reconciled_revision_indexes_and_superseded_vectors_while_keeping_live_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ReconciliationFixture::new().await?;
+    let table_uuid = fixture.table.metadata().uuid();
+
+    // Revision 1 publishes two data files; revision-index keys must be pruned on confirmation.
+    fixture.publish_data_files(&["first", "second"]).await?;
+
+    // Revision 2 publishes v1 DVs on both files; revision 3 supersedes first-v1 with first-v2.
+    let first_v1 = sample_vector("first", "first-v1", 1);
+    let second_v1 = sample_vector("second", "second-v1", 1);
+    fixture
+        .publish_vectors(vec![
+            DeletionVectorReplacement {
+                previous: None,
+                current: first_v1.clone(),
+            },
+            DeletionVectorReplacement {
+                previous: None,
+                current: second_v1.clone(),
+            },
+        ])
+        .await?;
+
+    let first_v2 = sample_vector("first", "first-v2", 2);
+    fixture
+        .publish_vectors(vec![DeletionVectorReplacement {
+            previous: Some(first_v1),
+            current: first_v2.clone(),
+        }])
+        .await?;
+
+    // Superseded first-v1 is pruned from metadata; live files and live DVs remain.
+    let debug = fixture.debug_table().await?;
+    let live_file_paths: Vec<&str> = debug
+        .files
+        .iter()
+        .map(|file| file.metadata.path.as_str())
+        .collect();
+    let retained_dvs: Vec<(&str, u64, Option<u64>)> = debug
+        .deletion_vectors
+        .iter()
+        .map(|dv| {
+            (
+                dv.metadata.puffin_path.as_str(),
+                dv.added_revision,
+                dv.removed_revision,
+            )
+        })
+        .collect();
+    insta::assert_yaml_snapshot!((live_file_paths, retained_dvs), @r#"
+    - - "memory://table/data/first.parquet"
+      - "memory://table/data/second.parquet"
+    - - - "memory://table/deletes/first-v2.puffin"
+        - 3
+        - ~
+      - - "memory://table/deletes/second-v1.puffin"
+        - 2
+        - ~
+    "#);
+
+    // Raw revision-index prefixes (0x10 and 0x11) must be completely empty once caught up.
+    for record_type in [0x10_u8, 0x11_u8] {
+        let prefix = [
+            b"\x01".as_slice(),
+            fixture.catalog.as_uuid().as_bytes(),
+            table_uuid.as_bytes(),
+            std::slice::from_ref(&record_type),
+        ]
+        .concat();
+        let mut scan = fixture.env.db.scan_prefix(&prefix, ..).await?;
+        assert!(scan.next().await?.is_none());
+    }
+
+    // Subsequent materialization can still validate and replace a DV on an old live file.
+    let second_v2 = sample_vector("second", "second-v2", 3);
+    fixture
+        .publish_vectors(vec![DeletionVectorReplacement {
+            previous: Some(second_v1),
+            current: second_v2,
+        }])
+        .await?;
+    insta::assert_compact_debug_snapshot!(
+        fixture.revisions().await?,
+        @"Revisions { reconciled: 4, desired: 4 }"
+    );
+
+    fixture.close().await?;
+
+    Ok(())
+}
+
 impl ReconciliationFixture {
     async fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let env = TestEnvironment::new().await?;

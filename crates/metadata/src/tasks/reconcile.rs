@@ -59,29 +59,26 @@ impl Metadata {
     ) -> Result<()> {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "completing reconciliation");
 
-        let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-        if self.ignore_task_result(&tx, token).await? {
-            return Ok(());
-        }
         let table_key = TableKey::for_token(token);
-        let (state, assignment) = self.active_assignment(&tx, token).await?;
-        let Task::Reconcile { plan } = assignment.task else {
-            return Err(Error::InvalidTaskResult);
-        };
-        let input = load_reconciliation_input(&tx, &table_key, &state, &plan, false).await?;
-
-        let snapshot = validate_commit(token, &input, &commit)?;
-        let snapshot_id = snapshot.snapshot_id();
         let prepared_key = table_key.record(TableRecordType::PreparedCommit);
 
-        loop {
+        let (plan, snapshot_id) = loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             if self.ignore_task_result(&tx, token).await? {
                 return Ok(());
             }
-            let (state, _) = self.active_assignment(&tx, token).await?;
+            let (state, assignment) = self.active_assignment(&tx, token).await?;
+            let Task::Reconcile {
+                plan,
+                has_deletion_vectors,
+            } = assignment.task
+            else {
+                return Err(Error::InvalidTaskResult);
+            };
+            let snapshot_id =
+                validate_commit(token, &plan, has_deletion_vectors, &commit)?.snapshot_id();
             let mut machine = TableStateMachine::from_state(table_key, state);
-            match machine.mark_commit_prepared(&tx, &input.plan, &commit)? {
+            match machine.mark_commit_prepared(&tx, &plan, &commit)? {
                 PrepareCommitOutcome::AlreadyPrepared => {
                     let prepared: PreparedCommit = decode(
                         &tx.get(&prepared_key)
@@ -91,16 +88,16 @@ impl Metadata {
                     if prepared != commit {
                         return Err(Error::InvalidPreparedCommit);
                     }
-                    break;
+                    break (plan, snapshot_id);
                 }
                 PrepareCommitOutcome::NewlyPrepared => {
                     machine.save(&tx).await?;
                     if commit_tx(tx).await? {
-                        break;
+                        break (plan, snapshot_id);
                     }
                 }
             }
-        }
+        };
 
         // A timeout may leave this request running. Every retry must use this exact payload/base.
         let catalog = self.open_catalog(&token.catalog_id).await?;
@@ -109,9 +106,9 @@ impl Metadata {
             return Err(Error::ReconciliationConflict);
         }
 
-        let already_committed = commit_in_ancestry(table.metadata(), snapshot_id, &input.plan);
+        let already_committed = commit_in_ancestry(table.metadata(), snapshot_id, &plan);
         if !already_committed {
-            if table.metadata().current_snapshot_id() != input.plan.base_snapshot_id {
+            if table.metadata().current_snapshot_id() != plan.base_snapshot_id {
                 return Err(Error::ReconciliationConflict);
             }
             for requirement in &commit.requirements {
@@ -144,10 +141,13 @@ impl Metadata {
                 .ok_or(Error::TaskFenced)?;
             let now = self.clock.now();
             self.prune_completion_receipts(&tx, token, now).await?;
-            machine.confirm_reconciliation(&tx, &input.plan, snapshot_id, now)?;
-            machine.save(&tx).await?;
+            machine
+                .confirm_reconciliation(&tx, &plan, snapshot_id, now)
+                .await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }
@@ -213,14 +213,14 @@ pub(super) async fn load_reconciliation_input(
 
 fn validate_commit<'a>(
     token: &TaskToken,
-    input: &ReconciliationInput,
+    plan: &ReconciliationPlan,
+    has_deletion_vectors: bool,
     commit: &'a PreparedCommit,
 ) -> Result<&'a Snapshot> {
-    let plan = &input.plan;
-    let operation = if input.added_vectors.is_empty() && input.removed_vectors.is_empty() {
-        Operation::Append
-    } else {
+    let operation = if has_deletion_vectors {
         Operation::Overwrite
+    } else {
+        Operation::Append
     };
     let [
         TableUpdate::AddSnapshot { snapshot },

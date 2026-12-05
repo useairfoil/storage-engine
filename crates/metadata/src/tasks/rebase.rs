@@ -76,7 +76,7 @@ impl Metadata {
             }
 
             let (work, assignment) = self.active_assignment(&tx, token).await?;
-            let Task::Reconcile { plan } = assignment.task else {
+            let Task::Reconcile { plan, .. } = assignment.task else {
                 return Err(Error::InvalidTaskResult);
             };
 
@@ -106,8 +106,9 @@ impl Metadata {
                 .await?;
             }
 
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }
@@ -205,9 +206,10 @@ impl Metadata {
                 },
                 now,
             )?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }

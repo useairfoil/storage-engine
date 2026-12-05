@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use iceberg::{TableIdent, spec::FormatVersion};
 use object_store::memory::InMemory;
@@ -159,7 +159,7 @@ impl TestEnvironment {
     /// Creates an isolated test environment with its mock clock initialized to `timestamp_ms`.
     pub async fn with_time(timestamp_ms: i64) -> Result<Self, Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
-        let db = Db::open("metadata", store.clone()).await?;
+        let db = open_test_db(store.clone()).await?;
         let secrets = Arc::new(MockSecretStore::new());
         let clock = Arc::new(MockSystemClock::with_time(timestamp_ms));
         let server = MockRestCatalog::start().await?;
@@ -197,11 +197,21 @@ impl TestEnvironment {
     /// Closes and reopens the metadata database against the same object store, secrets, and clock.
     pub async fn reopen(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.metadata.close().await?;
-        let db = Db::open("metadata", self.store.clone()).await?;
+        let db = open_test_db(self.store.clone()).await?;
         self.metadata =
             Metadata::from_db(db.clone(), self.secrets.clone(), self.clock.clone()).await?;
         self.db = db;
 
         Ok(())
     }
+}
+
+async fn open_test_db(store: Arc<InMemory>) -> Result<Db, slatedb::Error> {
+    Db::builder("metadata", store)
+        .with_settings(slatedb::config::Settings {
+            flush_interval: Some(Duration::from_millis(1)),
+            ..Default::default()
+        })
+        .build()
+        .await
 }

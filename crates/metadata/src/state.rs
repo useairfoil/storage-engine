@@ -8,6 +8,7 @@ use crate::{
     AcceptedIndexDelta, CatalogId, Error, IndexDelta, IndexRebaseDelta, PendingRebase,
     PreparedCommit, ReconciliationPlan, Result, Task, TaskAssignment, TaskFailureCode, TaskToken,
     encoding::{ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, decode, encode},
+    files,
 };
 
 pub const CHECKPOINT_INTERVAL_PROPERTY: &str = "airfoil.checkpoint.interval-sec";
@@ -879,7 +880,7 @@ impl<'a> TableStateMachine<'a> {
                 let ScheduledTask::Running { assignment } = &running else {
                     unreachable!();
                 };
-                let Task::Reconcile { plan } = &assignment.task else {
+                let Task::Reconcile { plan, .. } = &assignment.task else {
                     return Err(Error::InvalidTaskState);
                 };
                 match reconciliation {
@@ -1088,7 +1089,7 @@ impl<'a> TableStateMachine<'a> {
     }
 
     /// Confirms an observed catalog commit for the pinned plan, even if halted or after lease expiry.
-    pub(crate) fn confirm_reconciliation(
+    pub(crate) async fn confirm_reconciliation(
         &mut self,
         tx: &DbTransaction,
         expected_plan: &ReconciliationPlan,
@@ -1136,6 +1137,7 @@ impl<'a> TableStateMachine<'a> {
             _ => return Err(Error::TaskFenced),
         }
 
+        files::prune_reconciled_history(tx, &self.table, expected_plan.target_revision).await?;
         tx.delete(self.table.record(TableRecordType::PreparedCommit))?;
         tx.delete(self.table.task_failure(TaskKind::Reconcile))?;
         self.dirty = true;
@@ -1241,11 +1243,12 @@ impl<'a> TableStateMachine<'a> {
     }
 
     /// Persists the updated state and synchronizes all `ReadyWorkKey` and `WorkerAssignmentKey` indexes.
-    pub(crate) async fn save(&self, tx: &DbTransaction) -> Result<()> {
+    pub(crate) async fn save(&self, tx: &DbTransaction) -> Result<[Option<DateTime<Utc>>; 4]> {
         if !self.dirty {
-            return Ok(());
+            return Ok([None; 4]);
         }
 
+        let mut scheduled = [None; 4];
         let after = IndexSnapshot::capture(&self.state);
         for kind in [
             TaskKind::Materialize,
@@ -1276,6 +1279,7 @@ impl<'a> TableStateMachine<'a> {
                         .encode(),
                         encode(&target)?,
                     )?;
+                    scheduled[kind.tag() as usize] = Some(new_at);
                 }
             }
 
@@ -1313,7 +1317,7 @@ impl<'a> TableStateMachine<'a> {
             self.table.record(TableRecordType::TableState),
             encode(&self.state)?,
         )?;
-        Ok(())
+        Ok(scheduled)
     }
 
     /// Removes a deleting table's index entries and wipes all records under its table prefix.

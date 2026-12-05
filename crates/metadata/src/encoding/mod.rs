@@ -16,5 +16,6 @@ pub(crate) use keys::{
     CatalogKey, FormatVersionKey, ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey,
 };
 pub(crate) use values::{
-    CatalogValue, FormatVersionValue, ReceiptPruneCursorValue, WalStateValue, decode, encode,
+    CatalogValue, DataFileRevisionValue, DeletionVectorRevisionValue, FormatVersionValue,
+    ReceiptPruneCursorValue, WalStateValue, decode, encode,
 };

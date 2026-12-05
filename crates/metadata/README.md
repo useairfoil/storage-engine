@@ -68,6 +68,8 @@ Table = catalog_id: UUID + table_uuid: UUID
 | `0x0d` | Task failure            | `TaskKind: u8`                                       | `PersistedTaskFailure`    |
 | `0x0e` | Pending rebase          | none                                                 | `PendingRebase`           |
 | `0x0f` | _Removed_               | —                                                    | _(was `IndexRebaseDelta`)_ |
+| `0x10` | Data-file revision       | `revision: u64 + path: TerminatedBytes`                              | `DataFileRevisionValue`       |
+| `0x11` | Deletion-vector revision | `revision: u64 + target_file: TerminatedBytes + added_revision: u64` | `DeletionVectorRevisionValue` |
 
 Ready-work timestamps use signed Unix seconds with the sign bit flipped, then encoded as big-endian u64, followed by big-endian nanoseconds.
 This orders times before and after the Unix epoch correctly.

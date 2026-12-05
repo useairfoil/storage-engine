@@ -1,5 +1,5 @@
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, Query, State},
     http::StatusCode,
 };
@@ -9,12 +9,11 @@ use se_metadata::{
 };
 use uuid::Uuid;
 
-use crate::{TaskPolling, catalog::Error};
+use crate::catalog::Error;
 
-/// Appends an uploaded WAL batch for a resolved table and wakes waiting task pollers.
+/// Appends an uploaded WAL batch for a resolved table and schedules materialization if needed.
 pub(crate) async fn append(
     State(metadata): State<Metadata>,
-    Extension(polling): Extension<TaskPolling>,
     Path((id, table_uuid)): Path<(String, Uuid)>,
     Json(body): Json<WalAppendRequest>,
 ) -> Result<StatusCode, Error> {
@@ -32,7 +31,6 @@ pub(crate) async fn append(
         )
         .await?;
 
-    polling.notify.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 

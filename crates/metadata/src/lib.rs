@@ -11,11 +11,15 @@ mod table;
 mod tasks;
 mod wal;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 pub use catalog::{
     CatalogConfig, CatalogConfigUpdate, CatalogId, RestCatalogConfig, RestCatalogUpdate,
 };
+use chrono::{DateTime, Utc};
 #[cfg(feature = "test-util")]
 pub use encoding::testing;
 use encoding::{FormatVersionKey, FormatVersionValue, decode, encode};
@@ -43,20 +47,23 @@ pub use status::{
 pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
     ClaimedTask, MaterializationResult, PendingRebase, PreparedCommit, RECONCILIATION_ID_PROPERTY,
-    REVISION_PROPERTY, RebaseRequest, RebaseResult, ReconciliationInput, ReconciliationOutcome,
-    ReconciliationPlan, Task, TaskAssignment, TaskClaim, TaskCompletion, TaskFailureCode,
-    TaskToken,
+    REVISION_PROPERTY, ReadyWorkSchedule, RebaseRequest, RebaseResult, ReconciliationInput,
+    ReconciliationOutcome, ReconciliationPlan, Task, TaskAssignment, TaskClaim, TaskClaimAttempt,
+    TaskCompletion, TaskFailureCode, TaskToken, WorkNotification,
 };
 use tracing::instrument;
 pub use wal::{BatchDescriptor, BatchMetadata, WalDeletion, WalRange};
 
 pub const FORMAT_VERSION: u32 = 2;
 
+type WorkListener = dyn Fn(WorkNotification) + Send + Sync;
+
 #[derive(Clone)]
 pub struct Metadata {
     db: Db,
     secret_store: Arc<dyn SecretStore>,
     clock: Arc<dyn SystemClock>,
+    work_listeners: Arc<Mutex<Vec<Weak<WorkListener>>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -206,7 +213,59 @@ impl Metadata {
             db,
             secret_store,
             clock,
+            work_listeners: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Registers a weak callback invoked whenever committed state transitions schedule work.
+    pub fn subscribe_work_notifications(&self, listener: Weak<WorkListener>) {
+        // PANIC: work_listeners mutex is never poisoned because callbacks only signal atomics/locks.
+        let mut listeners = self.work_listeners.lock().expect("work_listeners lock");
+        listeners.retain(|existing| existing.strong_count() > 0);
+        listeners.push(listener);
+    }
+
+    pub(crate) fn notify_work_scheduled(
+        &self,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+    ) {
+        let mut ready_now = false;
+        let mut next_future_at: Option<DateTime<Utc>> = None;
+
+        for at in scheduled.into_iter().flatten() {
+            if at <= now {
+                ready_now = true;
+            } else {
+                next_future_at = Some(next_future_at.map_or(at, |current| current.min(at)));
+            }
+        }
+
+        if !ready_now && next_future_at.is_none() {
+            return;
+        }
+
+        let notification = WorkNotification {
+            ready_now,
+            next_future_at,
+        };
+        let active: Vec<Arc<WorkListener>> = {
+            // PANIC: work_listeners mutex is only held briefly to snapshot live Weak pointers.
+            let mut listeners = self.work_listeners.lock().expect("work_listeners lock");
+            let mut upgraded = Vec::with_capacity(listeners.len());
+            listeners.retain(|weak| match weak.upgrade() {
+                Some(listener) => {
+                    upgraded.push(listener);
+                    true
+                }
+                None => false,
+            });
+            upgraded
+        };
+
+        for listener in active {
+            listener(notification);
+        }
     }
 
     /// Returns the store used for secrets such as catalog configuration.

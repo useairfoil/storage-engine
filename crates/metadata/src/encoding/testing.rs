@@ -8,9 +8,9 @@ use ulid::Ulid;
 use uuid::Uuid;
 
 use super::{
-    CatalogKey, CatalogValue, FormatVersionKey, FormatVersionValue, ReadyWorkKey,
-    ReceiptPruneCursorValue, TableKey, TableRecordType, WalStateValue, WorkerAssignmentKey, decode,
-    encode, values::Value,
+    CatalogKey, CatalogValue, DataFileRevisionValue, DeletionVectorRevisionValue, FormatVersionKey,
+    FormatVersionValue, ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType,
+    WalStateValue, WorkerAssignmentKey, decode, encode, values::Value,
 };
 use crate::{
     AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
@@ -43,6 +43,8 @@ struct DecodedFixture {
     task_assignments: Vec<TaskAssignment>,
     versioned_data_files: Vec<VersionedDataFile>,
     versioned_deletion_vector: VersionedDeletionVector,
+    data_file_revision: DataFileRevisionValue,
+    deletion_vector_revision: DeletionVectorRevisionValue,
     materialization_receipt: MaterializationReceipt,
     wal_cleanup_receipt: WalCleanupReceipt,
     task_failures: Vec<PersistedTaskFailure>,
@@ -83,6 +85,8 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
             decode_hex(&fixture.values, "versioned_data_file_puffin")?,
         ],
         versioned_deletion_vector: decode_hex(&fixture.values, "versioned_deletion_vector")?,
+        data_file_revision: decode_hex(&fixture.values, "data_file_revision")?,
+        deletion_vector_revision: decode_hex(&fixture.values, "deletion_vector_revision")?,
         materialization_receipt: decode_hex(&fixture.values, "materialization_receipt")?,
         wal_cleanup_receipt: decode_hex(&fixture.values, "wal_cleanup_receipt")?,
         task_failures: vec![
@@ -200,6 +204,14 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             "task_failure".into(),
             hex::encode(table_key.task_failure(TaskKind::Materialize)),
         ),
+        (
+            "data_file_revision".into(),
+            hex::encode(table_key.data_file_revision(7, "data/part-0001.parquet")),
+        ),
+        (
+            "deletion_vector_revision".into(),
+            hex::encode(table_key.deletion_vector_revision(7, "data/part-0001.parquet", 3)),
+        ),
     ]);
 
     let token = TaskToken {
@@ -259,7 +271,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         token: token.clone(),
         eligible_at: None,
         expires_at: timestamp,
-        task: Task::Reconcile { plan: plan.clone() },
+        task: Task::Reconcile {
+            plan: plan.clone(),
+            has_deletion_vectors: true,
+        },
     };
     let assignment_delete = TaskAssignment {
         token: token.clone(),
@@ -395,6 +410,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             encode_hex(&WalStateValue {
                 next_sequence: 43,
                 materializer_epoch: 9,
+                pending_batches: 18,
+                pending_bytes: 73_728,
+                pending_deletion_batches: 1,
+                pending_deletion_bytes: 4_096,
             })?,
         ),
         (
@@ -542,6 +561,19 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
                 metadata: deletion_vector,
                 added_revision: 7,
                 removed_revision: None,
+            })?,
+        ),
+        (
+            "data_file_revision".into(),
+            encode_hex(&DataFileRevisionValue {
+                path: "data/part-0001.parquet".into(),
+            })?,
+        ),
+        (
+            "deletion_vector_revision".into(),
+            encode_hex(&DeletionVectorRevisionValue {
+                target_file: "data/part-0001.parquet".into(),
+                added_revision: 3,
             })?,
         ),
         (

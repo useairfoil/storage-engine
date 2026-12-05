@@ -104,8 +104,7 @@ impl Metadata {
             )?;
             let index_delta = result.index_delta.map(|id| IndexDelta { id, range });
 
-            wal::retire_wal_range(&tx, &table, range, now).await?;
-            let next_sequence = wal::require_next_sequence(&tx, &table).await?;
+            let next_sequence = wal::retire_wal_range(&tx, &table, range, now).await?;
 
             let mut machine = TableStateMachine::from_state(table, work);
             machine.complete_materialization(
@@ -118,9 +117,10 @@ impl Metadata {
                 },
                 now,
             )?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }

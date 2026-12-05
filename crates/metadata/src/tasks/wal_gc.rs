@@ -49,7 +49,7 @@ impl Metadata {
             let has_remaining = wal::remove_wal_deletions(&tx, &table, &batches).await?;
 
             let mut machine = TableStateMachine::from_state(table, work);
-            machine.complete_wal_cleanup(&tx, has_remaining, self.clock.now())?;
+            machine.complete_wal_cleanup(&tx, has_remaining, now)?;
             tx.put(
                 receipt_key,
                 encode(&WalCleanupReceipt {
@@ -57,9 +57,10 @@ impl Metadata {
                     completed_at: now,
                 })?,
             )?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }

@@ -71,9 +71,10 @@ impl Metadata {
                 machine.resume(&tx, next_sequence, now)?;
             }
             machine.rebind_and_configure(table, checkpoint_interval_sec, now)?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(metadata);
             }
         }
@@ -117,9 +118,10 @@ impl Metadata {
                 machine.resume(&tx, next_sequence, now)?;
             }
 
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }
@@ -136,17 +138,19 @@ impl Metadata {
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
             let mut machine = TableStateMachine::load(&tx, table).await?;
             let next_sequence = wal::read_next_sequence(&tx, &table).await?;
 
-            if !machine.resume(&tx, next_sequence, self.clock.now())? {
+            if !machine.resume(&tx, next_sequence, now)? {
                 self.db.flush().await?;
                 return Ok(());
             }
 
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }
@@ -163,16 +167,18 @@ impl Metadata {
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
             let mut machine = TableStateMachine::load(&tx, table).await?;
 
-            if !machine.begin_delete(&tx, self.clock.now())? {
+            if !machine.begin_delete(&tx, now)? {
                 self.db.flush().await?;
                 return Ok(());
             }
 
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }

@@ -10,6 +10,11 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       timestamp: "2023-11-14T22:13:20.123456789Z"
       wal_size_bytes: 4096
     catalog_secret_id: 014D2PF2DBSQQZXQ5TK1V58CGG
+    data_file_revision:
+      path: data/part-0001.parquet
+    deletion_vector_revision:
+      added_revision: 3
+      target_file: data/part-0001.parquet
     format_version:
       version: 2
     materialization_receipt:
@@ -249,6 +254,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       - eligible_at: ~
         expires_at: "2023-11-14T22:13:20.123456789Z"
         task:
+          has_deletion_vectors: true
           plan:
             base_revision: 3
             base_snapshot_id: 987654321
@@ -448,6 +454,10 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
     wal_state:
       materializer_epoch: 9
       next_sequence: 43
+      pending_batches: 18
+      pending_bytes: 73728
+      pending_deletion_batches: 1
+      pending_deletion_bytes: 4096
     "#);
     Ok(())
 }

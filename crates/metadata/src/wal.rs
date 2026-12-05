@@ -124,6 +124,7 @@ impl Metadata {
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            let now = self.clock.now();
             let mut state: WalStateValue = tx
                 .get(&state_key)
                 .await?
@@ -132,15 +133,18 @@ impl Metadata {
                 .unwrap_or_default();
             let sequence = state.next_sequence;
             state.next_sequence = sequence.checked_add(1).ok_or(Error::WalSequenceExhausted)?;
+            state.pending_batches = state.pending_batches.saturating_add(1);
+            state.pending_bytes = state.pending_bytes.saturating_add(wal_size_bytes);
 
             tx.put(table.wal_batch(sequence), batch.clone())?;
             tx.put(state_key.clone(), encode(&state)?)?;
 
             let mut machine = TableStateMachine::load(&tx, table).await?;
-            machine.on_wal_append(table_ident, self.clock.now())?;
-            machine.save(&tx).await?;
+            machine.on_wal_append(table_ident, now)?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }
@@ -155,17 +159,6 @@ pub(crate) async fn read_next_sequence(tx: &DbTransaction, table: &TableKey<'_>)
         .map(|bytes| decode(&bytes))
         .transpose()?
         .unwrap_or_default();
-
-    Ok(state.next_sequence)
-}
-
-/// Reads the next WAL sequence number for a table that must already have persisted `WalState`.
-pub(crate) async fn require_next_sequence(tx: &DbTransaction, table: &TableKey<'_>) -> Result<u64> {
-    let state: WalStateValue = decode(
-        &tx.get(table.record(TableRecordType::WalState))
-            .await?
-            .ok_or(Error::InvalidTaskState)?,
-    )?;
 
     Ok(state.next_sequence)
 }
@@ -217,30 +210,46 @@ pub(crate) async fn next_materialization_range(
     ))
 }
 
-/// Moves materialized WAL batch records in `range` into the WAL deletion queue.
+/// Moves materialized WAL batch records in `range` into the WAL deletion queue and returns `next_sequence`.
 pub(crate) async fn retire_wal_range(
     tx: &DbTransaction,
     table: &TableKey<'_>,
     range: WalRange,
     queued_at: DateTime<Utc>,
-) -> Result<()> {
+) -> Result<u64> {
+    let state_key = table.record(TableRecordType::WalState);
+    let mut state: WalStateValue =
+        decode(&tx.get(&state_key).await?.ok_or(Error::InvalidTaskState)?)?;
     let scan = table.wal_batches(range.start..range.end);
     let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    let mut retired_batches = 0_u64;
+    let mut retired_bytes = 0_u64;
 
     while let Some(batch) = batches.next().await? {
         let sequence = table.wal_sequence(&batch.key)?;
+        let metadata: BatchMetadata = decode(&batch.value)?;
+        retired_batches = retired_batches.saturating_add(1);
+        retired_bytes = retired_bytes.saturating_add(metadata.wal_size_bytes);
         tx.put(
             table.wal_deletion(sequence),
             encode(&WalDeletion {
                 sequence,
-                metadata: decode(&batch.value)?,
+                metadata,
                 queued_at,
             })?,
         )?;
         tx.delete(batch.key)?;
     }
 
-    Ok(())
+    state.pending_batches = state.pending_batches.saturating_sub(retired_batches);
+    state.pending_bytes = state.pending_bytes.saturating_sub(retired_bytes);
+    state.pending_deletion_batches = state
+        .pending_deletion_batches
+        .saturating_add(retired_batches);
+    state.pending_deletion_bytes = state.pending_deletion_bytes.saturating_add(retired_bytes);
+    tx.put(state_key, encode(&state)?)?;
+
+    Ok(state.next_sequence)
 }
 
 /// Reads up to `limit` queued WAL deletion entries for garbage collection.
@@ -269,12 +278,23 @@ pub(crate) async fn remove_wal_deletions(
     table: &TableKey<'_>,
     batches: &[WalDeletion],
 ) -> Result<bool> {
+    let state_key = table.record(TableRecordType::WalState);
+    let mut state: WalStateValue =
+        decode(&tx.get(&state_key).await?.ok_or(Error::InvalidTaskState)?)?;
+    let mut removed_batches = 0_u64;
+    let mut removed_bytes = 0_u64;
+
     for batch in batches {
         tx.delete(table.wal_deletion(batch.sequence))?;
+        removed_batches = removed_batches.saturating_add(1);
+        removed_bytes = removed_bytes.saturating_add(batch.metadata.wal_size_bytes);
     }
 
-    let scan = table.scan(TableRecordType::WalDeletion);
-    let mut remaining = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    state.pending_deletion_batches = state
+        .pending_deletion_batches
+        .saturating_sub(removed_batches);
+    state.pending_deletion_bytes = state.pending_deletion_bytes.saturating_sub(removed_bytes);
+    tx.put(state_key, encode(&state)?)?;
 
-    Ok(remaining.next().await?.is_some())
+    Ok(state.pending_deletion_batches > 0)
 }

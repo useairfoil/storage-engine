@@ -72,6 +72,7 @@ pub enum Task {
     },
     Reconcile {
         plan: ReconciliationPlan,
+        has_deletion_vectors: bool,
     },
 }
 
@@ -117,6 +118,24 @@ pub struct TaskClaim {
     pub task: ClaimedTask,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskClaimAttempt {
+    pub claim: TaskClaim,
+    pub has_more_ready: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkNotification {
+    pub ready_now: bool,
+    pub next_future_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadyWorkSchedule {
+    pub has_ready_now: bool,
+    pub next_eligible_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskCompletion {
@@ -146,16 +165,31 @@ pub enum TaskFailureCode {
 impl Metadata {
     /// Claims eligible work with its task input, returning any existing live claim on repeated calls.
     pub async fn claim_task(&self, worker_id: Uuid) -> Result<Option<TaskClaim>> {
+        Ok(self
+            .try_claim_task(worker_id)
+            .await?
+            .map(|attempt| attempt.claim))
+    }
+
+    /// Claims eligible work up to `now` and reports whether additional ready entries remain queued.
+    pub async fn try_claim_task(&self, worker_id: Uuid) -> Result<Option<TaskClaimAttempt>> {
         info!(worker.id = %worker_id, "claiming metadata task");
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             let now = self.clock.now();
+            let scan = ReadyWorkKey::scan_through(now);
             let worker_key = WorkerAssignmentKey { worker_id }.encode();
             if let Some(bytes) = tx.get(&worker_key).await? {
                 let assignment: TaskAssignment = decode(&bytes)?;
                 if assignment.expires_at > now {
                     let claim = hydrate_claim(&tx, assignment).await?;
+                    let has_more_ready = tx
+                        .scan_prefix(scan.prefix, scan.suffix)
+                        .await?
+                        .next()
+                        .await?
+                        .is_some();
                     // In-memory visibility must not authorize WAL deletion or index recovery before durability.
                     if matches!(
                         claim.task,
@@ -171,15 +205,18 @@ impl Metadata {
                     ) {
                         self.db.flush().await?;
                     }
-                    return Ok(Some(claim));
+                    return Ok(Some(TaskClaimAttempt {
+                        claim,
+                        has_more_ready,
+                    }));
                 }
             }
 
-            let scan = ReadyWorkKey::scan();
             let mut ready = tx.scan_prefix(scan.prefix, scan.suffix).await?;
             let Some(entry) = ready.next().await? else {
                 return Ok(None);
             };
+            let has_more_ready = ready.next().await?.is_some();
             let target: Target = decode(&entry.value)?;
             let table = TableKey {
                 catalog_id: &target.catalog_id,
@@ -235,7 +272,17 @@ impl Metadata {
                     )
                     .await
                     {
-                        Ok(input) => (Task::Reconcile { plan }, ClaimedTask::Reconcile(input)),
+                        Ok(input) => {
+                            let has_deletion_vectors = !input.added_vectors.is_empty()
+                                || !input.removed_vectors.is_empty();
+                            (
+                                Task::Reconcile {
+                                    plan,
+                                    has_deletion_vectors,
+                                },
+                                ClaimedTask::Reconcile(input),
+                            )
+                        }
                         Err(Error::UnsupportedReconciliation) => {
                             let token = TaskToken {
                                 worker_id,
@@ -250,7 +297,10 @@ impl Metadata {
                                     token,
                                     eligible_at: Some(eligible_at),
                                     expires_at: now + LEASE_DURATION,
-                                    task: Task::Reconcile { plan },
+                                    task: Task::Reconcile {
+                                        plan,
+                                        has_deletion_vectors: false,
+                                    },
                                 },
                             )?;
                             machine
@@ -262,8 +312,10 @@ impl Metadata {
                                     retry_delay,
                                 )
                                 .await?;
-                            machine.save(&tx).await?;
-                            let _ = commit_tx(tx).await?;
+                            let scheduled = machine.save(&tx).await?;
+                            if commit_tx(tx).await? {
+                                self.notify_work_scheduled(scheduled, now);
+                            }
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -322,17 +374,58 @@ impl Metadata {
             };
 
             machine.assign(target.kind, assignment)?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
-                return Ok(Some(TaskClaim {
-                    token,
-                    eligible_at: Some(eligible_at),
-                    expires_at,
-                    task: claimed_task,
+                self.notify_work_scheduled(scheduled, now);
+                return Ok(Some(TaskClaimAttempt {
+                    claim: TaskClaim {
+                        token,
+                        eligible_at: Some(eligible_at),
+                        expires_at,
+                        task: claimed_task,
+                    },
+                    has_more_ready,
                 }));
             }
         }
+    }
+
+    /// Inspects the head of the ready-work index on a read-only snapshot without loading table state.
+    pub async fn peek_ready_work(&self) -> Result<ReadyWorkSchedule> {
+        let snapshot = self.db.snapshot().await?;
+        let now = self.clock.now();
+        let scan = ReadyWorkKey::scan();
+        let mut entries = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let Some(first) = entries.next().await? else {
+            return Ok(ReadyWorkSchedule {
+                has_ready_now: false,
+                next_eligible_at: None,
+            });
+        };
+
+        let first_at = ReadyWorkKey::decode_timestamp(&first.key)?;
+        if first_at > now {
+            return Ok(ReadyWorkSchedule {
+                has_ready_now: false,
+                next_eligible_at: Some(first_at),
+            });
+        }
+
+        let after_scan = ReadyWorkKey::scan_after(now);
+        let mut future_entries = snapshot
+            .scan_prefix(after_scan.prefix, after_scan.suffix)
+            .await?;
+        let next_eligible_at = future_entries
+            .next()
+            .await?
+            .map(|entry| ReadyWorkKey::decode_timestamp(&entry.key))
+            .transpose()?;
+
+        Ok(ReadyWorkSchedule {
+            has_ready_now: true,
+            next_eligible_at,
+        })
     }
 
     /// Renews the current attempt without allowing an expired worker to regain ownership.
@@ -346,9 +439,10 @@ impl Metadata {
             let (work, assignment) = self.active_assignment(&tx, token).await?;
             let mut machine = TableStateMachine::from_state(table, work);
             let updated = machine.heartbeat(assignment.task.kind(), now + LEASE_DURATION)?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(updated);
             }
         }
@@ -388,9 +482,10 @@ impl Metadata {
             machine
                 .fail(&tx, assignment.task.kind(), failure, now, retry_delay)
                 .await?;
-            machine.save(&tx).await?;
+            let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
+                self.notify_work_scheduled(scheduled, now);
                 return Ok(());
             }
         }
@@ -611,7 +706,7 @@ async fn hydrate_claim(tx: &DbTransaction, assignment: TaskAssignment) -> Result
                 rebase,
             }
         }
-        Task::Reconcile { plan } => {
+        Task::Reconcile { plan, .. } => {
             let input =
                 reconcile::load_reconciliation_input(tx, &table, &state, &plan, false).await?;
             ClaimedTask::Reconcile(input)

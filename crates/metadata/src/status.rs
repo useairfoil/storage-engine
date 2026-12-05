@@ -133,41 +133,36 @@ impl Metadata {
             .transpose()?
             .unwrap_or_default();
 
-        let mut wal = TableWalStatus {
+        let oldest_pending_at = if wal_state.pending_batches > 0 {
+            snapshot
+                .get(table.wal_batch(state.materialized_next))
+                .await?
+                .map(|bytes| Ok::<_, Error>(decode::<BatchMetadata>(&bytes)?.timestamp))
+                .transpose()?
+        } else {
+            None
+        };
+        let wal = TableWalStatus {
             accepted_next_sequence: wal_state.next_sequence,
             materialized_next_sequence: state.materialized_next,
-            pending_batches: 0,
-            pending_bytes: 0,
-            oldest_pending_at: None,
+            pending_batches: wal_state.pending_batches,
+            pending_bytes: wal_state.pending_bytes,
+            oldest_pending_at,
         };
-        let scan = table.wal_batches(state.materialized_next..);
-        let mut batches = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
 
-        while let Some(batch) = batches.next().await? {
-            let batch: BatchMetadata = decode(&batch.value)?;
-            wal.pending_batches += 1;
-            wal.pending_bytes += batch.wal_size_bytes;
-            wal.oldest_pending_at = Some(
-                wal.oldest_pending_at
-                    .map_or(batch.timestamp, |oldest| oldest.min(batch.timestamp)),
-            );
-        }
-
-        let mut wal_gc_pending_batches = 0;
-        let mut wal_gc_pending_bytes = 0;
-        let mut wal_gc_oldest_pending_at: Option<DateTime<Utc>> = None;
-        let scan = table.scan(TableRecordType::WalDeletion);
-        let mut deletions = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-
-        while let Some(entry) = deletions.next().await? {
-            let deletion: crate::WalDeletion = decode(&entry.value)?;
-            wal_gc_pending_batches += 1;
-            wal_gc_pending_bytes += deletion.metadata.wal_size_bytes;
-            wal_gc_oldest_pending_at = Some(
-                wal_gc_oldest_pending_at
-                    .map_or(deletion.queued_at, |oldest| oldest.min(deletion.queued_at)),
-            );
-        }
+        let wal_gc_pending_batches = wal_state.pending_deletion_batches;
+        let wal_gc_pending_bytes = wal_state.pending_deletion_bytes;
+        let wal_gc_oldest_pending_at = if wal_gc_pending_batches > 0 {
+            let scan = table.scan(TableRecordType::WalDeletion);
+            let mut deletions = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+            deletions
+                .next()
+                .await?
+                .map(|entry| Ok::<_, Error>(decode::<crate::WalDeletion>(&entry.value)?.queued_at))
+                .transpose()?
+        } else {
+            None
+        };
 
         let materialization_failure =
             read_task_failure(&snapshot, &table, TaskKind::Materialize).await?;

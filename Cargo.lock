@@ -5142,6 +5142,7 @@ dependencies = [
  "arrow-schema",
  "axum",
  "axum-tracing-opentelemetry",
+ "chrono",
  "iceberg",
  "insta",
  "object_store 0.14.1",

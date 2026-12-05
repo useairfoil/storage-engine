@@ -25,6 +25,14 @@ pub(super) struct WalStateValue {
     pub next_sequence: u64,
     #[prost(uint64, tag = "2")]
     pub materializer_epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub pending_batches: u64,
+    #[prost(uint64, tag = "4")]
+    pub pending_bytes: u64,
+    #[prost(uint64, tag = "5")]
+    pub pending_deletion_batches: u64,
+    #[prost(uint64, tag = "6")]
+    pub pending_deletion_bytes: u64,
 }
 
 #[derive(Message)]
@@ -537,6 +545,22 @@ pub(super) struct MaterializeTask {
 pub(super) struct ReconcileTask {
     #[prost(message, optional, tag = "1")]
     pub plan: Option<ReconciliationPlan>,
+    #[prost(bool, tag = "2")]
+    pub has_deletion_vectors: bool,
+}
+
+#[derive(Message)]
+pub(super) struct DataFileRevision {
+    #[prost(string, tag = "1")]
+    pub path: String,
+}
+
+#[derive(Message)]
+pub(super) struct DeletionVectorRevision {
+    #[prost(string, tag = "1")]
+    pub target_file: String,
+    #[prost(uint64, tag = "2")]
+    pub added_revision: u64,
 }
 
 #[derive(Message)]

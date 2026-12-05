@@ -35,6 +35,21 @@ pub(crate) struct CatalogValue {
 pub(crate) struct WalStateValue {
     pub next_sequence: u64,
     pub materializer_epoch: u64,
+    pub pending_batches: u64,
+    pub pending_bytes: u64,
+    pub pending_deletion_batches: u64,
+    pub pending_deletion_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct DataFileRevisionValue {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct DeletionVectorRevisionValue {
+    pub target_file: String,
+    pub added_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +131,10 @@ impl ProtoValue for WalStateValue {
         Ok(pb::WalStateValue {
             next_sequence: self.next_sequence,
             materializer_epoch: self.materializer_epoch,
+            pending_batches: self.pending_batches,
+            pending_bytes: self.pending_bytes,
+            pending_deletion_batches: self.pending_deletion_batches,
+            pending_deletion_bytes: self.pending_deletion_bytes,
         })
     }
 
@@ -123,6 +142,42 @@ impl ProtoValue for WalStateValue {
         Ok(Self {
             next_sequence: proto.next_sequence,
             materializer_epoch: proto.materializer_epoch,
+            pending_batches: proto.pending_batches,
+            pending_bytes: proto.pending_bytes,
+            pending_deletion_batches: proto.pending_deletion_batches,
+            pending_deletion_bytes: proto.pending_deletion_bytes,
+        })
+    }
+}
+
+impl ProtoValue for DataFileRevisionValue {
+    type Proto = pb::DataFileRevision;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::DataFileRevision {
+            path: self.path.clone(),
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self { path: proto.path })
+    }
+}
+
+impl ProtoValue for DeletionVectorRevisionValue {
+    type Proto = pb::DeletionVectorRevision;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::DeletionVectorRevision {
+            target_file: self.target_file.clone(),
+            added_revision: self.added_revision,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            target_file: proto.target_file,
+            added_revision: proto.added_revision,
         })
     }
 }
@@ -892,8 +947,12 @@ impl ProtoValue for Task {
                 range: Some(range.to_proto()?),
                 schema_id: *schema_id,
             }),
-            Self::Reconcile { plan } => pb::TaskVariant::Reconcile(pb::ReconcileTask {
+            Self::Reconcile {
+                plan,
+                has_deletion_vectors,
+            } => pb::TaskVariant::Reconcile(pb::ReconcileTask {
                 plan: Some(plan.to_proto()?),
+                has_deletion_vectors: *has_deletion_vectors,
             }),
             Self::DeleteTable => pb::TaskVariant::DeleteTable(pb::DeleteTableTask {}),
             Self::GarbageCollectWal { batches } => {
@@ -932,6 +991,7 @@ impl ProtoValue for Task {
                     task.plan
                         .ok_or(Error::InvalidEncoding("missing reconciliation plan"))?,
                 )?,
+                has_deletion_vectors: task.has_deletion_vectors,
             }),
             Some(pb::TaskVariant::DeleteTable(_)) => Ok(Self::DeleteTable),
             Some(pb::TaskVariant::GarbageCollectWal(task)) => Ok(Self::GarbageCollectWal {

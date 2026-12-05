@@ -14,14 +14,21 @@ pub(crate) async fn claim(
     Extension(polling): Extension<TaskPolling>,
     Json(body): Json<ClaimTaskRequest>,
 ) -> Result<Json<Option<ClaimTaskResponse>>, Error> {
-    let deadline = polling.clock.sleep(Duration::from_secs(5));
+    polling.ensure_timer(&metadata);
+    let deadline = polling.clock().sleep(Duration::from_secs(5));
     tokio::pin!(deadline);
 
     loop {
-        // Register before checking for work so a concurrent enqueue cannot be missed.
-        let notified = polling.notify.notified();
-        if let Some(claim) = metadata.claim_task(body.worker_id).await? {
-            return Ok(Json(Some(ClaimTaskResponse::from(claim))));
+        // Enable waiter registration before checking for work so a concurrent notify_one cannot be missed.
+        let notified = polling.worker_notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        if let Some(attempt) = metadata.try_claim_task(body.worker_id).await? {
+            if attempt.has_more_ready {
+                polling.wake_one();
+            }
+            return Ok(Json(Some(ClaimTaskResponse::from(attempt.claim))));
         }
 
         tokio::select! {
@@ -42,21 +49,18 @@ pub(crate) async fn heartbeat(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Completes an active task attempt and notifies waiting workers of any newly scheduled work.
+/// Completes an active task attempt and schedules any follow-up work.
 pub(crate) async fn complete(
     State(metadata): State<Metadata>,
-    Extension(polling): Extension<TaskPolling>,
     Json(body): Json<CompleteTaskRequest>,
 ) -> Result<StatusCode, Error> {
     metadata.complete_task(&body.token, body.completion).await?;
-    polling.notify.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Releases a failed task attempt with its classified failure code and notifies waiting workers.
+/// Releases a failed task attempt with its classified failure code and schedules retry or halt.
 pub(crate) async fn fail(
     State(metadata): State<Metadata>,
-    Extension(polling): Extension<TaskPolling>,
     Json(body): Json<FailTaskRequest>,
 ) -> Result<StatusCode, Error> {
     metadata
@@ -65,6 +69,5 @@ pub(crate) async fn fail(
             body.failure.unwrap_or(TaskFailureCode::InternalError),
         )
         .await?;
-    polling.notify.notify_waiters();
     Ok(StatusCode::NO_CONTENT)
 }
