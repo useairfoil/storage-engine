@@ -1,12 +1,11 @@
 use iceberg::table::Table;
-use se_iceberg::snapshot::{ExternalSnapshotOutcome, inspect_external_snapshots};
 use se_metadata_client::{
-    Heartbeat, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
-    ReconciliationOutcome, ReconciliationPlan, TaskCompletion, TaskToken,
+    Heartbeat, PreparedCommit, ReconciliationInput, ReconciliationOutcome, ReconciliationPlan,
+    TaskCompletion, TaskToken,
 };
 use tracing::{instrument, warn};
 
-use crate::{Error, Result, Worker, reconciliation};
+use crate::{Error, Result, Worker};
 
 impl Worker {
     #[instrument(name = "worker.reconcile", skip_all)]
@@ -33,7 +32,7 @@ impl Worker {
                 .await;
         }
 
-        let commit = reconciliation::prepare_reconciliation(
+        let commit = se_reconciliation::prepare_reconciliation(
             &table,
             &plan,
             &input.files,
@@ -80,54 +79,28 @@ impl Worker {
         prepared: Option<PreparedCommit>,
         heartbeat: &Heartbeat,
     ) -> Result<()> {
-        let plan_id = plan.id.to_string();
-        let target_revision = plan.target_revision.to_string();
-        let outcome = inspect_external_snapshots(
-            table,
-            plan.base_snapshot_id,
-            (RECONCILIATION_ID_PROPERTY, &plan_id),
-            (REVISION_PROPERTY, &target_revision),
-        )
-        .await?;
+        let outcome =
+            match se_reconciliation::resolve_external_snapshots(table, plan, prepared, heartbeat)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(se_reconciliation::Error::Conflict(reason)) => {
+                    warn!(
+                        catalog.id = %token.catalog_id,
+                        table.uuid = %token.table_uuid,
+                        reason,
+                        "external Iceberg snapshot cannot be rebased"
+                    );
+                    return Err(Error::Reconciliation(se_reconciliation::Error::Conflict(
+                        reason,
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            };
 
-        heartbeat.beat().await.map_err(Error::Heartbeat)?;
-
-        match outcome {
-            ExternalSnapshotOutcome::AlreadyPublished { .. } => {
-                let Some(commit) = prepared else {
-                    return Err(Error::Metadata(
-                        se_metadata_client::Error::ReconciliationConflict,
-                    ));
-                };
-                self.metadata
-                    .complete_task(
-                        token,
-                        TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
-                    )
-                    .await
-                    .map_err(Into::into)
-            }
-            ExternalSnapshotOutcome::PureRewrite(rewrite) => {
-                let request = reconciliation::build_rebase_request(table, rewrite)?;
-                self.metadata
-                    .complete_task(
-                        token,
-                        TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(request)),
-                    )
-                    .await
-                    .map_err(Into::into)
-            }
-            ExternalSnapshotOutcome::Conflict(reason) => {
-                warn!(
-                    catalog.id = %token.catalog_id,
-                    table.uuid = %token.table_uuid,
-                    reason,
-                    "external Iceberg snapshot cannot be rebased"
-                );
-                Err(Error::Metadata(
-                    se_metadata_client::Error::ReconciliationConflict,
-                ))
-            }
-        }
+        self.metadata
+            .complete_task(token, TaskCompletion::Reconcile(outcome))
+            .await
+            .map_err(Into::into)
     }
 }

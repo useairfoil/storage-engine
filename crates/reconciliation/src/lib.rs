@@ -1,3 +1,8 @@
+//! Iceberg snapshot preparation and rebase construction for table reconciliation.
+
+#[cfg(feature = "test-util")]
+pub mod testing;
+
 use std::collections::{BTreeMap, HashMap};
 
 use iceberg::{
@@ -10,17 +15,36 @@ use iceberg::{
 use se_common::id::IdGenerator;
 use se_iceberg::{
     schema::{SchemaExt, TableMode},
-    snapshot::{ExternalRewrite, prepare_append, prepare_upsert},
+    snapshot::{
+        ExternalRewrite, ExternalSnapshotOutcome, inspect_external_snapshots, prepare_append,
+        prepare_upsert,
+    },
 };
-use se_metadata_client::{
-    DataFileMetadata, DeletionVectorMetadata, ExternalDataFile, Heartbeat, PreparedCommit,
-    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, ReconciliationPlan,
-    VersionedDataFile, VersionedDeletionVector,
+use se_metadata::{
+    DataFileMetadata, DeletionVectorMetadata, ExternalDataFile, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, ReconciliationOutcome,
+    ReconciliationPlan, VersionedDataFile, VersionedDeletionVector,
 };
-
-use crate::{Error, Result};
+use se_metadata_client::Heartbeat;
 
 const CONVERSION_BATCH_SIZE: usize = 128;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("iceberg error: {0}")]
+    Iceberg(#[from] ::iceberg::Error),
+
+    #[error("task heartbeat failed: {0}")]
+    Heartbeat(#[from] se_metadata_client::Error),
+
+    #[error("reconciliation conflicts with Iceberg table state: {0}")]
+    Conflict(&'static str),
+
+    #[error("invalid reconciliation input: {0}")]
+    InvalidInput(String),
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Prepares file changes against the planned base without submitting or rebasing them.
 pub async fn prepare_reconciliation(
@@ -33,10 +57,10 @@ pub async fn prepare_reconciliation(
 ) -> Result<PreparedCommit> {
     let metadata = table.metadata();
     if metadata.current_snapshot_id() != plan.base_snapshot_id {
-        return Err(Error::InvalidReconciliation("base snapshot changed".into()));
+        return Err(Error::InvalidInput("base snapshot changed".into()));
     }
     if plan.target_revision <= plan.base_revision {
-        return Err(Error::InvalidReconciliation("revision must advance".into()));
+        return Err(Error::InvalidInput("revision must advance".into()));
     }
 
     let mut data_files = Vec::with_capacity(files.len());
@@ -48,13 +72,13 @@ pub async fn prepare_reconciliation(
                     .removed_revision
                     .is_some_and(|revision| revision <= plan.target_revision)
             {
-                return Err(Error::InvalidReconciliation(
+                return Err(Error::InvalidInput(
                     "file is not an append in the planned range".into(),
                 ));
             }
             data_files.push(convert_data_file(metadata, file)?);
         }
-        heartbeat.beat().await.map_err(Error::Heartbeat)?;
+        heartbeat.beat().await?;
     }
 
     let properties = HashMap::from([
@@ -83,24 +107,62 @@ pub async fn prepare_reconciliation(
                             })
                     };
                     if !valid {
-                        return Err(Error::InvalidReconciliation(
+                        return Err(Error::InvalidInput(
                             "vector is not a change in the planned range".into(),
                         ));
                     }
                     vectors[index].push(convert_deletion_vector(metadata, vector)?);
                 }
-                heartbeat.beat().await.map_err(Error::Heartbeat)?;
+                heartbeat.beat().await?;
             }
         }
         let [added, removed] = vectors;
         prepare_upsert(table, artifact_id, data_files, added, removed, properties).await?
     };
-    heartbeat.beat().await.map_err(Error::Heartbeat)?;
+    heartbeat.beat().await?;
 
     Ok(PreparedCommit {
         updates: commit.updates,
         requirements: commit.requirements,
     })
+}
+
+/// Inspects external snapshots since the planned base and resolves a commit or rebase outcome.
+pub async fn resolve_external_snapshots(
+    table: &Table,
+    plan: &ReconciliationPlan,
+    prepared: Option<PreparedCommit>,
+    heartbeat: &Heartbeat,
+) -> Result<ReconciliationOutcome> {
+    let plan_id = plan.id.to_string();
+    let target_revision = plan.target_revision.to_string();
+    let outcome = inspect_external_snapshots(
+        table,
+        plan.base_snapshot_id,
+        (RECONCILIATION_ID_PROPERTY, &plan_id),
+        (REVISION_PROPERTY, &target_revision),
+    )
+    .await?;
+
+    heartbeat.beat().await?;
+
+    match outcome {
+        ExternalSnapshotOutcome::AlreadyPublished { .. } => {
+            let Some(commit) = prepared else {
+                return Err(Error::Conflict(
+                    "reconciliation snapshot published without a prepared commit",
+                ));
+            };
+
+            Ok(ReconciliationOutcome::Commit(commit))
+        }
+        ExternalSnapshotOutcome::PureRewrite(rewrite) => {
+            let request = build_rebase_request(table, rewrite)?;
+
+            Ok(ReconciliationOutcome::Rebase(request))
+        }
+        ExternalSnapshotOutcome::Conflict(reason) => Err(Error::Conflict(reason)),
+    }
 }
 
 /// Converts a verified external Iceberg rewrite into a metadata rebase request.
@@ -158,7 +220,18 @@ pub fn build_rebase_request(table: &Table, rewrite: ExternalRewrite) -> Result<R
     })
 }
 
-fn extract_data_file_metadata(
+impl From<se_iceberg::snapshot::Error> for Error {
+    fn from(error: se_iceberg::snapshot::Error) -> Self {
+        match error {
+            se_iceberg::snapshot::Error::Iceberg(error) => Self::Iceberg(error),
+            se_iceberg::snapshot::Error::IncompatibleTable(reason) => {
+                Self::InvalidInput(reason.into())
+            }
+        }
+    }
+}
+
+pub(crate) fn extract_data_file_metadata(
     metadata: &TableMetadata,
     schema: &Schema,
     partition_spec_id: i32,
@@ -167,7 +240,7 @@ fn extract_data_file_metadata(
     let spec = metadata
         .partition_spec_by_id(partition_spec_id)
         .ok_or_else(|| {
-            Error::InvalidReconciliation(format!("partition spec {partition_spec_id} not found"))
+            Error::InvalidInput(format!("partition spec {partition_spec_id} not found"))
         })?;
     let partition_type = spec.partition_type(schema)?;
     let partition = partition_type
@@ -179,10 +252,10 @@ fn extract_data_file_metadata(
                 .as_ref()
                 .map(|literal| {
                     let primitive = field.field_type.as_primitive_type().ok_or_else(|| {
-                        Error::InvalidReconciliation("partition type is not primitive".into())
+                        Error::InvalidInput("partition type is not primitive".into())
                     })?;
                     let prim_lit = literal.as_primitive_literal().ok_or_else(|| {
-                        Error::InvalidReconciliation("partition literal is not primitive".into())
+                        Error::InvalidInput("partition literal is not primitive".into())
                     })?;
                     encode_primitive_literal(primitive, &prim_lit)
                 })
@@ -208,29 +281,18 @@ fn extract_data_file_metadata(
     })
 }
 
-fn copy_u64_map(map: &HashMap<i32, u64>) -> BTreeMap<i32, u64> {
-    map.iter().map(|(&id, &value)| (id, value)).collect()
-}
-
-fn encode_bounds(bounds: &HashMap<i32, Datum>) -> Result<BTreeMap<i32, Vec<u8>>> {
-    bounds
-        .iter()
-        .map(|(&id, value)| Ok((id, value.to_bytes()?.into_vec())))
-        .collect()
-}
-
-fn extract_deletion_vector_metadata(file: &DataFile) -> Result<DeletionVectorMetadata> {
-    let target_file = file.referenced_data_file().ok_or_else(|| {
-        Error::InvalidReconciliation("vector missing referenced data file".into())
-    })?;
+pub(crate) fn extract_deletion_vector_metadata(file: &DataFile) -> Result<DeletionVectorMetadata> {
+    let target_file = file
+        .referenced_data_file()
+        .ok_or_else(|| Error::InvalidInput("vector missing referenced data file".into()))?;
     let offset = file
         .content_offset()
         .and_then(|value| u64::try_from(value).ok())
-        .ok_or_else(|| Error::InvalidReconciliation("vector missing valid offset".into()))?;
+        .ok_or_else(|| Error::InvalidInput("vector missing valid offset".into()))?;
     let length = file
         .content_size_in_bytes()
         .and_then(|value| u64::try_from(value).ok())
-        .ok_or_else(|| Error::InvalidReconciliation("vector missing valid length".into()))?;
+        .ok_or_else(|| Error::InvalidInput("vector missing valid length".into()))?;
 
     Ok(DeletionVectorMetadata {
         puffin_path: file.file_path().to_owned(),
@@ -240,6 +302,17 @@ fn extract_deletion_vector_metadata(file: &DataFile) -> Result<DeletionVectorMet
         offset,
         length,
     })
+}
+
+fn copy_u64_map(map: &HashMap<i32, u64>) -> BTreeMap<i32, u64> {
+    map.iter().map(|(&id, &value)| (id, value)).collect()
+}
+
+fn encode_bounds(bounds: &HashMap<i32, Datum>) -> Result<BTreeMap<i32, Vec<u8>>> {
+    bounds
+        .iter()
+        .map(|(&id, value)| Ok((id, value.to_bytes()?.into_vec())))
+        .collect()
 }
 
 fn encode_primitive_literal(
@@ -261,7 +334,7 @@ fn encode_primitive_literal(
                 .into_vec()
         }
         PrimitiveLiteral::AboveMax | PrimitiveLiteral::BelowMin => {
-            return Err(Error::InvalidReconciliation(
+            return Err(Error::InvalidInput(
                 "unsupported unbounded partition literal".into(),
             ));
         }
@@ -283,38 +356,40 @@ fn convert_deletion_vector(
         .record_count(vector.cardinality)
         .file_size_in_bytes(vector.file_size)
         .referenced_data_file(Some(vector.target_file.clone()))
-        .content_offset(Some(i64::try_from(vector.offset).map_err(|_| {
-            Error::InvalidReconciliation("vector offset exceeds i64".into())
-        })?))
-        .content_size_in_bytes(Some(i64::try_from(vector.length).map_err(|_| {
-            Error::InvalidReconciliation("vector length exceeds i64".into())
-        })?))
+        .content_offset(Some(
+            i64::try_from(vector.offset)
+                .map_err(|_| Error::InvalidInput("vector offset exceeds i64".into()))?,
+        ))
+        .content_size_in_bytes(Some(
+            i64::try_from(vector.length)
+                .map_err(|_| Error::InvalidInput("vector length exceeds i64".into()))?,
+        ))
         .build()
-        .map_err(|error| Error::InvalidReconciliation(error.to_string()))
+        .map_err(|error| Error::InvalidInput(error.to_string()))
 }
 
 fn convert_data_file(metadata: &TableMetadata, file: &VersionedDataFile) -> Result<DataFile> {
-    let schema = metadata.schema_by_id(file.schema_id).ok_or_else(|| {
-        Error::InvalidReconciliation(format!("schema {} not found", file.schema_id))
-    })?;
+    let schema = metadata
+        .schema_by_id(file.schema_id)
+        .ok_or_else(|| Error::InvalidInput(format!("schema {} not found", file.schema_id)))?;
     let file = &file.metadata;
     let spec = metadata
         .partition_spec_by_id(file.partition_spec_id)
         .ok_or_else(|| {
-            Error::InvalidReconciliation(format!(
+            Error::InvalidInput(format!(
                 "partition spec {} not found",
                 file.partition_spec_id
             ))
         })?;
     // Fast append currently writes one manifest using the table's default spec.
     if file.partition_spec_id != metadata.default_partition_spec_id() {
-        return Err(Error::InvalidReconciliation(
+        return Err(Error::InvalidInput(
             "fast append requires the default partition spec".into(),
         ));
     }
     let partition_type = spec.partition_type(schema)?;
     if file.partition.len() != partition_type.fields().len() {
-        return Err(Error::InvalidReconciliation(
+        return Err(Error::InvalidInput(
             "partition fields do not match recorded spec".into(),
         ));
     }
@@ -323,13 +398,13 @@ fn convert_data_file(metadata: &TableMetadata, file: &VersionedDataFile) -> Resu
         .iter()
         .map(|field| {
             let bytes = file.partition.get(&field.id).ok_or_else(|| {
-                Error::InvalidReconciliation(format!("partition field {} missing", field.id))
+                Error::InvalidInput(format!("partition field {} missing", field.id))
             })?;
             bytes
                 .as_ref()
                 .map(|bytes| {
                     let primitive = field.field_type.as_primitive_type().ok_or_else(|| {
-                        Error::InvalidReconciliation("partition type is not primitive".into())
+                        Error::InvalidInput("partition type is not primitive".into())
                     })?;
                     Ok(Datum::try_from_bytes(bytes, primitive.clone())?.into())
                 })
@@ -375,12 +450,12 @@ fn convert_data_file(metadata: &TableMetadata, file: &VersionedDataFile) -> Resu
     if let Some(id) = file.sort_order_id {
         builder.sort_order_id(
             i32::try_from(id)
-                .map_err(|_| Error::InvalidReconciliation("sort order ID exceeds i32".into()))?,
+                .map_err(|_| Error::InvalidInput("sort order ID exceeds i32".into()))?,
         );
     }
     builder
         .build()
-        .map_err(|error| Error::InvalidReconciliation(error.to_string()))
+        .map_err(|error| Error::InvalidInput(error.to_string()))
 }
 
 fn decode_bounds(schema: &Schema, bounds: &BTreeMap<i32, Vec<u8>>) -> Result<HashMap<i32, Datum>> {
@@ -391,7 +466,7 @@ fn decode_bounds(schema: &Schema, bounds: &BTreeMap<i32, Vec<u8>>) -> Result<Has
                 .field_by_id(id)
                 .and_then(|field| field.field_type.as_primitive_type())
                 .ok_or_else(|| {
-                    Error::InvalidReconciliation(format!(
+                    Error::InvalidInput(format!(
                         "bound field {id} is not primitive in recorded schema"
                     ))
                 })?;

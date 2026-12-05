@@ -1,15 +1,12 @@
 use std::sync::Arc;
 
-use object_store::path::Path;
 use se_iceberg::schema::{SchemaExt, TableMode};
-use se_materialization::TableIndex;
 use se_metadata_client::{
-    AcceptedIndexDelta, Heartbeat, IndexDelta, IndexRebaseDelta, PendingRebase, TaskCompletion,
-    TaskToken, WalClient, WalRange,
+    AcceptedIndexDelta, Heartbeat, IndexDelta, TaskCompletion, TaskToken, WalClient, WalRange,
 };
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{Error, Result, Worker};
+use crate::{Error, Result, Worker, close_index};
 
 impl Worker {
     #[instrument(name = "worker.materialize", skip_all)]
@@ -110,96 +107,5 @@ impl Worker {
         }
 
         completion.map_err(Into::into)
-    }
-
-    #[instrument(name = "worker.rebase_index", skip_all)]
-    pub(super) async fn rebase_index(
-        &self,
-        token: TaskToken,
-        epoch: u64,
-        applied_through: u64,
-        last_index_delta: Option<AcceptedIndexDelta>,
-        rebase: PendingRebase,
-        heartbeat: Heartbeat,
-    ) -> Result<()> {
-        let table = self.load_table(&token).await?;
-        let index = self.open_index(&token, epoch).await?;
-
-        let outcome = async {
-            if let Some(delta) = &last_index_delta {
-                index
-                    .recover(delta)
-                    .instrument(info_span!("rebase.index_recover"))
-                    .await?;
-                heartbeat.beat().await.map_err(Error::Heartbeat)?;
-            }
-
-            let expected_seq = index.rebase_seq().await?.checked_add(1).ok_or_else(|| {
-                Error::InvalidReconciliation("index rebase sequence exhausted".into())
-            })?;
-
-            let result = se_materialization::rebase::run(
-                &table,
-                &token,
-                &rebase,
-                applied_through,
-                &index,
-                &heartbeat,
-            )
-            .instrument(info_span!("rebase.materialization"))
-            .await?;
-
-            Ok::<_, Error>((
-                result,
-                IndexRebaseDelta {
-                    id: token.attempt_id,
-                    seq: expected_seq,
-                    applied_through,
-                },
-            ))
-        }
-        .await;
-
-        let (result, delta) = match outcome {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                let _ = index.close().await;
-                return Err(error);
-            }
-        };
-
-        let completion = self
-            .metadata
-            .complete_task(token, TaskCompletion::RebaseIndex(result))
-            .await;
-        let applied = if completion.is_ok() {
-            index.apply_rebase(&delta).await
-        } else {
-            Ok(())
-        };
-        close_index(index, applied).await;
-
-        completion.map_err(Into::into)
-    }
-
-    async fn open_index(&self, token: &TaskToken, epoch: u64) -> Result<TableIndex> {
-        let path = Path::from("catalogs")
-            .join(token.catalog_id.to_string())
-            .join("tables")
-            .join(token.table_uuid.to_string())
-            .join("pk-index");
-
-        Ok(TableIndex::open(path, self.object_store.clone(), epoch, self.clock.clone()).await?)
-    }
-}
-
-async fn close_index(index: TableIndex, applied: se_materialization::Result<()>) {
-    let closed = index.close().await;
-    if let Err(error) = applied.and(closed) {
-        // Local maintenance must not turn an accepted completion into a failed task.
-        tracing::warn!(
-            error = %error,
-            message = "index maintenance failed; recovering on next assignment"
-        );
     }
 }

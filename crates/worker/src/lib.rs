@@ -3,17 +3,18 @@
 mod delete_table;
 mod garbage_collect_wal;
 mod materialize;
+mod rebase_index;
 mod reconcile;
-pub mod reconciliation;
 
 use std::{sync::Arc, time::Duration};
 
 use iceberg::{io::StorageFactory, table::Table};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
+use se_materialization::TableIndex;
 use se_metadata_client::{ClaimedTask, MetadataClient, TaskClaim, TaskFailureCode, TaskToken};
 use tokio_util::sync::CancellationToken;
-use tracing::{Span, info, instrument};
+use tracing::{Span, info, instrument, warn};
 use uuid::Uuid;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -46,11 +47,11 @@ pub enum Error {
     #[error("materialization failed: {0}")]
     Materialization(#[from] se_materialization::Error),
 
+    #[error("reconciliation failed: {0}")]
+    Reconciliation(#[from] se_reconciliation::Error),
+
     #[error("progress heartbeat failed: {0}")]
     Heartbeat(se_metadata_client::Error),
-
-    #[error("invalid reconciliation input: {0}")]
-    InvalidReconciliation(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -215,6 +216,16 @@ impl Worker {
 
         Ok(table)
     }
+
+    async fn open_index(&self, token: &TaskToken, epoch: u64) -> Result<TableIndex> {
+        let path = Path::from("catalogs")
+            .join(token.catalog_id.to_string())
+            .join("tables")
+            .join(token.table_uuid.to_string())
+            .join("pk-index");
+
+        Ok(TableIndex::open(path, self.object_store.clone(), epoch, self.clock.clone()).await?)
+    }
 }
 
 impl Error {
@@ -230,6 +241,9 @@ impl Error {
                             se_metadata_client::Error::TaskFenced,
                         )
                 )
+                | Self::Reconciliation(se_reconciliation::Error::Heartbeat(
+                    se_metadata_client::Error::TaskFenced,
+                ))
         )
     }
 
@@ -237,7 +251,9 @@ impl Error {
     pub fn is_heartbeat(&self) -> bool {
         matches!(
             self,
-            Self::Heartbeat(_) | Self::Materialization(se_materialization::Error::Heartbeat(_))
+            Self::Heartbeat(_)
+                | Self::Materialization(se_materialization::Error::Heartbeat(_))
+                | Self::Reconciliation(se_reconciliation::Error::Heartbeat(_))
         )
     }
 
@@ -254,6 +270,11 @@ impl Error {
                 error if error.is_storage() => TaskFailureCode::StorageError,
                 _ => TaskFailureCode::MaterializationError,
             },
+            Self::Reconciliation(error) => match error {
+                se_reconciliation::Error::Iceberg(error) => classify_iceberg_error(error),
+                se_reconciliation::Error::Conflict(_) => TaskFailureCode::ReconciliationConflict,
+                _ => TaskFailureCode::InternalError,
+            },
             Self::Metadata(error) => match error {
                 se_metadata_client::Error::ReconciliationConflict => {
                     TaskFailureCode::ReconciliationConflict
@@ -265,19 +286,19 @@ impl Error {
                 | se_metadata_client::Error::TableNotFound(_) => TaskFailureCode::TableNotFound,
                 _ => TaskFailureCode::InternalError,
             },
-            Self::Heartbeat(_) | Self::InvalidReconciliation(_) => TaskFailureCode::InternalError,
+            Self::Heartbeat(_) => TaskFailureCode::InternalError,
         }
     }
 }
 
-impl From<se_iceberg::snapshot::Error> for Error {
-    fn from(error: se_iceberg::snapshot::Error) -> Self {
-        match error {
-            se_iceberg::snapshot::Error::Iceberg(error) => Self::Iceberg(error),
-            se_iceberg::snapshot::Error::IncompatibleTable(reason) => {
-                Self::InvalidReconciliation(reason.into())
-            }
-        }
+async fn close_index(index: TableIndex, applied: se_materialization::Result<()>) {
+    let closed = index.close().await;
+    if let Err(error) = applied.and(closed) {
+        // Local maintenance must not turn an accepted completion into a failed task.
+        warn!(
+            error = %error,
+            message = "index maintenance failed; recovering on next assignment"
+        );
     }
 }
 
@@ -357,7 +378,21 @@ mod tests {
             ),
             (
                 "invalid_reconciliation",
-                Error::InvalidReconciliation("bad plan".into()).failure_code(),
+                Error::Reconciliation(se_reconciliation::Error::InvalidInput("bad plan".into()))
+                    .failure_code(),
+            ),
+            (
+                "reconciliation_conflict_error",
+                Error::Reconciliation(se_reconciliation::Error::Conflict("external append"))
+                    .failure_code(),
+            ),
+            (
+                "reconciliation_iceberg_table_not_found",
+                Error::Reconciliation(se_reconciliation::Error::Iceberg(iceberg::Error::new(
+                    iceberg::ErrorKind::TableNotFound,
+                    "missing",
+                )))
+                .failure_code(),
             ),
         ];
 
@@ -386,6 +421,10 @@ mod tests {
           - table_not_found
         - - invalid_reconciliation
           - internal_error
+        - - reconciliation_conflict_error
+          - reconciliation_conflict
+        - - reconciliation_iceberg_table_not_found
+          - table_not_found
         ");
     }
 }

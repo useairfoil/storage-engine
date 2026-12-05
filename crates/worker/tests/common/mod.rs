@@ -31,12 +31,13 @@ use se_iceberg::testing::{
 };
 use se_metadata::{
     CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Metadata,
-    ReconciliationOutcome, RestCatalogConfig, TaskClaim, TaskCompletion,
+    RestCatalogConfig, TaskClaim, TaskCompletion,
 };
-use se_metadata_client::{Heartbeat, HttpMetadataClient, MetadataClient, WalClient};
+use se_metadata_client::{HttpMetadataClient, MetadataClient, WalClient};
+use se_reconciliation::testing::reconcile_once;
 use se_secret_store::testing::MockSecretStore;
 use se_wal::{Producer, ProducerOptions};
-use se_worker::{Worker, reconciliation};
+use se_worker::Worker;
 use slatedb::Db;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -458,47 +459,10 @@ impl WorkerHarness {
         let ClaimedTask::Reconcile(input) = claim.task else {
             return Err(format!("expected Reconcile task, got {:?}", claim.task).into());
         };
-        let plan = input.plan;
         let table = self.catalog.load_table(&claim.token.table_ident).await?;
-
-        if table.metadata().current_snapshot_id() != plan.base_snapshot_id {
-            let plan_id = plan.id.to_string();
-            let target_revision = plan.target_revision.to_string();
-            let outcome = se_iceberg::snapshot::inspect_external_snapshots(
-                &table,
-                plan.base_snapshot_id,
-                (se_metadata::RECONCILIATION_ID_PROPERTY, &plan_id),
-                (se_metadata::REVISION_PROPERTY, &target_revision),
-            )
-            .await?;
-            let se_iceberg::snapshot::ExternalSnapshotOutcome::PureRewrite(rewrite) = outcome
-            else {
-                return Err(format!("unexpected external snapshot outcome: {outcome:?}").into());
-            };
-            let request = reconciliation::build_rebase_request(&table, rewrite)?;
-            self.metadata_client
-                .complete_task(
-                    claim.token,
-                    TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(request)),
-                )
-                .await?;
-            return Ok(());
-        }
-
-        let commit = reconciliation::prepare_reconciliation(
-            &table,
-            &plan,
-            &input.files,
-            &input.added_vectors,
-            &input.removed_vectors,
-            &Heartbeat::new(|| async { Ok(()) }),
-        )
-        .await?;
+        let outcome = reconcile_once(&table, &input).await?;
         self.metadata_client
-            .complete_task(
-                claim.token,
-                TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
-            )
+            .complete_task(claim.token, TaskCompletion::Reconcile(outcome))
             .await?;
         Ok(())
     }
