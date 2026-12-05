@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+chrono.workspace = true
 iceberg.workspace = true
 reqwest.workspace = true
 reqwest-middleware.workspace = true
@@ -24,3 +25,4 @@ uuid.workspace = true
 axum.workspace = true
 insta.workspace = true
 se-common = { workspace = true, features = ["test-util"] }
+se-iceberg = { workspace = true, features = ["test-util"] }

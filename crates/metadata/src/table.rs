@@ -271,7 +271,18 @@ impl Metadata {
     ) -> Result<TableMetadata> {
         let catalog = self.open_catalog(catalog_id).await?;
 
-        Ok(catalog.load_table(table).await?.metadata().clone())
+        match catalog.load_table(table).await {
+            Ok(loaded) => Ok(loaded.metadata().clone()),
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                ) {
+                    self.evict_catalog_client(catalog_id, &catalog);
+                }
+                Err(error.into())
+            }
+        }
     }
 }
 

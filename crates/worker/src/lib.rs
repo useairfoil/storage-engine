@@ -17,7 +17,8 @@ use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
 use se_materialization::TableIndex;
 use se_metadata_client::{
-    CatalogId, ClaimedTask, MetadataClient, TaskClaim, TaskFailureCode, TaskToken,
+    CatalogCache, CatalogCacheError, CatalogId, ClaimedTask, MetadataClient, TaskClaim,
+    TaskFailureCode, TaskToken,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, info, instrument, warn};
@@ -35,9 +36,9 @@ pub struct WorkerOptions {
 pub struct Worker {
     worker_id: Uuid,
     metadata: Arc<dyn MetadataClient>,
+    catalogs: CatalogCache,
     clock: Arc<dyn SystemClock>,
     object_store: Arc<dyn ObjectStore>,
-    storage_factory: Arc<dyn StorageFactory>,
     index_cache: Mutex<IndexCache<TableIndex>>,
 }
 
@@ -93,12 +94,14 @@ impl Worker {
         options: WorkerOptions,
         clock: Arc<dyn SystemClock>,
     ) -> Self {
+        let catalogs = CatalogCache::new(metadata.clone(), storage_factory, clock.clone());
+
         Self {
             worker_id,
             metadata,
+            catalogs,
             clock,
             object_store,
-            storage_factory,
             index_cache: Mutex::new(IndexCache::new(options.index_cache_size)),
         }
     }
@@ -230,17 +233,44 @@ impl Worker {
     }
 
     async fn load_table(&self, token: &TaskToken) -> Result<Table> {
-        let config = self
-            .metadata
-            .get_catalog(&token.catalog_id)
-            .await?
+        let (catalog, from_cache) = self
+            .catalogs
+            .get_with_status(&token.catalog_id)
+            .await
+            .map_err(|error| match error {
+                CatalogCacheError::Metadata(error) => Error::Metadata(error),
+                CatalogCacheError::Iceberg(error) => Error::Iceberg(error),
+            })?
             .ok_or(Error::CatalogNotFound)?;
 
-        let catalog = config
-            .to_catalog(&token.catalog_id, self.storage_factory.clone())
-            .await?;
+        let table = match catalog.load_table(&token.table_ident).await {
+            Ok(table) => table,
+            Err(error)
+                if from_cache
+                    && !matches!(
+                        error.kind(),
+                        iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                    ) =>
+            {
+                let (refreshed, config_changed) = self
+                    .catalogs
+                    .refresh_after_error(&token.catalog_id, &catalog)
+                    .await
+                    .map_err(|refresh_error| match refresh_error {
+                        CatalogCacheError::Metadata(err) => Error::Metadata(err),
+                        CatalogCacheError::Iceberg(err) => Error::Iceberg(err),
+                    })?
+                    .ok_or(Error::CatalogNotFound)?;
 
-        let table = catalog.load_table(&token.table_ident).await?;
+                if config_changed {
+                    refreshed.load_table(&token.table_ident).await?
+                } else {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         let actual = table.metadata().uuid();
 
         if actual != token.table_uuid {

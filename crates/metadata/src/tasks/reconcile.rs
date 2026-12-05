@@ -101,7 +101,18 @@ impl Metadata {
 
         // A timeout may leave this request running. Every retry must use this exact payload/base.
         let catalog = self.open_catalog(&token.catalog_id).await?;
-        let table = catalog.load_table(&token.table_ident).await?;
+        let table = match catalog.load_table(&token.table_ident).await {
+            Ok(table) => table,
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                ) {
+                    self.evict_catalog_client(&token.catalog_id, &catalog);
+                }
+                return Err(error.into());
+            }
+        };
         if table.metadata().uuid() != token.table_uuid {
             return Err(Error::ReconciliationConflict);
         }

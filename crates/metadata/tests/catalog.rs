@@ -5,8 +5,8 @@ use std::{collections::HashMap, sync::Arc};
 use async_trait::async_trait;
 use common::TestEnvironment;
 use se_metadata::{
-    CatalogConfig, CatalogConfigUpdate, CatalogId, Error, Metadata, RestCatalogConfig,
-    RestCatalogUpdate,
+    CatalogConfig, CatalogConfigUpdate, CatalogId, DEFAULT_CATALOG_CACHE_TTL, Error, Metadata,
+    RestCatalogConfig, RestCatalogUpdate,
 };
 use se_secret_store::{
     Secret, SecretName, SecretStore,
@@ -87,11 +87,17 @@ async fn creates_gets_and_stores_catalog_under_ulid_secret()
         error,
         @"catalog already exists: 00000000-0000-0000-0000-000000000001"
     );
-    assert_eq!(metadata.get_catalog(&first).await?, Some(first_config));
+    assert_eq!(
+        metadata.get_catalog(&first).await?,
+        Some(first_config.clone())
+    );
     insta::assert_debug_snapshot!(secrets.len(), @"2");
 
-    // Missing backing secret surfaces a SecretStore::NotFound error.
+    // Within the secret cache TTL, get_catalog serves the cached config without hitting SecretStore;
+    // once the TTL expires, a missing backing secret surfaces a SecretStore::NotFound error.
     secrets.remove(&first_secret);
+    assert_eq!(metadata.get_catalog(&first).await?, Some(first_config));
+    clock.set(987_654_321 + DEFAULT_CATALOG_CACHE_TTL.as_millis() as i64);
     let error = metadata.get_catalog(&first).await.unwrap_err();
     assert!(matches!(
         error,
@@ -565,6 +571,86 @@ async fn cleanup_errors_leave_the_committed_catalog_state() -> Result<(), Box<dy
     // Repeating delete once the mapping is gone succeeds without calling delete again.
     metadata.delete_catalog(&id).await?;
     insta::assert_debug_snapshot!(metadata.get_catalog(&id).await?, @"None");
+
+    metadata.close().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn caches_secrets_and_rest_clients_until_ttl_or_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let TestEnvironment {
+        metadata,
+        server,
+        secrets,
+        clock,
+        ..
+    } = TestEnvironment::with_time(1_000).await?;
+
+    let id = CatalogId::from(Uuid::from_u128(1));
+    let ident = iceberg::TableIdent::from_strs(["ns", "events"])?;
+    server.put_table(se_iceberg::testing::test_table(
+        ident.clone(),
+        Uuid::from_u128(10),
+        iceberg::spec::FormatVersion::V3,
+        HashMap::new(),
+    )?);
+
+    metadata
+        .create_catalog(id.clone(), catalog_config(&server.uri()))
+        .await?;
+    let initial_secret = single_secret_name(&secrets);
+    secrets.clear_operations();
+    server.clear_requests();
+
+    // Multiple get_catalog and resolve_table calls within the TTL reuse both the cached secret
+    // and the warm RestCatalog client (only 1 /v1/config + OAuth exchange total).
+    let _ = metadata.get_catalog(&id).await?;
+    let _ = metadata.get_catalog(&id).await?;
+    let _ = metadata.resolve_table(&id, &ident).await?;
+    let _ = metadata.resolve_table(&id, &ident).await?;
+
+    let warm_secret_ops = secrets.operations();
+    let warm_config_probes = server.config_probes();
+
+    // Advancing past the secret TTL re-reads the secret once, while keeping the warm RestCatalog
+    // because the CatalogConfig is unchanged.
+    clock.set(1_000 + DEFAULT_CATALOG_CACHE_TTL.as_millis() as i64);
+    let _ = metadata.resolve_table(&id, &ident).await?;
+
+    let post_ttl_secret_ops = secrets.operations();
+    let post_ttl_config_probes = server.config_probes();
+
+    // Updating catalog configuration immediately replaces the cached config and drops the old client.
+    metadata
+        .update_catalog(
+            &id,
+            CatalogConfigUpdate::Rest(RestCatalogUpdate {
+                properties: HashMap::from([("scope".into(), Some("updated".into()))]),
+            }),
+        )
+        .await?;
+    server.clear_requests();
+    let _ = metadata.resolve_table(&id, &ident).await?;
+    let post_update_config_probes = server.config_probes();
+
+    insta::assert_yaml_snapshot!(
+        (
+            warm_secret_ops.len(),
+            warm_config_probes,
+            post_ttl_secret_ops == vec![SecretOperation::Get(initial_secret)],
+            post_ttl_config_probes,
+            post_update_config_probes,
+        ),
+        @r"
+    - 0
+    - 1
+    - true
+    - 1
+    - 1
+    "
+    );
 
     metadata.close().await?;
 

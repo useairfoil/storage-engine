@@ -9,7 +9,7 @@ use iceberg::spec::{
     TableMetadataBuilder, Type,
 };
 use se_common::{clock::SystemClock, rand::SeRand};
-use se_ingestion::Ingestor;
+use se_ingestion::{DEFAULT_SCHEMA_CACHE_TTL, Ingestor};
 use se_metadata::CatalogId;
 use se_wal::{Consumer, test_util::BlockedCommit};
 use uuid::Uuid;
@@ -281,5 +281,180 @@ async fn should_evict_fenced_producer_and_re_resolve_recreated_table() {
     assert_eq!(
         new_batches[0].metadata.location.rsplit_once('/').unwrap().0,
         format!("catalogs/00000000-0000-0000-0000-000000000001/tables/{new_uuid}/wal")
+    );
+}
+
+#[tokio::test]
+async fn should_refresh_evolved_schema_on_mismatch_and_ttl() {
+    let ctx = TestContext::default();
+    let table = ctx
+        .ingestor
+        .for_table(catalog(), namespace(), "table".into())
+        .await
+        .unwrap();
+    let initial_resolves = ctx.client.resolve_calls();
+
+    // Buffer a v1 write before schema evolution.
+    let v1_batch = batch(&ctx.metadata, vec!["v1"]);
+    let mut v1_write = Box::pin(table.write(v1_batch.clone()));
+    tokio::select! {
+        biased;
+        // PANIC: v1 write stays buffered until flush or producer rotation.
+        result = &mut v1_write => panic!("v1 write acknowledged early: {result:?}"),
+        _ = async {} => {},
+    }
+
+    // Evolve the same table UUID to schema_id 2 with an extra nullable column before TTL expires.
+    let schema_v2 = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(
+                1,
+                "value",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "tag",
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ])
+        .build()
+        .unwrap();
+    let metadata_v2 = ctx
+        .metadata
+        .clone()
+        .into_builder(None)
+        .add_current_schema(schema_v2)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    ctx.client
+        .set_resolution(TableResolution::Found(Box::new(metadata_v2.clone())));
+
+    let arrow_v2 =
+        Arc::new(iceberg::arrow::schema_to_arrow_schema(metadata_v2.current_schema()).unwrap());
+    let v2_batch = arrow_array::RecordBatch::try_new(
+        arrow_v2,
+        vec![
+            Arc::new(arrow_array::StringArray::from(vec!["v2"])),
+            Arc::new(arrow_array::StringArray::from(vec![Some("added")])),
+        ],
+    )
+    .unwrap();
+
+    // Writing a v2 batch triggers immediate schema-mismatch re-resolution, flushing v1 first
+    // and rotating the producer to schema_id 2 in place.
+    let mut v2_write = Box::pin(table.write(v2_batch.clone()));
+    tokio::select! {
+        biased;
+        // PANIC: v2 write stays buffered in the rotated producer until flush.
+        result = &mut v2_write => panic!("v2 write acknowledged early: {result:?}"),
+        result = &mut v1_write => result.unwrap(),
+    }
+    for _ in 0..5 {
+        tokio::select! {
+            biased;
+            // PANIC: v2 write stays buffered in the rotated producer until flush.
+            result = &mut v2_write => panic!("v2 write acknowledged early: {result:?}"),
+            _ = tokio::task::yield_now() => {},
+        }
+    }
+
+    let resolves_after_v2 = ctx.client.resolve_calls();
+
+    // Repeated invalid-schema batches within the cooldown do not spam metadata.resolve_table.
+    let old_schema = Arc::new(
+        iceberg::arrow::schema_to_arrow_schema(ctx.metadata.schema_by_id(0).unwrap()).unwrap(),
+    );
+    let bogus = arrow_array::RecordBatch::try_new(
+        old_schema,
+        vec![Arc::new(arrow_array::StringArray::from(vec!["bad"]))],
+    )
+    .unwrap();
+    let first_bad = table.write(bogus.clone()).await.unwrap_err();
+    let second_bad = table.write(bogus).await.unwrap_err();
+    let resolves_after_cooldown_suppress = ctx.client.resolve_calls();
+
+    // Evolve again to schema_id 3 and verify TTL expiry refreshes for_table automatically.
+    let schema_v3 = Schema::builder()
+        .with_fields(vec![
+            Arc::new(NestedField::required(
+                1,
+                "value",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            Arc::new(NestedField::optional(
+                2,
+                "tag",
+                Type::Primitive(PrimitiveType::String),
+            )),
+            Arc::new(NestedField::optional(
+                3,
+                "note",
+                Type::Primitive(PrimitiveType::String),
+            )),
+        ])
+        .build()
+        .unwrap();
+    let metadata_v3 = metadata_v2
+        .into_builder(None)
+        .add_current_schema(schema_v3)
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+    ctx.client
+        .set_resolution(TableResolution::Found(Box::new(metadata_v3)));
+
+    let cached_before_ttl = ctx
+        .ingestor
+        .for_table(catalog(), namespace(), "table".into())
+        .await
+        .unwrap()
+        .current_schema_id();
+
+    ctx.clock.advance(DEFAULT_SCHEMA_CACHE_TTL).await;
+    v2_write.await.unwrap();
+
+    let refreshed_after_ttl = ctx
+        .ingestor
+        .for_table(catalog(), namespace(), "table".into())
+        .await
+        .unwrap()
+        .current_schema_id();
+
+    ctx.ingestor.close().await.unwrap();
+
+    let wal_schema_ids: Vec<i32> = ctx
+        .wal(catalog())
+        .batches()
+        .await
+        .into_iter()
+        .map(|entry| entry.metadata.schema_id)
+        .collect();
+
+    insta::assert_yaml_snapshot!(
+        (
+            initial_resolves,
+            resolves_after_v2,
+            format!("{first_bad:?}"),
+            format!("{second_bad:?}"),
+            resolves_after_cooldown_suppress,
+            cached_before_ttl,
+            refreshed_after_ttl,
+            wal_schema_ids,
+        ),
+        @r#"
+    - 1
+    - 2
+    - InvalidSchema
+    - InvalidSchema
+    - 3
+    - 2
+    - 3
+    - - 1
+      - 2
+    "#
     );
 }

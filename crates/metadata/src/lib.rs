@@ -17,7 +17,8 @@ use std::{
 };
 
 pub use catalog::{
-    CatalogConfig, CatalogConfigUpdate, CatalogId, RestCatalogConfig, RestCatalogUpdate,
+    CatalogConfig, CatalogConfigUpdate, CatalogId, DEFAULT_CATALOG_CACHE_TTL, RestCatalogConfig,
+    RestCatalogUpdate,
 };
 use chrono::{DateTime, Utc};
 #[cfg(feature = "test-util")]
@@ -67,6 +68,7 @@ pub struct Metadata {
     db: Db,
     secret_store: Arc<dyn SecretStore>,
     clock: Arc<dyn SystemClock>,
+    catalogs: Arc<catalog::MetadataCatalogCache>,
     work_listeners: Arc<Mutex<Vec<Weak<WorkListener>>>>,
 }
 
@@ -217,6 +219,9 @@ impl Metadata {
             db,
             secret_store,
             clock,
+            catalogs: Arc::new(catalog::MetadataCatalogCache::new(
+                DEFAULT_CATALOG_CACHE_TTL,
+            )),
             work_listeners: Arc::new(Mutex::new(Vec::new())),
         })
     }

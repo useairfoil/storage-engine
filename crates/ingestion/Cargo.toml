@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
+chrono.workspace = true
 datafusion-common.workspace = true
 iceberg.workspace = true
 object_store.workspace = true
@@ -22,6 +23,7 @@ se-metadata-client.workspace = true
 se-wal.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

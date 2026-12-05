@@ -1,9 +1,11 @@
+mod catalog;
 mod heartbeat;
 mod wal;
 
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+pub use catalog::{CatalogCache, CatalogCacheError, DEFAULT_CATALOG_CACHE_TTL};
 pub use heartbeat::Heartbeat;
 use iceberg::TableIdent;
 use reqwest::{Client, Response, StatusCode, Url};
