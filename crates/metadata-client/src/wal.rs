@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use iceberg::TableIdent;
-pub use se_wal::WalRequest;
 use se_wal::{BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, Error, Result};
 use uuid::Uuid;
 

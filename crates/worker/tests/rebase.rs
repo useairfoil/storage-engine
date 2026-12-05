@@ -301,7 +301,8 @@ async fn worker_rebases_append_table_directly_across_external_compaction()
         .metadata
         .debug_table(&harness.catalog_id, table_uuid)
         .await?;
-    assert!(debug.index_rebase_deltas.is_empty());
+    assert_eq!(debug.state.index_rebase_seq, 0);
+    assert!(debug.state.last_index_delta.is_none());
 
     harness.shutdown().await?;
     Ok(())

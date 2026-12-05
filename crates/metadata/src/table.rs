@@ -1,18 +1,18 @@
-use std::sync::Arc;
-
 use iceberg::{TableIdent, spec::TableMetadata};
-use se_iceberg::storage::ObjectStoreStorageFactory;
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, ErrorKind, IsolationLevel};
+use slatedb::{DbTransaction, IsolationLevel};
 use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
-    BatchDescriptor, CatalogId, Error, IndexDelta, IndexRebaseDelta, Metadata, PendingRebase,
-    PreparedCommit, Result, TableState, VersionedDataFile, VersionedDeletionVector,
+    BatchDescriptor, CatalogId, Error, Metadata, PendingRebase, PreparedCommit, Result, TableState,
+    VersionedDataFile, VersionedDeletionVector, WalDeletion, commit_tx,
     encoding::{TableKey, TableRecordType, WalStateValue, decode},
-    state::TableStateMachine,
-    tasks::{self, PersistedTaskFailure, TaskKind},
+    state::{
+        CHECKPOINT_INTERVAL_PROPERTY, DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure,
+        TableStateMachine, TaskKind,
+    },
+    wal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,12 +30,9 @@ pub struct TableDebugState {
     pub next_sequence: u64,
     pub materializer_epoch: u64,
     pub wal: Vec<BatchDescriptor>,
-    pub wal_deletions: Vec<crate::WalDeletion>,
+    pub wal_deletions: Vec<WalDeletion>,
     pub files: Vec<VersionedDataFile>,
     pub deletion_vectors: Vec<VersionedDeletionVector>,
-    pub index_deltas: Vec<IndexDelta>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub index_rebase_deltas: Vec<IndexRebaseDelta>,
     pub prepared_commit: Option<PreparedCommit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rebase: Option<PendingRebase>,
@@ -70,22 +67,14 @@ impl Metadata {
                     return Err(Error::TableHalted(metadata.uuid()));
                 }
 
-                let next_sequence = read_next_sequence(&tx, &table_key).await?;
+                let next_sequence = wal::read_next_sequence(&tx, &table_key).await?;
                 machine.resume(&tx, next_sequence, now)?;
             }
             machine.rebind_and_configure(table, checkpoint_interval_sec, now)?;
             machine.save(&tx).await?;
 
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-
-                    return Ok(metadata);
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
+            if commit_tx(tx).await? {
+                return Ok(metadata);
             }
         }
     }
@@ -124,21 +113,14 @@ impl Metadata {
             machine.rebind_and_configure(&patch.table_ident, checkpoint_interval_sec, now)?;
 
             if machine.state().is_halted() && can_unhalt_on_lookup(&tx, &table_key).await? {
-                let next_sequence = read_next_sequence(&tx, &table_key).await?;
+                let next_sequence = wal::read_next_sequence(&tx, &table_key).await?;
                 machine.resume(&tx, next_sequence, now)?;
             }
 
             machine.save(&tx).await?;
 
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
+            if commit_tx(tx).await? {
+                return Ok(());
             }
         }
     }
@@ -155,7 +137,7 @@ impl Metadata {
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             let mut machine = TableStateMachine::load(&tx, table).await?;
-            let next_sequence = read_next_sequence(&tx, &table).await?;
+            let next_sequence = wal::read_next_sequence(&tx, &table).await?;
 
             if !machine.resume(&tx, next_sequence, self.clock.now())? {
                 self.db.flush().await?;
@@ -164,15 +146,8 @@ impl Metadata {
 
             machine.save(&tx).await?;
 
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
+            if commit_tx(tx).await? {
+                return Ok(());
             }
         }
     }
@@ -197,54 +172,8 @@ impl Metadata {
 
             machine.save(&tx).await?;
 
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
-    /// Removes all persisted table records after its deletion worker finishes.
-    pub async fn complete_delete_table(&self, token: &crate::TaskToken) -> Result<()> {
-        info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "completing table deletion");
-
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-            let table = TableKey::for_token(token);
-
-            if tx
-                .get(table.record(TableRecordType::TableState))
-                .await?
-                .is_none()
-            {
-                self.db.flush().await?;
+            if commit_tx(tx).await? {
                 return Ok(());
-            }
-
-            let (state, assignment) = self.active_assignment(&tx, token).await?;
-            if assignment.task != crate::Task::DeleteTable {
-                return Err(Error::InvalidTaskResult);
-            }
-
-            TableStateMachine::from_state(table, state)
-                .destroy(&tx, token)
-                .await?;
-
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -306,20 +235,6 @@ impl Metadata {
             deletion_vectors.push(decode(&entry.value)?);
         }
 
-        let scan = table.scan(TableRecordType::IndexDelta);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut index_deltas = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            index_deltas.push(decode(&entry.value)?);
-        }
-
-        let scan = table.scan(TableRecordType::IndexRebaseDelta);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut index_rebase_deltas = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            index_rebase_deltas.push(decode(&entry.value)?);
-        }
-
         Ok(TableDebugState {
             catalog_id: catalog_id.clone(),
             table_uuid,
@@ -330,8 +245,6 @@ impl Metadata {
             wal_deletions,
             files,
             deletion_vectors,
-            index_deltas,
-            index_rebase_deltas,
             prepared_commit: snapshot
                 .get(table.record(TableRecordType::PreparedCommit))
                 .await?
@@ -350,13 +263,7 @@ impl Metadata {
         catalog_id: &CatalogId,
         table: &TableIdent,
     ) -> Result<TableMetadata> {
-        let config = self
-            .get_catalog(catalog_id)
-            .await?
-            .ok_or_else(|| Error::CatalogNotFound(catalog_id.clone()))?;
-        let catalog = config
-            .to_catalog(catalog_id, Arc::new(ObjectStoreStorageFactory))
-            .await?;
+        let catalog = self.open_catalog(catalog_id).await?;
 
         Ok(catalog.load_table(table).await?.metadata().clone())
     }
@@ -365,7 +272,7 @@ impl Metadata {
 fn parse_checkpoint_interval(metadata: &TableMetadata) -> Result<u64> {
     Ok(metadata
         .properties()
-        .get(tasks::CHECKPOINT_INTERVAL_PROPERTY)
+        .get(CHECKPOINT_INTERVAL_PROPERTY)
         .map(|value| {
             value
                 .parse::<u64>()
@@ -374,7 +281,7 @@ fn parse_checkpoint_interval(metadata: &TableMetadata) -> Result<u64> {
                 .ok_or_else(|| Error::InvalidCheckpointInterval(value.clone()))
         })
         .transpose()?
-        .unwrap_or(tasks::DEFAULT_CHECKPOINT_INTERVAL_SEC))
+        .unwrap_or(DEFAULT_CHECKPOINT_INTERVAL_SEC))
 }
 
 async fn can_unhalt_on_lookup(tx: &DbTransaction, table: &TableKey<'_>) -> Result<bool> {
@@ -394,15 +301,4 @@ async fn can_unhalt_on_lookup(tx: &DbTransaction, table: &TableKey<'_>) -> Resul
     }
 
     Ok(has_lookup_failure)
-}
-
-async fn read_next_sequence(tx: &DbTransaction, table: &TableKey<'_>) -> Result<u64> {
-    let wal_state: WalStateValue = tx
-        .get(table.record(TableRecordType::WalState))
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-
-    Ok(wal_state.next_sequence)
 }

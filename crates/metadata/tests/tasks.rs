@@ -12,9 +12,9 @@ use iceberg::spec::DataFileFormat;
 use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use se_common::clock::SystemClock;
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogId, DataFileMetadata, DeletionVectorMetadata,
-    DeletionVectorReplacement, Error, IndexDelta, MaterializationResult, Metadata, Task,
-    TaskAssignment,
+    AcceptedIndexDelta, CHECKPOINT_INTERVAL_PROPERTY, CatalogId, ClaimedTask, DataFileMetadata,
+    DeletionVectorMetadata, DeletionVectorReplacement, Error, IndexDelta, MaterializationResult,
+    Metadata, TaskClaim, TaskCompletion, WalRange,
 };
 use slatedb::Db;
 use uuid::Uuid;
@@ -56,6 +56,7 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
             end: 2,
         },
         schema_id: 3,
+        last_index_delta: None,
     }
     ");
 
@@ -78,7 +79,10 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
         });
 
     env.metadata
-        .complete_materialization(&first.token, first_result.clone())
+        .complete_task(
+            &first.token,
+            TaskCompletion::Materialize(first_result.clone()),
+        )
         .await?;
     env.resolve(&catalog, table).await?;
 
@@ -98,7 +102,7 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
         .claim_task(Uuid::from_u128(99))
         .await?
         .ok_or("missing publication")?;
-    assert!(matches!(publication.task, Task::Reconcile { .. }));
+    assert!(matches!(publication.task, ClaimedTask::Reconcile(_)));
 
     let second = env
         .metadata
@@ -113,6 +117,7 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
             end: 3,
         },
         schema_id: 7,
+        last_index_delta: None,
     }
     ");
     insta::assert_debug_snapshot!(env.metadata.claim_task(other_worker).await?, @"None");
@@ -133,7 +138,7 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
     tokio::try_join!(
         append_wal(&env.metadata, &catalog, table, 7, "arrived-during-task"),
         env.metadata
-            .complete_materialization(&second.token, second_result),
+            .complete_task(&second.token, TaskCompletion::Materialize(second_result)),
     )?;
 
     env.clock.set(47_000);
@@ -142,27 +147,32 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
         .claim_task(worker)
         .await?
         .ok_or("lost concurrent ingestion")?;
-    insta::assert_debug_snapshot!(third.task, @"
-    Materialize {
-        epoch: 3,
-        range: WalRange {
-            start: 3,
-            end: 4,
-        },
-        schema_id: 7,
-    }
-    ");
+    assert_eq!(
+        third.task,
+        ClaimedTask::Materialize {
+            epoch: 3,
+            range: WalRange { start: 3, end: 4 },
+            schema_id: 7,
+            last_index_delta: Some(AcceptedIndexDelta::Materialize(IndexDelta {
+                id: second.token.attempt_id,
+                range: WalRange { start: 2, end: 3 },
+            })),
+        }
+    );
 
     // Retrying an old completion neither acknowledges newer WAL nor releases a newer task.
     env.metadata
-        .complete_materialization(&first.token, first_result.clone())
+        .complete_task(
+            &first.token,
+            TaskCompletion::Materialize(first_result.clone()),
+        )
         .await?;
     assert_eq!(env.metadata.claim_task(worker).await?, Some(third.clone()));
 
     env.reopen().await?;
     assert_eq!(env.metadata.claim_task(worker).await?, Some(third.clone()));
     env.metadata
-        .complete_materialization(&first.token, first_result)
+        .complete_task(&first.token, TaskCompletion::Materialize(first_result))
         .await?;
 
     let state = env.metadata.debug_table(&catalog, table).await?;
@@ -318,7 +328,10 @@ async fn coalesces_same_schema_batches_and_preserves_concurrent_writes()
     );
 
     env.metadata
-        .complete_materialization(&third.token, common::empty_materialization_result(&third)?)
+        .complete_task(
+            &third.token,
+            TaskCompletion::Materialize(common::empty_materialization_result(&third)?),
+        )
         .await?;
 
     let final_state = env.metadata.debug_table(&catalog, table).await?;
@@ -377,7 +390,7 @@ async fn rejects_invalid_file_and_deletion_vector_results_without_mutating_state
             current: first_vector.clone(),
         });
     metadata
-        .complete_materialization(&first.token, first_result)
+        .complete_task(&first.token, TaskCompletion::Materialize(first_result))
         .await?;
 
     // Hold reconciliation on another worker and claim revision 2's materialization.
@@ -450,7 +463,7 @@ async fn rejects_invalid_file_and_deletion_vector_results_without_mutating_state
         ("cardinality_decreases", cardinality_decreases),
     ] {
         let err = metadata
-            .complete_materialization(&second.token, invalid)
+            .complete_task(&second.token, TaskCompletion::Materialize(invalid))
             .await
             .err();
         outcomes.push((label, format!("{err:?}")));
@@ -526,16 +539,16 @@ async fn isolates_materialized_files_and_vectors_across_catalogs_and_tables()
         .await?
         .ok_or("missing primary materialization")?;
     metadata
-        .complete_materialization(
+        .complete_task(
             &first.token,
-            MaterializationResult {
+            TaskCompletion::Materialize(MaterializationResult {
                 data_files: vec![file.clone()],
                 deletion_vectors: vec![DeletionVectorReplacement {
                     previous: None,
                     current: vector.clone(),
                 }],
                 ..common::empty_materialization_result(&first)?
-            },
+            }),
         )
         .await?;
 
@@ -559,16 +572,16 @@ async fn isolates_materialized_files_and_vectors_across_catalogs_and_tables()
 
         let task = claim_materialization(&metadata, worker).await?;
         metadata
-            .complete_materialization(
+            .complete_task(
                 &task.token,
-                MaterializationResult {
+                TaskCompletion::Materialize(MaterializationResult {
                     data_files: vec![file.clone()],
                     deletion_vectors: vec![DeletionVectorReplacement {
                         previous: None,
                         current: vector.clone(),
                     }],
                     ..common::empty_materialization_result(&task)?
-                },
+                }),
             )
             .await?;
 
@@ -617,6 +630,7 @@ async fn fences_expired_attempts_renews_heartbeats_and_retries_failures()
             end: 1,
         },
         schema_id: 3,
+        last_index_delta: None,
     }
     ");
 
@@ -636,7 +650,10 @@ async fn fences_expired_attempts_renews_heartbeats_and_retries_failures()
     );
     insta::assert_compact_debug_snapshot!(
         metadata
-            .complete_materialization(&first.token, common::empty_materialization_result(&first)?)
+            .complete_task(
+                &first.token,
+                TaskCompletion::Materialize(common::empty_materialization_result(&first)?),
+            )
             .await
             .err(),
         @"Some(TaskFenced)"
@@ -654,6 +671,7 @@ async fn fences_expired_attempts_renews_heartbeats_and_retries_failures()
             end: 1,
         },
         schema_id: 3,
+        last_index_delta: None,
     }
     ");
     insta::assert_compact_debug_snapshot!(
@@ -670,7 +688,10 @@ async fn fences_expired_attempts_renews_heartbeats_and_retries_failures()
         .await?;
     insta::assert_compact_debug_snapshot!(
         metadata
-            .complete_materialization(&second.token, common::empty_materialization_result(&second)?)
+            .complete_task(
+                &second.token,
+                TaskCompletion::Materialize(common::empty_materialization_result(&second)?),
+            )
             .await
             .err(),
         @"Some(TaskFenced)"
@@ -692,11 +713,15 @@ async fn fences_expired_attempts_renews_heartbeats_and_retries_failures()
             end: 1,
         },
         schema_id: 3,
+        last_index_delta: None,
     }
     ");
 
     metadata
-        .complete_materialization(&third.token, common::empty_materialization_result(&third)?)
+        .complete_task(
+            &third.token,
+            TaskCompletion::Materialize(common::empty_materialization_result(&third)?),
+        )
         .await?;
     insta::assert_debug_snapshot!(metadata.claim_task(worker_a).await?, @"None");
 
@@ -791,7 +816,7 @@ async fn rejects_wrong_ranges_schemas_and_worker_tokens_without_losing_work()
     wrong_range.range.end += 1;
     insta::assert_compact_debug_snapshot!(
         metadata
-            .complete_materialization(&task.token, wrong_range)
+            .complete_task(&task.token, TaskCompletion::Materialize(wrong_range))
             .await
             .err(),
         @"Some(InvalidTaskResult)"
@@ -801,7 +826,7 @@ async fn rejects_wrong_ranges_schemas_and_worker_tokens_without_losing_work()
     wrong_schema.schema_id += 1;
     insta::assert_compact_debug_snapshot!(
         metadata
-            .complete_materialization(&task.token, wrong_schema)
+            .complete_task(&task.token, TaskCompletion::Materialize(wrong_schema))
             .await
             .err(),
         @"Some(InvalidTaskResult)"
@@ -811,7 +836,7 @@ async fn rejects_wrong_ranges_schemas_and_worker_tokens_without_losing_work()
     wrong_worker.worker_id = Uuid::from_u128(99);
     insta::assert_compact_debug_snapshot!(
         metadata
-            .complete_materialization(&wrong_worker, valid.clone())
+            .complete_task(&wrong_worker, TaskCompletion::Materialize(valid.clone()))
             .await
             .err(),
         @"Some(TaskFenced)"
@@ -823,7 +848,7 @@ async fn rejects_wrong_ranges_schemas_and_worker_tokens_without_losing_work()
     );
 
     metadata
-        .complete_materialization(&task.token, valid.clone())
+        .complete_task(&task.token, TaskCompletion::Materialize(valid.clone()))
         .await?;
 
     // Retrying with an altered result after completion is rejected.
@@ -831,7 +856,7 @@ async fn rejects_wrong_ranges_schemas_and_worker_tokens_without_losing_work()
     altered.schema_id += 1;
     insta::assert_compact_debug_snapshot!(
         metadata
-            .complete_materialization(&task.token, altered)
+            .complete_task(&task.token, TaskCompletion::Materialize(altered))
             .await
             .err(),
         @"Some(InvalidTaskResult)"
@@ -844,8 +869,8 @@ async fn rejects_wrong_ranges_schemas_and_worker_tokens_without_losing_work()
 }
 
 #[tokio::test]
-async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dyn std::error::Error>>
-{
+async fn last_index_delta_is_validated_and_propagated_across_claims()
+-> Result<(), Box<dyn std::error::Error>> {
     let env = TestEnvironment::new().await?;
     let catalog = CatalogId::from(Uuid::from_u128(1));
     let table = Uuid::from_u128(42);
@@ -863,9 +888,13 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
         .claim_task(worker)
         .await?
         .ok_or("missing first task")?;
-    insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&first.token, 0, 0).await?,
-        @"MaterializationInput { deltas: [], rebase_deltas: [] }"
+    insta::assert_debug_snapshot!(
+        env.metadata
+            .debug_table(&catalog, table)
+            .await?
+            .state
+            .last_index_delta,
+        @"None"
     );
 
     // Index delta ID must match the assignment's attempt_id.
@@ -873,23 +902,30 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
     first_result.index_delta = Some(Uuid::nil());
     insta::assert_compact_debug_snapshot!(
         env.metadata
-            .complete_materialization(&first.token, first_result.clone())
+            .complete_task(&first.token, TaskCompletion::Materialize(first_result.clone()))
             .await
             .err(),
         @"Some(InvalidTaskResult)"
     );
     insta::assert_debug_snapshot!(
-        env.metadata.debug_table(&catalog, table).await?.index_deltas,
-        @"[]"
+        env.metadata
+            .debug_table(&catalog, table)
+            .await?
+            .state
+            .last_index_delta,
+        @"None"
     );
 
     first_result.index_delta = Some(first.token.attempt_id);
     env.metadata
-        .complete_materialization(&first.token, first_result.clone())
+        .complete_task(
+            &first.token,
+            TaskCompletion::Materialize(first_result.clone()),
+        )
         .await?;
 
     env.clock.set(31_000);
-    let reconcile = env
+    let _reconcile = env
         .metadata
         .claim_task(Uuid::from_u128(2))
         .await?
@@ -900,53 +936,35 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
         .await?
         .ok_or("missing second task")?;
 
-    let first_delta = IndexDelta {
+    let first_delta = AcceptedIndexDelta::Materialize(IndexDelta {
         id: first.token.attempt_id,
         range: first_result.range,
-    };
+    });
     assert_eq!(
         env.metadata
-            .materialization_input(&second.token, 0, 0)
+            .debug_table(&catalog, table)
             .await?
-            .deltas,
-        vec![first_delta.clone()]
+            .state
+            .last_index_delta,
+        Some(first_delta.clone())
     );
-
-    // Cursors must align to delta boundaries and active materialization tokens.
-    insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 1, 0).await.err(),
-        @"Some(InvalidTaskResult)"
-    );
-    insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 3, 0).await.err(),
-        @"Some(InvalidTaskResult)"
-    );
-    insta::assert_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 2, 0).await?.deltas,
-        @"[]"
-    );
-    insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&first.token, 0, 0).await.err(),
-        @"Some(TaskFenced)"
-    );
-
-    let mut forged = second.token.clone();
-    forged.attempt_id = first.token.attempt_id;
-    insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&forged, 0, 0).await.err(),
-        @"Some(TaskFenced)"
-    );
-
-    // Reconciliation assignments cannot read materialization input.
-    insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&reconcile.token, 0, 0).await.err(),
-        @"Some(InvalidTaskResult)"
+    assert_eq!(
+        second.task,
+        ClaimedTask::Materialize {
+            epoch: 2,
+            range: WalRange { start: 2, end: 3 },
+            schema_id: 4,
+            last_index_delta: Some(first_delta),
+        }
     );
 
     let mut second_result = common::empty_materialization_result(&second)?;
     second_result.index_delta = Some(second.token.attempt_id);
     env.metadata
-        .complete_materialization(&second.token, second_result.clone())
+        .complete_task(
+            &second.token,
+            TaskCompletion::Materialize(second_result.clone()),
+        )
         .await?;
 
     env.clock.set(46_000);
@@ -955,26 +973,26 @@ async fn index_deltas_are_ordered_and_validated_by_cursor() -> Result<(), Box<dy
         .claim_task(worker)
         .await?
         .ok_or("missing third task")?;
-    let expected = vec![
-        first_delta,
-        IndexDelta {
-            id: second.token.attempt_id,
-            range: second_result.range,
-        },
-    ];
+    let second_delta = AcceptedIndexDelta::Materialize(IndexDelta {
+        id: second.token.attempt_id,
+        range: second_result.range,
+    });
     assert_eq!(
         env.metadata
-            .materialization_input(&third.token, 0, 0)
+            .debug_table(&catalog, table)
             .await?
-            .deltas,
-        expected
+            .state
+            .last_index_delta,
+        Some(second_delta.clone())
     );
     assert_eq!(
-        env.metadata
-            .materialization_input(&third.token, 2, 0)
-            .await?
-            .deltas,
-        expected[1..]
+        third.task,
+        ClaimedTask::Materialize {
+            epoch: 3,
+            range: WalRange { start: 3, end: 4 },
+            schema_id: 5,
+            last_index_delta: Some(second_delta),
+        }
     );
 
     env.metadata.close().await?;
@@ -1004,13 +1022,16 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
     let mut first_result = common::empty_materialization_result(&first)?;
     first_result.index_delta = Some(first.token.attempt_id);
     env.metadata
-        .complete_materialization(&first.token, first_result.clone())
+        .complete_task(
+            &first.token,
+            TaskCompletion::Materialize(first_result.clone()),
+        )
         .await?;
 
-    let expected = vec![IndexDelta {
+    let expected = Some(AcceptedIndexDelta::Materialize(IndexDelta {
         id: first.token.attempt_id,
         range: first_result.range,
-    }];
+    }));
 
     env.clock.set(31_000);
     let _reconcile = env
@@ -1027,7 +1048,10 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
     // Retrying an old completion is a no-op; mismatches on the receipt are rejected.
     let before = serde_json::to_value(env.metadata.debug_table(&catalog, table).await?)?;
     env.metadata
-        .complete_materialization(&first.token, first_result.clone())
+        .complete_task(
+            &first.token,
+            TaskCompletion::Materialize(first_result.clone()),
+        )
         .await?;
     assert_eq!(
         serde_json::to_value(env.metadata.debug_table(&catalog, table).await?)?,
@@ -1038,7 +1062,7 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
     mismatch.index_delta = None;
     insta::assert_compact_debug_snapshot!(
         env.metadata
-            .complete_materialization(&first.token, mismatch)
+            .complete_task(&first.token, TaskCompletion::Materialize(mismatch))
             .await
             .err(),
         @"Some(InvalidTaskResult)"
@@ -1048,7 +1072,7 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
     wrong_token.worker_id = Uuid::nil();
     insta::assert_compact_debug_snapshot!(
         env.metadata
-            .complete_materialization(&wrong_token, first_result.clone())
+            .complete_task(&wrong_token, TaskCompletion::Materialize(first_result.clone()))
             .await
             .err(),
         @"Some(InvalidTaskResult)"
@@ -1058,46 +1082,59 @@ async fn index_delta_receipts_survive_restarts_and_fence_stale_attempts()
     env.clock.set(61_000);
     env.reopen().await?;
     env.metadata
-        .complete_materialization(&first.token, first_result)
+        .complete_task(&first.token, TaskCompletion::Materialize(first_result))
         .await?;
     assert_eq!(
         env.metadata
             .debug_table(&catalog, table)
             .await?
-            .index_deltas,
+            .state
+            .last_index_delta,
         expected
     );
     insta::assert_compact_debug_snapshot!(
-        env.metadata.materialization_input(&second.token, 0, 0).await.err(),
+        env.metadata
+            .complete_task(
+                &second.token,
+                TaskCompletion::Materialize(common::empty_materialization_result(&second)?),
+            )
+            .await
+            .err(),
         @"Some(TaskFenced)"
     );
 
-    // Recovering the expired task still sees prior deltas; completing without a delta is idempotent.
+    // Recovering the expired task still sees the prior delta; completing without a delta is idempotent.
     let recovered = env
         .metadata
         .claim_task(worker)
         .await?
         .ok_or("missing recovered task")?;
     assert_eq!(
-        env.metadata
-            .materialization_input(&recovered.token, 0, 0)
-            .await?
-            .deltas,
-        expected
+        recovered.task,
+        ClaimedTask::Materialize {
+            epoch: 3,
+            range: WalRange { start: 2, end: 3 },
+            schema_id: 4,
+            last_index_delta: expected.clone(),
+        }
     );
 
     let append_result = common::empty_materialization_result(&recovered)?;
     env.metadata
-        .complete_materialization(&recovered.token, append_result.clone())
+        .complete_task(
+            &recovered.token,
+            TaskCompletion::Materialize(append_result.clone()),
+        )
         .await?;
     env.metadata
-        .complete_materialization(&recovered.token, append_result)
+        .complete_task(&recovered.token, TaskCompletion::Materialize(append_result))
         .await?;
     assert_eq!(
         env.metadata
             .debug_table(&catalog, table)
             .await?
-            .index_deltas,
+            .state
+            .last_index_delta,
         expected
     );
 
@@ -1147,18 +1184,24 @@ async fn completion_retry_waits_for_durable_acceptance() -> Result<(), Box<dyn s
         let result = result.clone();
         tokio::spawn(async move {
             metadata
-                .complete_materialization(&assignment.token, result)
+                .complete_task(&assignment.token, TaskCompletion::Materialize(result))
                 .await
         })
     };
 
-    let expected = vec![IndexDelta {
+    let expected = Some(AcceptedIndexDelta::Materialize(IndexDelta {
         id: assignment.token.attempt_id,
         range: result.range,
-    }];
+    }));
     let mut visible = false;
     for _ in 0..10_000 {
-        if metadata.debug_table(&catalog, table).await?.index_deltas == expected {
+        if metadata
+            .debug_table(&catalog, table)
+            .await?
+            .state
+            .last_index_delta
+            == expected
+        {
             visible = true;
             break;
         }
@@ -1171,7 +1214,7 @@ async fn completion_retry_waits_for_durable_acceptance() -> Result<(), Box<dyn s
 
     // Retry must flush durability before returning Ok.
     metadata
-        .complete_materialization(&assignment.token, result)
+        .complete_task(&assignment.token, TaskCompletion::Materialize(result))
         .await?;
 
     // Snapshot raw object-store state before graceful close to simulate a crash.
@@ -1184,7 +1227,11 @@ async fn completion_retry_waits_for_durable_acceptance() -> Result<(), Box<dyn s
 
     let recovered = Metadata::from_db(Db::open("metadata", crashed).await?, secrets, clock).await?;
     assert_eq!(
-        recovered.debug_table(&catalog, table).await?.index_deltas,
+        recovered
+            .debug_table(&catalog, table)
+            .await?
+            .state
+            .last_index_delta,
         expected
     );
     insta::assert_debug_snapshot!(
@@ -1246,6 +1293,7 @@ async fn checkpoint_interval_batches_writes_and_survives_restarts()
                     end: 2,
                 },
                 schema_id: 3,
+                last_index_delta: None,
             }
             ");
         }
@@ -1253,7 +1301,10 @@ async fn checkpoint_interval_batches_writes_and_survives_restarts()
         // Writes arriving during materialization also wait for the next checkpoint interval.
         append_wal(&env.metadata, &catalog, table, 7, "third").await?;
         env.metadata
-            .complete_materialization(&first.token, common::empty_materialization_result(&first)?)
+            .complete_task(
+                &first.token,
+                TaskCompletion::Materialize(common::empty_materialization_result(&first)?),
+            )
             .await?;
 
         let second_due = first_due + seconds * 1_000;
@@ -1269,7 +1320,7 @@ async fn checkpoint_interval_batches_writes_and_survives_restarts()
             .claim_task(Uuid::from_u128(2))
             .await?
             .ok_or("missing publication")?;
-        assert!(matches!(publication.task, Task::Reconcile { .. }));
+        assert!(matches!(publication.task, ClaimedTask::Reconcile(_)));
 
         let task = common::claim_foreground(&env.metadata, worker).await?;
         insta::allow_duplicates! {
@@ -1289,14 +1340,15 @@ async fn checkpoint_interval_batches_writes_and_survives_restarts()
                     end: 3,
                 },
                 schema_id: 7,
+                last_index_delta: None,
             }
             ");
         }
 
         env.metadata
-            .complete_materialization(
+            .complete_task(
                 &second.token,
-                common::empty_materialization_result(&second)?,
+                TaskCompletion::Materialize(common::empty_materialization_result(&second)?),
             )
             .await?;
         env.metadata.close().await?;
@@ -1434,7 +1486,7 @@ async fn retry_backoff_grows_exponentially_caps_at_five_minutes_and_resets_on_co
         .await?
         .ok_or("missing next foreground task")?;
     // Advance past any pending reconciliation to isolate the fresh materialization attempt.
-    let next = if matches!(next.task, Task::Reconcile { .. }) {
+    let next = if matches!(next.task, ClaimedTask::Reconcile(_)) {
         env.metadata
             .fail_task(&next.token, se_metadata::TaskFailureCode::CatalogError)
             .await?;
@@ -1487,11 +1539,11 @@ async fn append_wal(
 async fn claim_materialization(
     metadata: &Metadata,
     worker: Uuid,
-) -> Result<TaskAssignment, Box<dyn std::error::Error>> {
+) -> Result<TaskClaim, Box<dyn std::error::Error>> {
     let first = common::claim_foreground(metadata, Uuid::from_u128(98))
         .await?
         .ok_or("missing isolated task")?;
-    if matches!(first.task, Task::Reconcile { .. }) {
+    if matches!(first.task, ClaimedTask::Reconcile(_)) {
         Ok(common::claim_foreground(metadata, worker)
             .await?
             .ok_or("missing isolated materialization")?)

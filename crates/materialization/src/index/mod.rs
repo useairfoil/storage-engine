@@ -15,9 +15,9 @@ use std::{sync::Arc, time::Duration};
 use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
 use se_metadata::{
-    DeletionVectorMetadata, IndexDelta, IndexRebaseDelta, MaterializationResult, RebaseResult,
+    AcceptedIndexDelta, DeletionVectorMetadata, IndexDelta, IndexRebaseDelta,
+    MaterializationResult, RebaseResult,
 };
-use se_metadata_client::Heartbeat;
 #[cfg(feature = "test-util")]
 use serde::Serialize;
 use slatedb::{
@@ -133,37 +133,12 @@ impl TableIndex {
         Ok(self.state().await?.rebase_seq)
     }
 
-    /// Applies metadata-authorized WAL and rebase deltas in causal order before further work.
-    pub async fn catch_up(
-        &self,
-        deltas: &[IndexDelta],
-        rebase_deltas: &[IndexRebaseDelta],
-        heartbeat: &Heartbeat,
-    ) -> Result<()> {
-        let mut wal_idx = 0;
-        let mut rebase_idx = 0;
-
-        while wal_idx < deltas.len() || rebase_idx < rebase_deltas.len() {
-            let current_wal = self.applied_through().await?;
-
-            while rebase_idx < rebase_deltas.len()
-                && rebase_deltas[rebase_idx].applied_through <= current_wal
-            {
-                self.apply_rebase(&rebase_deltas[rebase_idx]).await?;
-                heartbeat.beat().await?;
-                rebase_idx += 1;
-            }
-
-            if wal_idx < deltas.len() {
-                self.apply(&deltas[wal_idx]).await?;
-                heartbeat.beat().await?;
-                wal_idx += 1;
-            } else if rebase_idx < rebase_deltas.len() {
-                return Err(Error::InvalidIndexState);
-            }
+    /// Applies a previously accepted WAL or rebase delta if not yet reflected in the index.
+    pub async fn recover(&self, accepted: &AcceptedIndexDelta) -> Result<()> {
+        match accepted {
+            AcceptedIndexDelta::Materialize(delta) => self.apply(delta).await,
+            AcceptedIndexDelta::Rebase(delta) => self.apply_rebase(delta).await,
         }
-
-        Ok(())
     }
 
     /// Atomically applies an accepted delta and advances the durable index cursor.

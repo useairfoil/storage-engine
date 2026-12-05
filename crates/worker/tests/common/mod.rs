@@ -30,8 +30,8 @@ use se_iceberg::testing::{
     read_and_verify_dv, test_table_with_schema,
 };
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, Metadata, RestCatalogConfig, Task,
-    TaskAssignment,
+    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Metadata,
+    ReconciliationOutcome, RestCatalogConfig, TaskClaim, TaskCompletion,
 };
 use se_metadata_client::{Heartbeat, HttpMetadataClient, MetadataClient, WalClient};
 use se_secret_store::testing::MockSecretStore;
@@ -428,21 +428,22 @@ impl WorkerHarness {
         }
     }
 
-    /// Claims the next non-WAL-GC task assignment, completing any background GC tasks encountered.
+    /// Claims the next non-WAL-GC task claim, completing any background GC tasks encountered.
     pub async fn claim_foreground(
         &self,
         worker_id: Uuid,
-    ) -> Result<TaskAssignment, Box<dyn std::error::Error>> {
+    ) -> Result<TaskClaim, Box<dyn std::error::Error>> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
-            if let Some(assigned) = self.metadata_client.claim_task(worker_id).await? {
-                if matches!(assigned.assignment.task, Task::GarbageCollectWal { .. }) {
+            if let Some(claimed) = self.metadata_client.claim_task(worker_id).await? {
+                let claim = claimed.claim;
+                if matches!(claim.task, ClaimedTask::GarbageCollectWal { .. }) {
                     self.metadata_client
-                        .complete_wal_cleanup(assigned.assignment.token)
+                        .complete_task(claim.token, TaskCompletion::GarbageCollectWal)
                         .await?;
                     continue;
                 }
-                return Ok(assigned.assignment);
+                return Ok(claim);
             }
             if tokio::time::Instant::now() > deadline {
                 return Err("timed out claiming foreground task".into());
@@ -453,18 +454,12 @@ impl WorkerHarness {
 
     /// Drives one foreground reconciliation task, committing or requesting a rebase on external rewrites.
     pub async fn drive_reconcile_once(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let assignment = self.claim_foreground(Uuid::new_v4()).await?;
-        let Task::Reconcile { plan } = assignment.task else {
-            return Err(format!("expected Reconcile task, got {:?}", assignment.task).into());
+        let claim = self.claim_foreground(Uuid::new_v4()).await?;
+        let ClaimedTask::Reconcile(input) = claim.task else {
+            return Err(format!("expected Reconcile task, got {:?}", claim.task).into());
         };
-        let input = self
-            .metadata_client
-            .reconciliation_input(assignment.token.clone())
-            .await?;
-        let table = self
-            .catalog
-            .load_table(&assignment.token.table_ident)
-            .await?;
+        let plan = input.plan;
+        let table = self.catalog.load_table(&claim.token.table_ident).await?;
 
         if table.metadata().current_snapshot_id() != plan.base_snapshot_id {
             let plan_id = plan.id.to_string();
@@ -482,7 +477,10 @@ impl WorkerHarness {
             };
             let request = reconciliation::build_rebase_request(&table, rewrite)?;
             self.metadata_client
-                .request_rebase(assignment.token, request)
+                .complete_task(
+                    claim.token,
+                    TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(request)),
+                )
                 .await?;
             return Ok(());
         }
@@ -497,7 +495,10 @@ impl WorkerHarness {
         )
         .await?;
         self.metadata_client
-            .complete_reconciliation(assignment.token, commit)
+            .complete_task(
+                claim.token,
+                TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
+            )
             .await?;
         Ok(())
     }

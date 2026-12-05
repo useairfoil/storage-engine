@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::{
     CatalogId, Error, Result, TaskToken,
-    tasks::{Target, TaskKind},
+    state::{Target, TaskKind},
 };
 
 const GLOBAL_SCOPE: u8 = 0x00;
@@ -45,8 +45,7 @@ pub(crate) enum TableRecordType {
     CurrentDeletionVector = 0x06,
     // Key: TableKey::record(PreparedCommit); value: PreparedCommit.
     PreparedCommit = 0x07,
-    // Key: TableKey::index_delta(start: u64); value: IndexDelta.
-    IndexDelta = 0x08,
+    // 0x08 removed (was IndexDelta).
     // Key: TableKey::materialization_receipt(attempt_id: Uuid); value: MaterializationReceipt.
     MaterializationReceipt = 0x09,
     // Key: TableKey::wal_deletion(sequence: u64); value: WalDeletion.
@@ -59,8 +58,7 @@ pub(crate) enum TableRecordType {
     TaskFailure = 0x0d,
     // Key: TableKey::record(PendingRebase); value: PendingRebase.
     PendingRebase = 0x0e,
-    // Key: TableKey::index_rebase_delta(seq: u64); value: IndexRebaseDelta.
-    IndexRebaseDelta = 0x0f,
+    // 0x0f removed (was IndexRebaseDelta).
 }
 
 pub(crate) struct Scan {
@@ -164,25 +162,6 @@ impl<'a> TableKey<'a> {
             prefix: self.file(TableRecordType::DeletionVector, target).freeze(),
             suffix: (Bound::Unbounded, Bound::Unbounded),
         }
-    }
-
-    pub fn index_delta(&self, start: u64) -> Bytes {
-        self.numbered(TableRecordType::IndexDelta, start)
-    }
-
-    pub fn index_deltas_before(&self, sequence: u64) -> Scan {
-        self.numbered_scan(TableRecordType::IndexDelta, ..sequence)
-    }
-
-    pub fn index_rebase_delta(&self, seq: u64) -> Bytes {
-        self.numbered(TableRecordType::IndexRebaseDelta, seq)
-    }
-
-    pub fn index_rebase_deltas_after(&self, seq: u64) -> Scan {
-        self.numbered_scan(
-            TableRecordType::IndexRebaseDelta,
-            (Bound::Excluded(seq), Bound::Unbounded),
-        )
     }
 
     pub fn materialization_receipt(&self, attempt_id: Uuid) -> Bytes {
@@ -372,7 +351,6 @@ mod tests {
             table.deletion_vector("data/\0é", 256),
             table.current_deletion_vector("data/\0é"),
             table.record(TableRecordType::PreparedCommit),
-            table.index_delta(255),
             table.materialization_receipt(Uuid::from_u128(23)),
             table.task_failure(TaskKind::Materialize),
         ];

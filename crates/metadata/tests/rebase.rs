@@ -16,10 +16,12 @@ use iceberg::{
 use se_common::clock::SystemClock;
 use se_iceberg::testing::test_table;
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, DataFileMetadata,
-    DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile, MaterializationResult,
-    PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, RebaseResult,
-    ReconciliationInput, RestCatalogConfig, Task, TaskAssignment, TaskFailureCode,
+    AcceptedIndexDelta, CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask,
+    DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile,
+    IndexDelta, IndexRebaseDelta, MaterializationResult, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, RebaseResult,
+    ReconciliationInput, ReconciliationOutcome, RestCatalogConfig, TaskCompletion, TaskFailureCode,
+    TaskToken, WalRange,
 };
 use uuid::Uuid;
 
@@ -36,32 +38,30 @@ async fn rebases_append_reconciliation_directly_on_external_rewrite()
 
     // Publish revision 1 -> S1 with F1.
     fixture.materialize_files(&["f1"], None).await?;
-    let first = fixture.claim_reconciliation(10).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&first.token)
-        .await?;
+    let (first_token, input) = fixture.claim_reconciliation(10).await?;
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
     fixture
         .env
         .metadata
-        .complete_reconciliation(&first.token, prepared)
+        .complete_task(
+            &first_token,
+            TaskCompletion::Reconcile(ReconciliationOutcome::Commit(prepared)),
+        )
         .await?;
     let s1 = fixture.published_table().metadata().current_snapshot_id();
 
     // Materialize revision 2 (unreconciled F2) and claim reconciliation against S1.
     fixture.materialize_files(&["f2"], None).await?;
-    let second = fixture.claim_reconciliation(11).await?;
+    let (second_token, _) = fixture.claim_reconciliation(11).await?;
 
     // External compaction rewrites F1 -> F_compacted in snapshot S2.
     let s2 = 900_002;
     fixture
         .env
         .metadata
-        .request_rebase(
-            &second.token,
-            RebaseRequest {
+        .complete_task(
+            &second_token,
+            TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(RebaseRequest {
                 base_snapshot_id: s1,
                 target_snapshot_id: s2,
                 target_schema_id: 0,
@@ -73,7 +73,7 @@ async fn rebases_append_reconciliation_directly_on_external_rewrite()
                 }],
                 removed_delete_files: Vec::new(),
                 added_delete_files: Vec::new(),
-            },
+            })),
         )
         .await?;
 
@@ -85,12 +85,7 @@ async fn rebases_append_reconciliation_directly_on_external_rewrite()
     assert!(debug.pending_rebase.is_none());
 
     // Next claim immediately dispatches Reconcile anchored at S2 with only F2.
-    let rebased = fixture.claim_reconciliation(12).await?;
-    let rebased_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&rebased.token)
-        .await?;
+    let (_, rebased_input) = fixture.claim_reconciliation(12).await?;
 
     insta::assert_yaml_snapshot!(
         (
@@ -122,17 +117,15 @@ async fn coordinates_upsert_index_rebase_fences_materializer_and_resumes_reconci
 
     // Revision 1: F1 published at S1.
     fixture.materialize_files(&["f1"], Some(true)).await?;
-    let first = fixture.claim_reconciliation(10).await?;
-    let first_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&first.token)
-        .await?;
+    let (first_token, first_input) = fixture.claim_reconciliation(10).await?;
     let first_prepared = prepare_append(&fixture.published_table(), &first_input).await?;
     fixture
         .env
         .metadata
-        .complete_reconciliation(&first.token, first_prepared)
+        .complete_task(
+            &first_token,
+            TaskCompletion::Reconcile(ReconciliationOutcome::Commit(first_prepared)),
+        )
         .await?;
     let s1 = fixture.published_table().metadata().current_snapshot_id();
 
@@ -158,17 +151,20 @@ async fn coordinates_upsert_index_rebase_fences_materializer_and_resumes_reconci
     let active_materialize = common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(20))
         .await?
         .ok_or("missing active materialize")?;
-    assert!(matches!(active_materialize.task, Task::Materialize { .. }));
-    assert!(matches!(reconcile.task, Task::Reconcile { .. }));
+    assert!(matches!(
+        active_materialize.task,
+        ClaimedTask::Materialize { .. }
+    ));
+    assert!(matches!(reconcile.task, ClaimedTask::Reconcile(_)));
 
     // Reconcile detects external compaction F1 -> F_compacted at S2 and requests index rebase.
     let s2 = 900_123;
     fixture
         .env
         .metadata
-        .request_rebase(
+        .complete_task(
             &reconcile.token,
-            RebaseRequest {
+            TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(RebaseRequest {
                 base_snapshot_id: s1,
                 target_snapshot_id: s2,
                 target_schema_id: 0,
@@ -180,7 +176,7 @@ async fn coordinates_upsert_index_rebase_fences_materializer_and_resumes_reconci
                 }],
                 removed_delete_files: Vec::new(),
                 added_delete_files: Vec::new(),
-            },
+            })),
         )
         .await?;
 
@@ -190,34 +186,39 @@ async fn coordinates_upsert_index_rebase_fences_materializer_and_resumes_reconci
         fixture
             .env
             .metadata
-            .complete_materialization(&active_materialize.token, stale_mat)
+            .complete_task(&active_materialize.token, TaskCompletion::Materialize(stale_mat))
             .await
             .err(),
         @"Some(TaskFenced)"
     );
 
-    // Next foreground claim dispatches Task::RebaseIndex (and Reconcile is suspended).
+    // Next foreground claim dispatches ClaimedTask::RebaseIndex (and Reconcile is suspended).
     let rebase_task = common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(22))
         .await?
         .ok_or("missing rebase task")?;
-    let Task::RebaseIndex { rebase_id, .. } = rebase_task.task else {
+    let ClaimedTask::RebaseIndex {
+        applied_through,
+        last_index_delta,
+        rebase,
+        ..
+    } = rebase_task.task
+    else {
         panic!("expected RebaseIndex, got {:?}", rebase_task.task);
     };
+    let rebase_id = rebase.id;
+    assert_eq!(applied_through, 2);
+    assert!(matches!(
+        last_index_delta,
+        Some(AcceptedIndexDelta::Materialize(IndexDelta {
+            range: WalRange { start: 1, end: 2 },
+            ..
+        }))
+    ));
     assert!(
         common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(23))
             .await?
             .is_none()
     );
-
-    let rebase_input = fixture
-        .env
-        .metadata
-        .rebase_input(&rebase_task.token, 0, 0)
-        .await?;
-    assert_eq!(rebase_input.rebase.id, rebase_id);
-    assert_eq!(rebase_input.applied_through, 2);
-    assert_eq!(rebase_input.deltas.len(), 2);
-    assert!(rebase_input.rebase_deltas.is_empty());
 
     // Complete rebase with a new DV targeting F_compacted.
     let rebased_dv = sample_vector("rebased-dv", "memory://table/data/compacted.parquet", 1);
@@ -232,25 +233,28 @@ async fn coordinates_upsert_index_rebase_fences_materializer_and_resumes_reconci
     fixture
         .env
         .metadata
-        .complete_rebase(&rebase_task.token, rebase_result.clone())
+        .complete_task(
+            &rebase_task.token,
+            TaskCompletion::RebaseIndex(rebase_result.clone()),
+        )
         .await?;
     // Exact retry is idempotent.
     fixture
         .env
         .metadata
-        .complete_rebase(&rebase_task.token, rebase_result)
+        .complete_task(
+            &rebase_task.token,
+            TaskCompletion::RebaseIndex(rebase_result),
+        )
         .await?;
 
     // Reconcile is re-enqueued immediately against S2 with F2 + rebased_dv (no stale F1 DV).
     let next_reconcile = common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(24))
         .await?
         .ok_or("missing re-enqueued reconcile")?;
-    assert!(matches!(next_reconcile.task, Task::Reconcile { .. }));
-    let recon_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&next_reconcile.token)
-        .await?;
+    let ClaimedTask::Reconcile(recon_input) = next_reconcile.task else {
+        panic!("expected Reconcile, got {:?}", next_reconcile.task);
+    };
     insta::assert_yaml_snapshot!(
         (
             recon_input.plan.base_revision,
@@ -284,26 +288,20 @@ async fn coordinates_upsert_index_rebase_fences_materializer_and_resumes_reconci
     let next_materialize = common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(25))
         .await?
         .ok_or("missing resumed materialize")?;
-    assert!(matches!(next_materialize.task, Task::Materialize { .. }));
-    let mat_input_stale = fixture
-        .env
-        .metadata
-        .materialization_input(&next_materialize.token, 2, 0)
-        .await?;
-    assert_eq!(mat_input_stale.rebase_deltas.len(), 1);
+    let ClaimedTask::Materialize {
+        last_index_delta, ..
+    } = next_materialize.task
+    else {
+        panic!("expected Materialize, got {:?}", next_materialize.task);
+    };
     assert_eq!(
-        mat_input_stale.rebase_deltas[0].id,
-        rebase_task.token.attempt_id
+        last_index_delta,
+        Some(AcceptedIndexDelta::Rebase(IndexRebaseDelta {
+            id: rebase_task.token.attempt_id,
+            seq: 1,
+            applied_through: 2,
+        }))
     );
-    assert_eq!(mat_input_stale.rebase_deltas[0].seq, 1);
-    assert_eq!(mat_input_stale.rebase_deltas[0].applied_through, 2);
-
-    let mat_input_caught_up = fixture
-        .env
-        .metadata
-        .materialization_input(&next_materialize.token, 2, 1)
-        .await?;
-    assert!(mat_input_caught_up.rebase_deltas.is_empty());
 
     fixture.close().await?;
     Ok(())
@@ -315,29 +313,27 @@ async fn resuming_halted_table_with_pending_rebase_reschedules_rebase_only()
     let fixture = RebaseFixture::new().await?;
 
     fixture.materialize_files(&["f1"], Some(true)).await?;
-    let first = fixture.claim_reconciliation(10).await?;
-    let first_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&first.token)
-        .await?;
+    let (first_token, first_input) = fixture.claim_reconciliation(10).await?;
     let first_prepared = prepare_append(&fixture.published_table(), &first_input).await?;
     fixture
         .env
         .metadata
-        .complete_reconciliation(&first.token, first_prepared)
+        .complete_task(
+            &first_token,
+            TaskCompletion::Reconcile(ReconciliationOutcome::Commit(first_prepared)),
+        )
         .await?;
     let s1 = fixture.published_table().metadata().current_snapshot_id();
 
     fixture.materialize_files(&["f2"], Some(true)).await?;
-    let reconcile = fixture.claim_reconciliation(11).await?;
+    let (reconcile_token, _) = fixture.claim_reconciliation(11).await?;
 
     fixture
         .env
         .metadata
-        .request_rebase(
-            &reconcile.token,
-            RebaseRequest {
+        .complete_task(
+            &reconcile_token,
+            TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(RebaseRequest {
                 base_snapshot_id: s1,
                 target_snapshot_id: 777,
                 target_schema_id: 0,
@@ -349,14 +345,14 @@ async fn resuming_halted_table_with_pending_rebase_reschedules_rebase_only()
                 }],
                 removed_delete_files: Vec::new(),
                 added_delete_files: Vec::new(),
-            },
+            })),
         )
         .await?;
 
     let rebase_task = common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(30))
         .await?
         .ok_or("missing rebase task")?;
-    assert!(matches!(rebase_task.task, Task::RebaseIndex { .. }));
+    assert!(matches!(rebase_task.task, ClaimedTask::RebaseIndex { .. }));
 
     // Halt the table due to a non-transient error during RebaseIndex.
     fixture
@@ -376,7 +372,7 @@ async fn resuming_halted_table_with_pending_rebase_reschedules_rebase_only()
     let resumed = common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(31))
         .await?
         .ok_or("missing resumed rebase task")?;
-    assert!(matches!(resumed.task, Task::RebaseIndex { .. }));
+    assert!(matches!(resumed.task, ClaimedTask::RebaseIndex { .. }));
     assert!(
         common::claim_foreground(&fixture.env.metadata, Uuid::from_u128(32))
             .await?
@@ -393,12 +389,7 @@ async fn complete_reconciliation_confirms_commit_in_ancestry_after_external_comp
     let fixture = RebaseFixture::new().await?;
 
     fixture.materialize_files(&["f1"], None).await?;
-    let task = fixture.claim_reconciliation(40).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&task.token)
-        .await?;
+    let (task_token, input) = fixture.claim_reconciliation(40).await?;
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
 
     // Simulate our commit succeeding on the catalog, followed immediately by an external Replace.
@@ -448,7 +439,10 @@ async fn complete_reconciliation_confirms_commit_in_ancestry_after_external_comp
     fixture
         .env
         .metadata
-        .complete_reconciliation(&task.token, prepared)
+        .complete_task(
+            &task_token,
+            TaskCompletion::Reconcile(ReconciliationOutcome::Commit(prepared)),
+        )
         .await?;
 
     let debug = fixture.debug_table().await?;
@@ -549,7 +543,7 @@ impl RebaseFixture {
         let task = common::claim_foreground(&self.env.metadata, Uuid::from_u128(1))
             .await?
             .ok_or("missing materialization task")?;
-        let Task::Materialize {
+        let ClaimedTask::Materialize {
             range, schema_id, ..
         } = task.task
         else {
@@ -564,7 +558,7 @@ impl RebaseFixture {
         };
         self.env
             .metadata
-            .complete_materialization(&task.token, result)
+            .complete_task(&task.token, TaskCompletion::Materialize(result))
             .await?;
         Ok(())
     }
@@ -572,15 +566,15 @@ impl RebaseFixture {
     async fn claim_reconciliation(
         &self,
         worker: u128,
-    ) -> Result<TaskAssignment, Box<dyn std::error::Error>> {
+    ) -> Result<(TaskToken, ReconciliationInput), Box<dyn std::error::Error>> {
         self.advance_clock(5_000);
         let task = common::claim_foreground(&self.env.metadata, Uuid::from_u128(worker))
             .await?
             .ok_or("missing reconciliation task")?;
-        if !matches!(task.task, Task::Reconcile { .. }) {
+        let ClaimedTask::Reconcile(input) = task.task else {
             return Err(format!("expected reconciliation task, got {:?}", task.task).into());
-        }
-        Ok(task)
+        };
+        Ok((task.token, input))
     }
 
     async fn close(self) -> Result<(), Box<dyn std::error::Error>> {

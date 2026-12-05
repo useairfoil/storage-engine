@@ -11,15 +11,14 @@ use uuid::Uuid;
 
 use super::pb;
 use crate::{
-    BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    Error, ExternalDataFile, IndexDelta, IndexRebaseDelta, IngestionState, LifecycleState,
-    MaterializationResult, PendingRebase, PreparedCommit, ReconciliationPlan, ReconciliationState,
-    Result, ScheduledTask, SuspendedWork, TableState, Task, TaskAssignment, TaskFailureCode,
-    TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
-    tasks::{
-        DEFAULT_CHECKPOINT_INTERVAL_SEC, MaterializationReceipt, PersistedTaskFailure, Target,
-        TaskKind, WalCleanupReceipt,
-    },
+    AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
+    DeletionVectorReplacement, Error, ExternalDataFile, IndexDelta, IndexRebaseDelta,
+    IngestionState, LifecycleState, MaterializationResult, PendingRebase, PreparedCommit,
+    ReconciliationPlan, ReconciliationState, Result, ScheduledTask, SuspendedWork, TableState,
+    Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile, VersionedDeletionVector,
+    WalDeletion, WalRange,
+    state::{DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure, Target, TaskKind},
+    tasks::{MaterializationReceipt, WalCleanupReceipt},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -179,6 +178,11 @@ impl ProtoValue for TableState {
             reconciled_snapshot_id: self.reconciled_snapshot_id,
             index_rebase_seq: self.index_rebase_seq,
             lifecycle: Some(to_lifecycle_state(&self.lifecycle)?),
+            last_index_delta: self
+                .last_index_delta
+                .as_ref()
+                .map(ProtoValue::to_proto)
+                .transpose()?,
         })
     }
 
@@ -193,6 +197,10 @@ impl ProtoValue for TableState {
             reconciled_revision: proto.reconciled_revision,
             reconciled_snapshot_id: proto.reconciled_snapshot_id,
             index_rebase_seq: proto.index_rebase_seq,
+            last_index_delta: proto
+                .last_index_delta
+                .map(ProtoValue::from_proto)
+                .transpose()?,
             lifecycle: from_lifecycle_state(
                 proto
                     .lifecycle
@@ -1040,6 +1048,36 @@ impl ProtoValue for IndexRebaseDelta {
     }
 }
 
+impl ProtoValue for AcceptedIndexDelta {
+    type Proto = pb::AcceptedIndexDelta;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        let variant = match self {
+            Self::Materialize(delta) => {
+                pb::AcceptedIndexDeltaVariant::Materialize(delta.to_proto()?)
+            }
+            Self::Rebase(delta) => pb::AcceptedIndexDeltaVariant::Rebase(delta.to_proto()?),
+        };
+
+        Ok(pb::AcceptedIndexDelta {
+            variant: Some(variant),
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        match proto.variant.ok_or(Error::InvalidEncoding(
+            "missing accepted index delta variant",
+        ))? {
+            pb::AcceptedIndexDeltaVariant::Materialize(delta) => {
+                Ok(Self::Materialize(IndexDelta::from_proto(delta)?))
+            }
+            pb::AcceptedIndexDeltaVariant::Rebase(delta) => {
+                Ok(Self::Rebase(IndexRebaseDelta::from_proto(delta)?))
+            }
+        }
+    }
+}
+
 impl ProtoValue for PreparedCommit {
     type Proto = pb::PreparedCommit;
 
@@ -1228,6 +1266,11 @@ mod tests {
         let rebasing = TableState {
             checkpoint_interval_sec: 0,
             index_rebase_seq: 3,
+            last_index_delta: Some(AcceptedIndexDelta::Rebase(IndexRebaseDelta {
+                id: Uuid::from_u128(77),
+                seq: 3,
+                applied_through: 15,
+            })),
             lifecycle: LifecycleState::Active {
                 ingestion: IngestionState::Rebasing {
                     rebase_id: Uuid::from_u128(99),
@@ -1245,18 +1288,20 @@ mod tests {
         assert_eq!(roundtripped.pending_rebase(), Some(Uuid::from_u128(99)));
         assert_eq!(roundtripped.index_rebase_seq, 3);
 
+        let materialized = TableState {
+            last_index_delta: Some(AcceptedIndexDelta::Materialize(IndexDelta {
+                id: Uuid::from_u128(66),
+                range: WalRange { start: 0, end: 5 },
+            })),
+            ..roundtripped
+        };
+        assert_eq!(decode::<TableState>(&encode(&materialized)?)?, materialized);
+
         let task = Task::RebaseIndex {
             epoch: 7,
             rebase_id: Uuid::from_u128(88),
         };
         assert_eq!(decode::<Task>(&encode(&task)?)?, task);
-
-        let delta = IndexRebaseDelta {
-            id: Uuid::from_u128(77),
-            seq: 2,
-            applied_through: 15,
-        };
-        assert_eq!(decode::<IndexRebaseDelta>(&encode(&delta)?)?, delta);
 
         Ok(())
     }

@@ -23,7 +23,10 @@ use iceberg_catalog_rest::RestCatalog;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use se_iceberg::testing::live_manifest_files;
 use se_materialization::TableIndex;
-use se_metadata::{IndexDelta, Task, TaskFailureCode, TaskToken, WalRange};
+use se_metadata::{
+    AcceptedIndexDelta, ClaimedTask, PendingRebase, TaskCompletion, TaskFailureCode, TaskToken,
+    WalRange,
+};
 use se_metadata_client::{Heartbeat, MetadataClient};
 use serde::Serialize;
 use uuid::Uuid;
@@ -378,7 +381,8 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
         };
 
         // Boundary 1: Crash AFTER TableIndex::prepare, BEFORE complete_materialization.
-        let (tok1, e1, r1, s1) = driver.claim_materialize().await?;
+        let (tok1, e1, r1, s1, delta1) = driver.claim_materialize().await?;
+        assert!(delta1.is_none());
         let prepared = driver.prepare_upsert(&tok1, e1, r1, s1).await?;
         prepared_crashes += 1;
 
@@ -391,8 +395,9 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
             .metadata_client
             .fail_task(tok1, TaskFailureCode::InternalError)
             .await?;
-        let (tok2, e2, r2, s2) = driver.claim_materialize().await?;
+        let (tok2, e2, r2, s2, delta2) = driver.claim_materialize().await?;
         assert!(e2 > e1);
+        assert!(delta2.is_none());
 
         driver.open_index(e2).await?.close().await?;
         let stale = driver.open_index(e1).await;
@@ -403,7 +408,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
         let res2 = driver.prepare_upsert(&tok2, e2, r2, s2).await?;
         harness
             .metadata_client
-            .complete_materialization(tok2, res2)
+            .complete_task(tok2, TaskCompletion::Materialize(res2))
             .await?;
         let idx = driver.open_index(e2).await?;
         assert_eq!(idx.applied_through().await?, 0);
@@ -436,20 +441,11 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
         ];
         work.ingest(&harness, table_uuid, &ident, &batch2).await?;
 
-        let (tok3, e3, r3, s3) = driver.claim_materialize().await?;
+        let (tok3, e3, r3, s3, delta3) = driver.claim_materialize().await?;
         let idx3 = driver.open_index(e3).await?;
         assert_eq!(idx3.applied_through().await?, 0);
-        let input3 = harness
-            .metadata_client
-            .materialization_input(tok3.clone(), 0, 0)
-            .await?;
-        assert_eq!(input3.deltas.len(), 1);
-        idx3.catch_up(
-            &input3.deltas,
-            &input3.rebase_deltas,
-            &Heartbeat::new(|| async { Ok(()) }),
-        )
-        .await?;
+        let delta3 = delta3.ok_or("missing last_index_delta")?;
+        idx3.recover(&delta3).await?;
         assert_eq!(idx3.applied_through().await?, r3.start);
         let res3 = se_materialization::upsert::run(
             &harness.catalog.load_table(&ident).await?,
@@ -462,44 +458,67 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
             &Heartbeat::new(|| async { Ok(()) }),
         )
         .await?;
-        let d3 = IndexDelta {
-            id: res3.index_delta.expect("upsert delta"),
-            range: res3.range,
-        };
+        assert!(res3.index_delta.is_some());
         harness
             .metadata_client
-            .complete_materialization(tok3, res3)
+            .complete_task(tok3, TaskCompletion::Materialize(res3))
             .await?;
-        idx3.apply(&d3).await?;
+        // Crash before applying d3 locally so the upcoming RebaseIndex must recover a Materialize delta.
         idx3.close().await?;
+        accepted_unapplied_crashes += 1;
 
         // Leave batch 2 unreconciled while external compaction rewrites S1's file.
         compact_subset(&harness, &ident, CompactSelection::All, "crash-compacted").await?;
         harness.drive_reconcile_once().await?;
 
-        // Boundary 3: Crash AFTER TableIndex::prepare_rebase, BEFORE complete_rebase.
-        let (rtok1, re1, rebase_id) = driver.claim_rebase().await?;
-        let rb_prepared = driver.prepare_rebase(&rtok1, re1, rebase_id).await?;
+        // Boundary 3: RebaseIndex recovers unapplied d3, then crashes AFTER prepare_rebase, BEFORE complete_rebase.
+        let (rtok1, re1, applied1, rdelta1, rebase1) = driver.claim_rebase().await?;
+        let rb_prepared = driver
+            .prepare_rebase(&rtok1, re1, applied1, rdelta1.as_ref(), &rebase1)
+            .await?;
         prepared_crashes += 1;
 
         // Same-attempt retry after reopen returns the exact prepared rebase result idempotently.
-        let rb_retry = driver.prepare_rebase(&rtok1, re1, rebase_id).await?;
+        let rb_retry = driver
+            .prepare_rebase(&rtok1, re1, applied1, rdelta1.as_ref(), &rebase1)
+            .await?;
         assert_eq!(rb_retry, rb_prepared);
 
-        // Boundary 4: Complete rebase in metadata, then CRASH BEFORE TableIndex::apply_rebase.
+        // Boundary 4: Complete rebase 1 in metadata, then CRASH BEFORE TableIndex::apply_rebase.
         harness
             .metadata_client
             .fail_task(rtok1, TaskFailureCode::InternalError)
             .await?;
-        let (rtok2, re2, rebase_id2) = driver.claim_rebase().await?;
+        let (rtok2, re2, applied2, rdelta2, rebase2) = driver.claim_rebase().await?;
         assert!(re2 > re1);
-        let rb_res2 = driver.prepare_rebase(&rtok2, re2, rebase_id2).await?;
+        assert_eq!(rebase2.id, rebase1.id);
+        let rb_res2 = driver
+            .prepare_rebase(&rtok2, re2, applied2, rdelta2.as_ref(), &rebase2)
+            .await?;
         harness
             .metadata_client
-            .complete_rebase(rtok2, rb_res2)
+            .complete_task(rtok2, TaskCompletion::RebaseIndex(rb_res2))
             .await?;
         let idx = driver.open_index(re2).await?;
         assert_eq!(idx.rebase_seq().await?, 0);
+        idx.close().await?;
+        accepted_unapplied_crashes += 1;
+
+        // Boundary 5: Back-to-back external compaction triggers a second RebaseIndex that must
+        // recover unapplied rebase 1 (seq=1) before preparing rebase 2 (seq=2), then crash again
+        // before local apply_rebase so the subsequent Materialize recovers rebase 2.
+        compact_subset(&harness, &ident, CompactSelection::All, "crash-compacted-2").await?;
+        harness.drive_reconcile_once().await?;
+        let (rtok3, re3, applied3, rdelta3, rebase3) = driver.claim_rebase().await?;
+        let rb_res3 = driver
+            .prepare_rebase(&rtok3, re3, applied3, rdelta3.as_ref(), &rebase3)
+            .await?;
+        harness
+            .metadata_client
+            .complete_task(rtok3, TaskCompletion::RebaseIndex(rb_res3))
+            .await?;
+        let idx = driver.open_index(re3).await?;
+        assert_eq!(idx.rebase_seq().await?, 1);
         idx.close().await?;
         accepted_unapplied_crashes += 1;
     }
@@ -546,7 +565,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
 
     insta::assert_yaml_snapshot!(summary, @"
     prepared_crashes_recovered: 2
-    accepted_unapplied_crashes_recovered: 2
+    accepted_unapplied_crashes_recovered: 4
     fenced_stale_opens: 1
     surviving_keys: 6
     live_dvs: 2
@@ -700,25 +719,52 @@ impl CrashDriver<'_> {
 
     async fn claim_materialize(
         &self,
-    ) -> Result<(TaskToken, u64, WalRange, i32), Box<dyn std::error::Error>> {
-        let assignment = self.harness.claim_foreground(Uuid::new_v4()).await?;
-        let Task::Materialize {
+    ) -> Result<
+        (TaskToken, u64, WalRange, i32, Option<AcceptedIndexDelta>),
+        Box<dyn std::error::Error>,
+    > {
+        let claim = self.harness.claim_foreground(Uuid::new_v4()).await?;
+        let ClaimedTask::Materialize {
             epoch,
             range,
             schema_id,
-        } = assignment.task
+            last_index_delta,
+        } = claim.task
         else {
-            return Err(format!("expected Materialize task, got {:?}", assignment.task).into());
+            return Err(format!("expected Materialize task, got {:?}", claim.task).into());
         };
-        Ok((assignment.token, epoch, range, schema_id))
+        Ok((claim.token, epoch, range, schema_id, last_index_delta))
     }
 
-    async fn claim_rebase(&self) -> Result<(TaskToken, u64, Uuid), Box<dyn std::error::Error>> {
-        let assignment = self.harness.claim_foreground(Uuid::new_v4()).await?;
-        let Task::RebaseIndex { epoch, rebase_id } = assignment.task else {
-            return Err(format!("expected RebaseIndex task, got {:?}", assignment.task).into());
+    async fn claim_rebase(
+        &self,
+    ) -> Result<
+        (
+            TaskToken,
+            u64,
+            u64,
+            Option<AcceptedIndexDelta>,
+            PendingRebase,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let claim = self.harness.claim_foreground(Uuid::new_v4()).await?;
+        let ClaimedTask::RebaseIndex {
+            epoch,
+            applied_through,
+            last_index_delta,
+            rebase,
+        } = claim.task
+        else {
+            return Err(format!("expected RebaseIndex task, got {:?}", claim.task).into());
         };
-        Ok((assignment.token, epoch, rebase_id))
+        Ok((
+            claim.token,
+            epoch,
+            applied_through,
+            last_index_delta,
+            rebase,
+        ))
     }
 
     async fn prepare_upsert(
@@ -749,25 +795,20 @@ impl CrashDriver<'_> {
         &self,
         token: &TaskToken,
         epoch: u64,
-        expected_rebase_id: Uuid,
+        applied_through: u64,
+        last_index_delta: Option<&AcceptedIndexDelta>,
+        rebase: &PendingRebase,
     ) -> Result<se_metadata::RebaseResult, Box<dyn std::error::Error>> {
         let table = self.harness.catalog.load_table(self.ident).await?;
         let idx = self.open_index(epoch).await?;
-        let input = self
-            .harness
-            .metadata_client
-            .rebase_input(
-                token.clone(),
-                idx.applied_through().await?,
-                idx.rebase_seq().await?,
-            )
-            .await?;
-        assert_eq!(input.rebase.id, expected_rebase_id);
+        if let Some(delta) = last_index_delta {
+            idx.recover(delta).await?;
+        }
         let result = se_materialization::rebase::run(
             &table,
             token,
-            &input.rebase,
-            input.applied_through,
+            rebase,
+            applied_through,
             &idx,
             &Heartbeat::new(|| async { Ok(()) }),
         )

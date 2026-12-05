@@ -376,6 +376,17 @@ impl Metadata {
         Ok(())
     }
 
+    pub(crate) async fn open_catalog(&self, id: &CatalogId) -> Result<Arc<dyn Catalog>> {
+        let config = self
+            .get_catalog(id)
+            .await?
+            .ok_or_else(|| Error::CatalogNotFound(id.clone()))?;
+
+        Ok(config
+            .to_catalog(id, Arc::new(ObjectStoreStorageFactory))
+            .await?)
+    }
+
     async fn read_catalog_secret(&self, value: &CatalogValue) -> Result<CatalogConfig> {
         let name = SecretName::new(value.secret_id.to_string())?;
         let secret = self.secret_store.get(&name).await?;

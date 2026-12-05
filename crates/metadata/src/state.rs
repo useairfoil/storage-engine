@@ -5,14 +5,17 @@ use slatedb::DbTransaction;
 use uuid::Uuid;
 
 use crate::{
-    Error, PendingRebase, PreparedCommit, ReconciliationPlan, Result, Task, TaskAssignment,
-    TaskFailureCode, TaskToken,
+    AcceptedIndexDelta, CatalogId, Error, IndexDelta, IndexRebaseDelta, PendingRebase,
+    PreparedCommit, ReconciliationPlan, Result, Task, TaskAssignment, TaskFailureCode, TaskToken,
     encoding::{ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, decode, encode},
-    tasks::{
-        DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure, RECONCILIATION_DELAY, Target,
-        TaskKind, WAL_CLEANUP_DELAY,
-    },
 };
+
+pub const CHECKPOINT_INTERVAL_PROPERTY: &str = "airfoil.checkpoint.interval-sec";
+
+pub(crate) const DEFAULT_CHECKPOINT_INTERVAL_SEC: u64 = 60;
+
+const RECONCILIATION_DELAY: TimeDelta = TimeDelta::seconds(5);
+const WAL_CLEANUP_DELAY: TimeDelta = TimeDelta::seconds(60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TableState {
@@ -24,6 +27,8 @@ pub struct TableState {
     pub reconciled_snapshot_id: Option<i64>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub index_rebase_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_index_delta: Option<AcceptedIndexDelta>,
     pub lifecycle: LifecycleState,
 }
 
@@ -93,6 +98,30 @@ pub enum ScheduledTask {
     Running { assignment: Box<TaskAssignment> },
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Target {
+    pub(crate) catalog_id: CatalogId,
+    pub(crate) table_uuid: Uuid,
+    #[serde(default)]
+    pub(crate) kind: TaskKind,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TaskKind {
+    #[default]
+    Materialize,
+    Reconcile,
+    DeleteTable,
+    GarbageCollectWal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PersistedTaskFailure {
+    pub(crate) code: TaskFailureCode,
+    pub(crate) failed_at: DateTime<Utc>,
+    pub(crate) consecutive_failures: u32,
+}
+
 pub(crate) struct TableStateMachine<'a> {
     table: TableKey<'a>,
     state: TableState,
@@ -114,11 +143,18 @@ pub(crate) enum ClaimedLane {
     DeleteTable,
 }
 
+pub(crate) struct MaterializationCompletion {
+    pub(crate) materialized_next: u64,
+    pub(crate) desired_revision: u64,
+    pub(crate) index_delta: Option<IndexDelta>,
+    pub(crate) next_sequence: u64,
+}
+
 pub(crate) struct RebaseCompletion {
     pub(crate) rebase_id: Uuid,
     pub(crate) target_snapshot_id: i64,
     pub(crate) desired_revision: u64,
-    pub(crate) index_rebase_seq: u64,
+    pub(crate) rebase_delta: IndexRebaseDelta,
     pub(crate) next_sequence: u64,
 }
 
@@ -149,6 +185,7 @@ impl TableState {
             reconciled_revision: 0,
             reconciled_snapshot_id: None,
             index_rebase_seq: 0,
+            last_index_delta: None,
             lifecycle: LifecycleState::Active {
                 ingestion: IngestionState::Normal {
                     materialization: None,
@@ -383,6 +420,47 @@ impl ScheduledTask {
         match self {
             Self::Waiting { .. } => None,
             Self::Running { assignment } => Some(assignment.as_ref()),
+        }
+    }
+}
+
+/// Increments consecutive failures for a task lane and persists the updated failure record.
+pub(crate) async fn record_task_failure(
+    tx: &DbTransaction,
+    table: &TableKey<'_>,
+    kind: TaskKind,
+    code: TaskFailureCode,
+    failed_at: DateTime<Utc>,
+) -> Result<u32> {
+    let failure_key = table.task_failure(kind);
+    let previous: Option<PersistedTaskFailure> = tx
+        .get(&failure_key)
+        .await?
+        .map(|bytes| decode(&bytes))
+        .transpose()?;
+    let consecutive_failures =
+        previous.map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
+
+    tx.put(
+        failure_key,
+        encode(&PersistedTaskFailure {
+            code,
+            failed_at,
+            consecutive_failures,
+        })?,
+    )?;
+
+    Ok(consecutive_failures)
+}
+
+impl TaskKind {
+    /// Returns the persisted key tag for this task kind (append-only; never renumber or reuse).
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::Materialize => 0,
+            Self::Reconcile => 1,
+            Self::DeleteTable => 2,
+            Self::GarbageCollectWal => 3,
         }
     }
 }
@@ -850,23 +928,7 @@ impl<'a> TableStateMachine<'a> {
         now: DateTime<Utc>,
         backoff: impl FnOnce(u32) -> TimeDelta,
     ) -> Result<()> {
-        let failure_key = self.table.task_failure(kind);
-        let previous: Option<PersistedTaskFailure> = tx
-            .get(&failure_key)
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
-        let consecutive_failures =
-            previous.map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
-
-        tx.put(
-            failure_key,
-            encode(&PersistedTaskFailure {
-                code,
-                failed_at: now,
-                consecutive_failures,
-            })?,
-        )?;
+        let consecutive_failures = record_task_failure(tx, &self.table, kind, code, now).await?;
 
         if code.is_non_transient() && matches!(kind, TaskKind::Materialize | TaskKind::Reconcile) {
             let LifecycleState::Active {
@@ -919,9 +981,7 @@ impl<'a> TableStateMachine<'a> {
     pub(crate) fn complete_materialization(
         &mut self,
         tx: &DbTransaction,
-        materialized_next: u64,
-        desired_revision: u64,
-        next_sequence: u64,
+        completion: MaterializationCompletion,
         now: DateTime<Utc>,
     ) -> Result<()> {
         let next_checkpoint = self.state.checkpoint_eligible_at(now)?;
@@ -937,12 +997,17 @@ impl<'a> TableStateMachine<'a> {
             return Err(Error::InvalidTaskState);
         };
 
-        self.state.desired_revision = desired_revision;
-        self.state.materialized_next = materialized_next;
+        self.state.desired_revision = completion.desired_revision;
+        self.state.materialized_next = completion.materialized_next;
+        if let Some(delta) = completion.index_delta {
+            self.state.last_index_delta = Some(AcceptedIndexDelta::Materialize(delta));
+        }
 
-        *materialization = (materialized_next < next_sequence).then_some(ScheduledTask::Waiting {
-            eligible_at: next_checkpoint,
-        });
+        *materialization = (completion.materialized_next < completion.next_sequence).then_some(
+            ScheduledTask::Waiting {
+                eligible_at: next_checkpoint,
+            },
+        );
 
         if matches!(reconciliation, ReconciliationState::Idle)
             && self.state.desired_revision > self.state.reconciled_revision
@@ -1149,7 +1214,8 @@ impl<'a> TableStateMachine<'a> {
         }
 
         self.state.desired_revision = completion.desired_revision;
-        self.state.index_rebase_seq = completion.index_rebase_seq;
+        self.state.index_rebase_seq = completion.rebase_delta.seq;
+        self.state.last_index_delta = Some(AcceptedIndexDelta::Rebase(completion.rebase_delta));
         self.state.reconciled_snapshot_id = Some(completion.target_snapshot_id);
 
         let materialization = (self.state.materialized_next < completion.next_sequence).then_some(

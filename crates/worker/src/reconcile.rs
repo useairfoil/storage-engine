@@ -1,8 +1,8 @@
 use iceberg::table::Table;
 use se_iceberg::snapshot::{ExternalSnapshotOutcome, inspect_external_snapshots};
 use se_metadata_client::{
-    Heartbeat, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationPlan,
-    TaskToken,
+    Heartbeat, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
+    ReconciliationOutcome, ReconciliationPlan, TaskCompletion, TaskToken,
 };
 use tracing::{instrument, warn};
 
@@ -13,15 +13,10 @@ impl Worker {
     pub(super) async fn reconcile(
         &self,
         token: TaskToken,
-        plan: ReconciliationPlan,
+        input: ReconciliationInput,
         heartbeat: Heartbeat,
     ) -> Result<()> {
-        let input = self.metadata.reconciliation_input(token.clone()).await?;
-        if input.plan != plan {
-            return Err(Error::InvalidReconciliation(
-                "assigned plan does not match input".into(),
-            ));
-        }
+        let plan = input.plan;
 
         if let Some(commit) = input.prepared {
             // A persisted payload is canonical even if the catalog has advanced.
@@ -61,7 +56,10 @@ impl Worker {
     ) -> Result<()> {
         match self
             .metadata
-            .complete_reconciliation(token.clone(), commit.clone())
+            .complete_task(
+                token.clone(),
+                TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit.clone())),
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -102,14 +100,20 @@ impl Worker {
                     ));
                 };
                 self.metadata
-                    .complete_reconciliation(token, commit)
+                    .complete_task(
+                        token,
+                        TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
+                    )
                     .await
                     .map_err(Into::into)
             }
             ExternalSnapshotOutcome::PureRewrite(rewrite) => {
                 let request = reconciliation::build_rebase_request(table, rewrite)?;
                 self.metadata
-                    .request_rebase(token, request)
+                    .complete_task(
+                        token,
+                        TaskCompletion::Reconcile(ReconciliationOutcome::Rebase(request)),
+                    )
                     .await
                     .map_err(Into::into)
             }

@@ -1,19 +1,19 @@
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 use iceberg::{
     TableCommit, TableRequirement, TableUpdate,
     spec::{MAIN_BRANCH, Operation, Snapshot, TableMetadata},
 };
-use se_iceberg::storage::ObjectStoreStorageFactory;
 use serde::{Deserialize, Serialize};
-use slatedb::{ErrorKind, IsolationLevel};
+use slatedb::{DbTransaction, IsolationLevel};
 use tracing::info;
 use uuid::Uuid;
 
 use crate::{
-    Error, IngestionState, LifecycleState, Metadata, ReconciliationState, Result, Task, TaskToken,
-    VersionedDataFile, VersionedDeletionVector,
+    Error, IngestionState, LifecycleState, Metadata, RebaseRequest, ReconciliationState, Result,
+    TableState, Task, TaskToken, VersionedDataFile, VersionedDeletionVector, commit_tx,
     encoding::{TableKey, TableRecordType, decode},
+    files,
     state::{PrepareCommitOutcome, TableStateMachine},
 };
 
@@ -34,7 +34,7 @@ pub struct PreparedCommit {
     pub requirements: Vec<TableRequirement>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReconciliationInput {
     pub plan: ReconciliationPlan,
     pub files: Vec<VersionedDataFile>,
@@ -43,100 +43,16 @@ pub struct ReconciliationInput {
     pub prepared: Option<PreparedCommit>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciliationOutcome {
+    Commit(PreparedCommit),
+    Rebase(RebaseRequest),
+}
+
 impl Metadata {
-    /// Reads the fixed file changes and any durable prepared commit.
-    pub async fn reconciliation_input(&self, token: &TaskToken) -> Result<ReconciliationInput> {
-        info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "reading reconciliation input");
-
-        let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-        let (state, assignment) = self.active_assignment(&tx, token).await?;
-        let Task::Reconcile { plan } = assignment.task else {
-            return Err(Error::InvalidTaskResult);
-        };
-        let is_prepared = match &state.lifecycle {
-            LifecycleState::Active {
-                ingestion:
-                    IngestionState::Normal {
-                        reconciliation: ReconciliationState::Planned { plan: active, .. },
-                        ..
-                    },
-                ..
-            } if active == &plan => false,
-            LifecycleState::Active {
-                ingestion:
-                    IngestionState::Normal {
-                        reconciliation: ReconciliationState::Prepared { plan: active, .. },
-                        ..
-                    },
-                ..
-            } if active == &plan => true,
-            _ => return Err(Error::InvalidTaskState),
-        };
-        let table = TableKey::for_token(token);
-        let mut files = Vec::new();
-        let scan = table.scan(TableRecordType::DataFile);
-        let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = scan.next().await? {
-            let file: VersionedDataFile = decode(&entry.value)?;
-            if file.added_revision > plan.target_revision {
-                continue;
-            }
-            if file.removed_revision.is_some_and(|revision| {
-                revision > plan.base_revision && revision <= plan.target_revision
-            }) {
-                return Err(Error::UnsupportedReconciliation);
-            }
-            if file.added_revision > plan.base_revision
-                && file
-                    .removed_revision
-                    .is_none_or(|revision| revision > plan.target_revision)
-            {
-                files.push(file);
-            }
-        }
-        let mut added_vectors = Vec::new();
-        let mut removed_vectors = Vec::new();
-        let scan = table.scan(TableRecordType::DeletionVector);
-        let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = scan.next().await? {
-            let vector: VersionedDeletionVector = decode(&entry.value)?;
-            if vector.added_revision > plan.target_revision {
-                continue;
-            }
-            if vector.added_revision > plan.base_revision
-                && vector
-                    .removed_revision
-                    .is_none_or(|revision| revision > plan.target_revision)
-            {
-                added_vectors.push(vector);
-            } else if vector.added_revision <= plan.base_revision
-                && vector.removed_revision.is_some_and(|revision| {
-                    revision > plan.base_revision && revision <= plan.target_revision
-                })
-            {
-                removed_vectors.push(vector);
-            }
-        }
-        let prepared = if is_prepared {
-            Some(decode(
-                &tx.get(table.record(TableRecordType::PreparedCommit))
-                    .await?
-                    .ok_or(Error::InvalidTaskState)?,
-            )?)
-        } else {
-            None
-        };
-        Ok(ReconciliationInput {
-            plan,
-            files,
-            added_vectors,
-            removed_vectors,
-            prepared,
-        })
-    }
-
     /// Durably fixes file changes, submits them without rebasing, and confirms their revision.
-    pub async fn complete_reconciliation(
+    pub(super) async fn complete_reconciliation(
         &self,
         token: &TaskToken,
         commit: PreparedCommit,
@@ -147,22 +63,17 @@ impl Metadata {
         if self.ignore_task_result(&tx, token).await? {
             return Ok(());
         }
-        let input = match self.reconciliation_input(token).await {
-            Ok(input) => input,
-            Err(Error::TaskFenced) => {
-                let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-                return if self.ignore_task_result(&tx, token).await? {
-                    Ok(())
-                } else {
-                    Err(Error::TaskFenced)
-                };
-            }
-            Err(error) => return Err(error),
+        let table_key = TableKey::for_token(token);
+        let (state, assignment) = self.active_assignment(&tx, token).await?;
+        let Task::Reconcile { plan } = assignment.task else {
+            return Err(Error::InvalidTaskResult);
         };
+        let input = load_reconciliation_input(&tx, &table_key, &state, &plan, false).await?;
+
         let snapshot = validate_commit(token, &input, &commit)?;
         let snapshot_id = snapshot.snapshot_id();
-        let table_key = TableKey::for_token(token);
         let prepared_key = table_key.record(TableRecordType::PreparedCommit);
+
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             if self.ignore_task_result(&tx, token).await? {
@@ -184,32 +95,20 @@ impl Metadata {
                 }
                 PrepareCommitOutcome::NewlyPrepared => {
                     machine.save(&tx).await?;
-                    match tx.commit().await {
-                        Ok(handle) => {
-                            if let Some(handle) = handle {
-                                handle.await_durable().await?;
-                            }
-                            break;
-                        }
-                        Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                        Err(error) => return Err(error.into()),
+                    if commit_tx(tx).await? {
+                        break;
                     }
                 }
             }
         }
 
         // A timeout may leave this request running. Every retry must use this exact payload/base.
-        let config = self
-            .get_catalog(&token.catalog_id)
-            .await?
-            .ok_or_else(|| Error::CatalogNotFound(token.catalog_id.clone()))?;
-        let catalog = config
-            .to_catalog(&token.catalog_id, Arc::new(ObjectStoreStorageFactory))
-            .await?;
+        let catalog = self.open_catalog(&token.catalog_id).await?;
         let table = catalog.load_table(&token.table_ident).await?;
         if table.metadata().uuid() != token.table_uuid {
             return Err(Error::ReconciliationConflict);
         }
+
         let already_committed = commit_in_ancestry(table.metadata(), snapshot_id, &input.plan);
         if !already_committed {
             if table.metadata().current_snapshot_id() != input.plan.base_snapshot_id {
@@ -247,18 +146,69 @@ impl Metadata {
             self.prune_completion_receipts(&tx, token, now).await?;
             machine.confirm_reconciliation(&tx, &input.plan, snapshot_id, now)?;
             machine.save(&tx).await?;
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
+
+            if commit_tx(tx).await? {
+                return Ok(());
             }
         }
     }
+}
+
+pub(super) async fn load_reconciliation_input(
+    tx: &DbTransaction,
+    table: &TableKey<'_>,
+    state: &TableState,
+    plan: &ReconciliationPlan,
+    allow_waiting: bool,
+) -> Result<ReconciliationInput> {
+    let is_prepared = match &state.lifecycle {
+        LifecycleState::Active {
+            ingestion:
+                IngestionState::Normal {
+                    reconciliation: ReconciliationState::Waiting { .. },
+                    ..
+                },
+            ..
+        } if allow_waiting => false,
+        LifecycleState::Active {
+            ingestion:
+                IngestionState::Normal {
+                    reconciliation: ReconciliationState::Planned { plan: active, .. },
+                    ..
+                },
+            ..
+        } if active == plan => false,
+        LifecycleState::Active {
+            ingestion:
+                IngestionState::Normal {
+                    reconciliation: ReconciliationState::Prepared { plan: active, .. },
+                    ..
+                },
+            ..
+        } if active == plan => true,
+        _ => return Err(Error::InvalidTaskState),
+    };
+
+    let changes =
+        files::read_reconciliation_changes(tx, table, plan.base_revision, plan.target_revision)
+            .await?;
+    let prepared = if is_prepared {
+        Some(decode(
+            &tx.get(table.record(TableRecordType::PreparedCommit))
+                .await?
+                .ok_or(Error::InvalidTaskState)?,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(ReconciliationInput {
+        plan: plan.clone(),
+        files: changes.files,
+        added_vectors: changes.added_vectors,
+        removed_vectors: changes.removed_vectors,
+        prepared,
+    })
 }
 
 fn validate_commit<'a>(

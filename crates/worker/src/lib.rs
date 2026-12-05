@@ -11,7 +11,7 @@ use std::{sync::Arc, time::Duration};
 use iceberg::{io::StorageFactory, table::Table};
 use object_store::ObjectStore;
 use se_common::clock::SystemClock;
-use se_metadata_client::{MetadataClient, Task, TaskAssignment, TaskFailureCode, TaskToken};
+use se_metadata_client::{ClaimedTask, MetadataClient, TaskClaim, TaskFailureCode, TaskToken};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, info, instrument};
 use uuid::Uuid;
@@ -83,14 +83,14 @@ impl Worker {
             };
 
             match assignment? {
-                Some(assignment) => {
-                    let timeout = assignment.timeout;
-                    let assignment = assignment.assignment;
-                    let token = assignment.token.clone();
-                    let task_kind = assignment.task.task_kind();
+                Some(claimed) => {
+                    let timeout = claimed.timeout;
+                    let claim = claimed.claim;
+                    let token = claim.token.clone();
+                    let task_kind = claim.task.task_kind();
                     info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task assigned");
 
-                    match self.run_task(assignment, timeout).await {
+                    match self.run_task(claim, timeout).await {
                         Ok(()) => {
                             info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task completed");
                         }
@@ -130,17 +130,17 @@ impl Worker {
         skip_all,
         fields(
             worker.id = %self.worker_id,
-            attempt.id = %assignment.token.attempt_id,
-            catalog.id = %assignment.token.catalog_id,
-            table.ident = %assignment.token.table_ident,
-            table.uuid = %assignment.token.table_uuid,
-            task.kind = assignment.task.task_kind(),
+            attempt.id = %claim.token.attempt_id,
+            catalog.id = %claim.token.catalog_id,
+            table.ident = %claim.token.table_ident,
+            table.uuid = %claim.token.table_uuid,
+            task.kind = claim.task.task_kind(),
             task.start_delay_ms,
         ),
         err
     )]
-    async fn run_task(&self, assignment: TaskAssignment, timeout: Duration) -> Result<()> {
-        if let Some(eligible_at) = assignment.eligible_at {
+    async fn run_task(&self, claim: TaskClaim, timeout: Duration) -> Result<()> {
+        if let Some(eligible_at) = claim.eligible_at {
             let delay = (self.clock.now() - eligible_at)
                 .to_std()
                 .unwrap_or_default();
@@ -149,24 +149,44 @@ impl Worker {
 
         let heartbeat =
             self.metadata
-                .heartbeat_task(assignment.token.clone(), timeout, self.clock.clone());
-        match assignment.task {
-            Task::Materialize {
+                .heartbeat_task(claim.token.clone(), timeout, self.clock.clone());
+        match claim.task {
+            ClaimedTask::Materialize {
                 range,
                 schema_id,
                 epoch,
+                last_index_delta,
             } => {
-                self.materialize(assignment.token, range, schema_id, epoch, heartbeat)
-                    .await
+                self.materialize(
+                    claim.token,
+                    range,
+                    schema_id,
+                    epoch,
+                    last_index_delta,
+                    heartbeat,
+                )
+                .await
             }
-            Task::RebaseIndex { epoch, rebase_id } => {
-                self.rebase_index(assignment.token, epoch, rebase_id, heartbeat)
-                    .await
+            ClaimedTask::RebaseIndex {
+                epoch,
+                applied_through,
+                last_index_delta,
+                rebase,
+            } => {
+                self.rebase_index(
+                    claim.token,
+                    epoch,
+                    applied_through,
+                    last_index_delta,
+                    rebase,
+                    heartbeat,
+                )
+                .await
             }
-            Task::Reconcile { plan } => self.reconcile(assignment.token, plan, heartbeat).await,
-            Task::DeleteTable => self.delete_table(assignment.token, heartbeat).await,
-            Task::GarbageCollectWal { batches } => {
-                self.garbage_collect_wal(assignment.token, batches, heartbeat)
+            ClaimedTask::Reconcile(input) => self.reconcile(claim.token, input, heartbeat).await,
+            ClaimedTask::DeleteTable => self.delete_table(claim.token, heartbeat).await,
+            ClaimedTask::GarbageCollectWal { batches } => {
+                self.garbage_collect_wal(claim.token, batches, heartbeat)
                     .await
             }
         }

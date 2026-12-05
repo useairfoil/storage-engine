@@ -27,8 +27,8 @@ use se_common::{
 };
 use se_materialization::{TableIndex, append, rebase, upsert};
 use se_metadata::{
-    CatalogId, DataFileMetadata, ExternalDataFile, IndexDelta, IndexRebaseDelta,
-    MaterializationResult, PendingRebase, TaskToken, WalRange,
+    AcceptedIndexDelta, CatalogId, DataFileMetadata, ExternalDataFile, IndexDelta,
+    IndexRebaseDelta, MaterializationResult, PendingRebase, TaskToken, WalRange,
 };
 use se_metadata_client::{Error as MetadataError, Heartbeat};
 use se_wal::{BatchCommit, BatchRead, InMemoryWal, Producer, ProducerOptions};
@@ -358,10 +358,10 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     // Metadata accepted `first`, but the process died before index application.
     let index = TableIndex::open("index", store.clone(), 3, clock.clone()).await?;
     index
-        .catch_up(&[delta_ref(&first)?], &[], &heartbeat)
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&first)?))
         .await?;
     index
-        .catch_up(&[delta_ref(&first)?], &[], &heartbeat)
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&first)?))
         .await?;
     assert_eq!(index.applied_through().await?, 2);
     let second = upsert::run(
@@ -392,7 +392,7 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
 
     let index = TableIndex::open("index", store.clone(), 4, clock.clone()).await?;
     index
-        .catch_up(&[delta_ref(&second)?], &[], &heartbeat)
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&second)?))
         .await?;
     let third = upsert::run(
         &table,
@@ -595,7 +595,7 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
     }
     let _ = old.close().await;
     newer
-        .catch_up(&[delta_ref(&prepared)?], &[], &heartbeat)
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&prepared)?))
         .await?;
     assert_eq!(newer.applied_through().await?, 1);
     newer.close().await?;
@@ -963,7 +963,7 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         @"[1]"
     );
 
-    // Simulate crash before local apply_rebase, reopen with newer epoch, and catch_up!
+    // Simulate crash before local apply_rebase, reopen with newer epoch, and recover!
     index.close().await?;
     let recovered = TableIndex::open("pk-index", store.clone(), 2, clock.clone()).await?;
     let rebase_delta = IndexRebaseDelta {
@@ -971,7 +971,9 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         seq: 1,
         applied_through: 3,
     };
-    recovered.catch_up(&[], &[rebase_delta], &heartbeat).await?;
+    recovered
+        .recover(&AcceptedIndexDelta::Rebase(rebase_delta))
+        .await?;
     assert_eq!(recovered.rebase_seq().await?, 1);
 
     // Now materialize batch 3 updating key 3 -> must target compacted_path and cumulatively delete [0, 1]!

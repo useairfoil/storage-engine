@@ -3,8 +3,8 @@
 mod catalog;
 mod encoding;
 mod files;
-mod rebase;
-mod reconciliation;
+pub mod http;
+mod index;
 mod state;
 mod status;
 mod table;
@@ -19,23 +19,21 @@ pub use catalog::{
 #[cfg(feature = "test-util")]
 pub use encoding::testing;
 use encoding::{FormatVersionKey, FormatVersionValue, decode, encode};
-pub use files::{VersionedDataFile, VersionedDeletionVector};
+pub use files::{
+    DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile,
+    VersionedDataFile, VersionedDeletionVector,
+};
+pub use index::{AcceptedIndexDelta, IndexDelta, IndexRebaseDelta};
 use object_store::{ObjectStore, path::Path};
-pub use rebase::{
-    ExternalDataFile, IndexRebaseDelta, PendingRebase, RebaseInput, RebaseRequest, RebaseResult,
-};
-pub use reconciliation::{
-    PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
-    ReconciliationPlan,
-};
 use se_common::clock::SystemClock;
 use se_secret_store::SecretStore;
 use slatedb::{
-    Db, IsolationLevel,
+    Db, DbTransaction, ErrorKind, IsolationLevel,
     config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings},
 };
 pub use state::{
-    IngestionState, LifecycleState, ReconciliationState, ScheduledTask, SuspendedWork, TableState,
+    CHECKPOINT_INTERVAL_PROPERTY, IngestionState, LifecycleState, ReconciliationState,
+    ScheduledTask, SuspendedWork, TableState,
 };
 pub use status::{
     TableHealth, TableIcebergStatus, TableIngestionStatus, TableLifecycle, TableMaintenanceStatus,
@@ -44,13 +42,13 @@ pub use status::{
 };
 pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
-    CHECKPOINT_INTERVAL_PROPERTY, DataFileMetadata, DeletionVectorMetadata,
-    DeletionVectorReplacement, IndexDelta, MaterializationInput, MaterializationResult, Task,
-    TaskAssignment, TaskAssignmentResponse, TaskFailureCode, TaskRequest, TaskToken, WalDeletion,
-    WalRange,
+    ClaimedTask, MaterializationResult, PendingRebase, PreparedCommit, RECONCILIATION_ID_PROPERTY,
+    REVISION_PROPERTY, RebaseRequest, RebaseResult, ReconciliationInput, ReconciliationOutcome,
+    ReconciliationPlan, Task, TaskAssignment, TaskClaim, TaskCompletion, TaskFailureCode,
+    TaskToken,
 };
 use tracing::instrument;
-pub use wal::{BatchDescriptor, BatchMetadata};
+pub use wal::{BatchDescriptor, BatchMetadata, WalDeletion, WalRange};
 
 pub const FORMAT_VERSION: u32 = 2;
 
@@ -222,6 +220,20 @@ impl Metadata {
         self.db.close().await?;
 
         Ok(())
+    }
+}
+
+/// Commits a serializable transaction and awaits durability, returning `false` on conflict.
+pub(crate) async fn commit_tx(tx: DbTransaction) -> Result<bool> {
+    match tx.commit().await {
+        Ok(handle) => {
+            if let Some(handle) = handle {
+                handle.await_durable().await?;
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::Transaction => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

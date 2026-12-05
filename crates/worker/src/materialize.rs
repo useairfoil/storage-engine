@@ -3,9 +3,11 @@ use std::sync::Arc;
 use object_store::path::Path;
 use se_iceberg::schema::{SchemaExt, TableMode};
 use se_materialization::TableIndex;
-use se_metadata_client::{Heartbeat, IndexDelta, IndexRebaseDelta, TaskToken, WalClient, WalRange};
+use se_metadata_client::{
+    AcceptedIndexDelta, Heartbeat, IndexDelta, IndexRebaseDelta, PendingRebase, TaskCompletion,
+    TaskToken, WalClient, WalRange,
+};
 use tracing::{Instrument, info_span, instrument};
-use uuid::Uuid;
 
 use crate::{Error, Result, Worker};
 
@@ -17,6 +19,7 @@ impl Worker {
         range: WalRange,
         schema_id: i32,
         epoch: u64,
+        last_index_delta: Option<AcceptedIndexDelta>,
         heartbeat: Heartbeat,
     ) -> Result<()> {
         let table = self.load_table(&token).await?;
@@ -36,17 +39,13 @@ impl Worker {
         let (result, index) = if schema.table_mode() == TableMode::Upsert {
             let index = self.open_index(&token, epoch).await?;
             let result = async {
-                let applied = index.applied_through().await?;
-                let rebase_seq = index.rebase_seq().await?;
-                let input = self
-                    .metadata
-                    .materialization_input(token.clone(), applied, rebase_seq)
-                    .await?;
-
-                index
-                    .catch_up(&input.deltas, &input.rebase_deltas, &heartbeat)
-                    .instrument(info_span!("materialize.index_catch_up"))
-                    .await?;
+                if let Some(delta) = &last_index_delta {
+                    index
+                        .recover(delta)
+                        .instrument(info_span!("materialize.index_recover"))
+                        .await?;
+                    heartbeat.beat().await.map_err(Error::Heartbeat)?;
+                }
 
                 Ok::<_, Error>(
                     se_materialization::upsert::run(
@@ -97,7 +96,10 @@ impl Worker {
             id,
             range: result.range,
         });
-        let completion = self.metadata.complete_materialization(token, result).await;
+        let completion = self
+            .metadata
+            .complete_task(token, TaskCompletion::Materialize(result))
+            .await;
 
         if let Some(index) = index {
             let applied = match (&completion, delta) {
@@ -115,30 +117,22 @@ impl Worker {
         &self,
         token: TaskToken,
         epoch: u64,
-        rebase_id: Uuid,
+        applied_through: u64,
+        last_index_delta: Option<AcceptedIndexDelta>,
+        rebase: PendingRebase,
         heartbeat: Heartbeat,
     ) -> Result<()> {
         let table = self.load_table(&token).await?;
         let index = self.open_index(&token, epoch).await?;
 
         let outcome = async {
-            let applied = index.applied_through().await?;
-            let rebase_seq = index.rebase_seq().await?;
-            let input = self
-                .metadata
-                .rebase_input(token.clone(), applied, rebase_seq)
-                .await?;
-
-            if input.rebase.id != rebase_id {
-                return Err(Error::InvalidReconciliation(
-                    "assigned rebase does not match input".into(),
-                ));
+            if let Some(delta) = &last_index_delta {
+                index
+                    .recover(delta)
+                    .instrument(info_span!("rebase.index_recover"))
+                    .await?;
+                heartbeat.beat().await.map_err(Error::Heartbeat)?;
             }
-
-            index
-                .catch_up(&input.deltas, &input.rebase_deltas, &heartbeat)
-                .instrument(info_span!("rebase.index_catch_up"))
-                .await?;
 
             let expected_seq = index.rebase_seq().await?.checked_add(1).ok_or_else(|| {
                 Error::InvalidReconciliation("index rebase sequence exhausted".into())
@@ -147,8 +141,8 @@ impl Worker {
             let result = se_materialization::rebase::run(
                 &table,
                 &token,
-                &input.rebase,
-                input.applied_through,
+                &rebase,
+                applied_through,
                 &index,
                 &heartbeat,
             )
@@ -160,7 +154,7 @@ impl Worker {
                 IndexRebaseDelta {
                     id: token.attempt_id,
                     seq: expected_seq,
-                    applied_through: input.applied_through,
+                    applied_through,
                 },
             ))
         }
@@ -174,7 +168,10 @@ impl Worker {
             }
         };
 
-        let completion = self.metadata.complete_rebase(token, result).await;
+        let completion = self
+            .metadata
+            .complete_task(token, TaskCompletion::RebaseIndex(result))
+            .await;
         let applied = if completion.is_ok() {
             index.apply_rebase(&delta).await
         } else {

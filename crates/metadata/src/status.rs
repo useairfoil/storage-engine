@@ -8,7 +8,7 @@ use crate::{
     BatchMetadata, CatalogId, Error, IngestionState, LifecycleState, Metadata, ReconciliationState,
     Result, ScheduledTask, SuspendedWork, TableState, TaskFailureCode,
     encoding::{TableKey, TableRecordType, WalStateValue, decode},
-    tasks::{PersistedTaskFailure, TaskKind},
+    state::{PersistedTaskFailure, TaskKind},
 };
 
 const TRANSIENT_FAILURE_THRESHOLD: u32 = 5;

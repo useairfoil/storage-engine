@@ -73,6 +73,22 @@ pub(super) struct TableState {
     pub index_rebase_seq: u64,
     #[prost(oneof = "LifecycleStateVariant", tags = "8, 9, 10")]
     pub lifecycle: Option<LifecycleStateVariant>,
+    #[prost(message, optional, tag = "11")]
+    pub last_index_delta: Option<AcceptedIndexDelta>,
+}
+
+#[derive(Message)]
+pub(super) struct AcceptedIndexDelta {
+    #[prost(oneof = "AcceptedIndexDeltaVariant", tags = "1, 2")]
+    pub variant: Option<AcceptedIndexDeltaVariant>,
+}
+
+#[derive(Oneof)]
+pub(super) enum AcceptedIndexDeltaVariant {
+    #[prost(message, tag = "1")]
+    Materialize(IndexDelta),
+    #[prost(message, tag = "2")]
+    Rebase(IndexRebaseDelta),
 }
 
 #[derive(Oneof)]

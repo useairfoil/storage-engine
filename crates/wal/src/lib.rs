@@ -1,7 +1,6 @@
 pub mod commit;
 pub mod consumer;
 pub mod memory;
-pub mod metadata;
 pub mod producer;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -10,8 +9,8 @@ pub mod test_util;
 pub use commit::BatchCommit;
 pub use consumer::{BatchRead, ConsumedBatch, Consumer, ConsumerFetchHandle};
 pub use memory::InMemoryWal;
-pub use metadata::{BatchDescriptor, BatchMetadata, WalRequest};
 pub use producer::{CompressionType, DurabilityWatcher, Producer, ProducerOptions, WriteHandle};
+pub use se_metadata::{BatchDescriptor, BatchMetadata};
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {

@@ -60,14 +60,14 @@ Table = catalog_id: UUID + table_uuid: UUID
 | `0x05` | Deletion-vector history | `target_file: TerminatedBytes + added_revision: u64` | `VersionedDeletionVector` |
 | `0x06` | Current deletion vector | `target_file: TerminatedBytes`                       | `VersionedDeletionVector` |
 | `0x07` | Prepared commit         | none                                                 | `PreparedCommit`          |
-| `0x08` | Index delta             | `range_start: u64`                                   | `IndexDelta`              |
+| `0x08` | _Removed_               | —                                                    | _(was `IndexDelta`)_      |
 | `0x09` | Materialization receipt | `attempt_id: UUID`                                   | `MaterializationReceipt`  |
 | `0x0a` | WAL deletion            | `sequence: u64`                                      | `WalDeletion`             |
 | `0x0b` | WAL cleanup receipt     | `attempt_id: UUID`                                   | `WalCleanupReceipt`       |
 | `0x0c` | Receipt prune cursor    | `TableRecordType: u8`                                | `ReceiptPruneCursorValue` |
 | `0x0d` | Task failure            | `TaskKind: u8`                                       | `PersistedTaskFailure`    |
 | `0x0e` | Pending rebase          | none                                                 | `PendingRebase`           |
-| `0x0f` | Index rebase delta      | `seq: u64`                                           | `IndexRebaseDelta`        |
+| `0x0f` | _Removed_               | —                                                    | _(was `IndexRebaseDelta`)_ |
 
 Ready-work timestamps use signed Unix seconds with the sign bit flipped, then encoded as big-endian u64, followed by big-endian nanoseconds.
 This orders times before and after the Unix epoch correctly.
@@ -84,7 +84,7 @@ Values are encoded as protobufs using dedicated persistence schemas:
 - **Schema evolution:** Fields are identified by numeric tags. Additive changes (adding optional/defaulted fields or deprecating old ones) are backward-compatible without bumping `FORMAT_VERSION`. Never reuse removed tag numbers or change the wire type of an existing tag.
 - **Explicit presence:** Scalar fields whose default is non-zero or distinct from `0` (such as `TableState::checkpoint_interval_sec`) use `optional` fields.
 - **Identifiers & timestamps:** `Uuid`, `Ulid`, and `CatalogId` are stored as raw 16-byte `bytes` fields. Timestamps use a `Timestamp` message (`seconds: sint64`, `nanos: uint32`).
-- **Enums & tagged variants:** Persisted enums reserve `0` as `Unspecified` so unset or unknown values are rejected on decode. Tagged enums (`Task`, `LifecycleState`, `IngestionState`, `ReconciliationState`, `SuspendedWork`, `ScheduledTask`) use protobuf `oneof`s where each variant has its own message wrapper.
+- **Enums & tagged variants:** Persisted enums reserve `0` as `Unspecified` so unset or unknown values are rejected on decode. Tagged enums (`Task`, `LifecycleState`, `IngestionState`, `ReconciliationState`, `SuspendedWork`, `ScheduledTask`, `AcceptedIndexDelta`) use protobuf `oneof`s where each variant has its own message wrapper.
 - **Maps:** `BTreeMap` fields use `prost`'s `btree_map` encoding for deterministic output.
 
 ### Backward-compatibility fixtures

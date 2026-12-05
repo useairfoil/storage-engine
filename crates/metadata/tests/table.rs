@@ -6,7 +6,10 @@ use chrono::DateTime;
 use common::TestEnvironment;
 use iceberg::{TableIdent, spec::FormatVersion};
 use se_iceberg::testing::test_table;
-use se_metadata::{CHECKPOINT_INTERVAL_PROPERTY, CatalogId, TablePatch, Task, TaskFailureCode};
+use se_metadata::{
+    CHECKPOINT_INTERVAL_PROPERTY, CatalogId, ClaimedTask, TablePatch, TaskCompletion,
+    TaskFailureCode,
+};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -110,11 +113,11 @@ async fn delete_table_cancels_work_waits_for_active_leases_and_wipes_records()
     insta::assert_debug_snapshot!(delete_task.task, @"DeleteTable");
 
     env.metadata
-        .complete_delete_table(&delete_task.token)
+        .complete_task(&delete_task.token, TaskCompletion::DeleteTable)
         .await?;
     // Retrying completion after deletion is idempotent.
     env.metadata
-        .complete_delete_table(&delete_task.token)
+        .complete_task(&delete_task.token, TaskCompletion::DeleteTable)
         .await?;
 
     insta::assert_snapshot!(
@@ -178,7 +181,10 @@ async fn delete_table_rejects_unresolved_table_and_fences_invalid_completions()
         .await?
         .ok_or("missing materialization")?;
     insta::assert_compact_debug_snapshot!(
-        env.metadata.complete_delete_table(&mat.token).await.err(),
+        env.metadata
+            .complete_task(&mat.token, TaskCompletion::DeleteTable)
+            .await
+            .err(),
         @"Some(InvalidTaskResult)"
     );
 
@@ -195,7 +201,7 @@ async fn delete_table_rejects_unresolved_table_and_fences_invalid_completions()
     env.clock.set(76_000);
     insta::assert_compact_debug_snapshot!(
         env.metadata
-            .complete_delete_table(&first_delete.token)
+            .complete_task(&first_delete.token, TaskCompletion::DeleteTable)
             .await
             .err(),
         @"Some(TaskFenced)"
@@ -208,7 +214,9 @@ async fn delete_table_rejects_unresolved_table_and_fences_invalid_completions()
         .ok_or("missing recovered delete task")?;
     assert_ne!(recovered.token.attempt_id, first_delete.token.attempt_id);
 
-    env.metadata.complete_delete_table(&recovered.token).await?;
+    env.metadata
+        .complete_task(&recovered.token, TaskCompletion::DeleteTable)
+        .await?;
     insta::assert_snapshot!(
         env.metadata.debug_table(&catalog, table).await.err().unwrap(),
         @"table UUID has not been resolved: 00000000-0000-0000-0000-00000000002a"
@@ -248,7 +256,7 @@ async fn complete_delete_table_isolates_neighbor_tables_and_catalogs()
     assert_eq!(delete_task.token.table_uuid, target);
     assert_eq!(delete_task.token.catalog_id, catalog);
     env.metadata
-        .complete_delete_table(&delete_task.token)
+        .complete_task(&delete_task.token, TaskCompletion::DeleteTable)
         .await?;
 
     insta::assert_snapshot!(
@@ -404,8 +412,10 @@ async fn non_transient_failure_halts_ingestion_fences_wal_and_recovers_on_rename
         .claim_task(cleaner)
         .await?
         .ok_or("missing wal gc")?;
-    assert!(matches!(gc.task, Task::GarbageCollectWal { .. }));
-    env.metadata.complete_wal_cleanup(&gc.token).await?;
+    assert!(matches!(gc.task, ClaimedTask::GarbageCollectWal { .. }));
+    env.metadata
+        .complete_task(&gc.token, TaskCompletion::GarbageCollectWal)
+        .await?;
 
     env.clock.set(500_000);
     insta::assert_debug_snapshot!(env.metadata.claim_task(materializer).await?, @"None");
@@ -470,8 +480,11 @@ async fn non_transient_failure_halts_ingestion_fences_wal_and_recovers_on_rename
         .ok_or("missing resumed reconciliation")?;
     assert_eq!(first_resumed.token.table_ident, renamed);
     assert_eq!(second_resumed.token.table_ident, renamed);
-    assert!(matches!(first_resumed.task, Task::Materialize { .. }));
-    assert!(matches!(second_resumed.task, Task::Reconcile { .. }));
+    assert!(matches!(
+        first_resumed.task,
+        ClaimedTask::Materialize { .. }
+    ));
+    assert!(matches!(second_resumed.task, ClaimedTask::Reconcile(_)));
 
     env.metadata.close().await?;
 
@@ -518,7 +531,7 @@ async fn non_lookup_halt_requires_manual_resume_and_allows_deletion()
         .claim_task(worker)
         .await?
         .ok_or("missing reconciliation")?;
-    let Task::Reconcile { plan } = rec.task.clone() else {
+    let ClaimedTask::Reconcile(rec_input) = rec.task.clone() else {
         return Err("expected reconciliation".into());
     };
     env.metadata
@@ -549,7 +562,7 @@ async fn non_lookup_halt_requires_manual_resume_and_allows_deletion()
         .claim_task(worker)
         .await?
         .ok_or("missing resumed reconciliation")?;
-    assert_eq!(resumed_rec.task, Task::Reconcile { plan });
+    assert_eq!(resumed_rec.task, ClaimedTask::Reconcile(rec_input));
 
     // Resuming a deleting table is rejected.
     env.metadata.delete_table(&catalog, table).await?;

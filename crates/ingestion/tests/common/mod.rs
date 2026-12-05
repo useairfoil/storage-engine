@@ -21,8 +21,7 @@ use se_common::{
 use se_ingestion::Ingestor;
 use se_metadata::CatalogId;
 use se_metadata_client::{
-    CatalogConfig, Heartbeat, MaterializationResult, MetadataClient, TaskAssignmentResponse,
-    TaskToken,
+    CatalogConfig, ClaimTaskResponse, Heartbeat, MetadataClient, TaskCompletion, TaskToken,
 };
 use se_wal::{
     BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, InMemoryWal, test_util::BlockedCommit,
@@ -190,22 +189,9 @@ impl MetadataClient for TestMetadata {
         unreachable!("ingestion does not update table bindings")
     }
 
-    async fn claim_task(
-        &self,
-        _: Uuid,
-    ) -> se_metadata_client::Result<Option<TaskAssignmentResponse>> {
+    async fn claim_task(&self, _: Uuid) -> se_metadata_client::Result<Option<ClaimTaskResponse>> {
         // PANIC: Ingestion does not claim tasks.
         unreachable!("ingestion does not claim tasks")
-    }
-
-    async fn complete_delete_table(&self, _: TaskToken) -> se_metadata_client::Result<()> {
-        // PANIC: Ingestion does not delete tables.
-        unreachable!("ingestion does not delete tables")
-    }
-
-    async fn complete_wal_cleanup(&self, _: TaskToken) -> se_metadata_client::Result<()> {
-        // PANIC: Ingestion does not clean up WAL objects.
-        unreachable!("ingestion does not clean up WAL objects")
     }
 
     fn heartbeat_task(
@@ -218,13 +204,13 @@ impl MetadataClient for TestMetadata {
         unreachable!("ingestion does not heartbeat tasks")
     }
 
-    async fn complete_materialization(
+    async fn complete_task(
         &self,
         _: TaskToken,
-        _: MaterializationResult,
+        _: TaskCompletion,
     ) -> se_metadata_client::Result<()> {
-        // PANIC: Ingestion does not complete materialization tasks.
-        unreachable!("ingestion does not complete materialization tasks")
+        // PANIC: Ingestion does not complete tasks.
+        unreachable!("ingestion does not complete tasks")
     }
 
     async fn fail_task(
@@ -234,61 +220,6 @@ impl MetadataClient for TestMetadata {
     ) -> se_metadata_client::Result<()> {
         // PANIC: Ingestion does not fail tasks.
         unreachable!("ingestion does not fail tasks")
-    }
-
-    async fn materialization_input(
-        &self,
-        _: TaskToken,
-        _: u64,
-        _: u64,
-    ) -> se_metadata_client::Result<se_metadata_client::MaterializationInput> {
-        // PANIC: Ingestion does not materialize tables.
-        unreachable!("ingestion does not materialize tables")
-    }
-
-    async fn request_rebase(
-        &self,
-        _: TaskToken,
-        _: se_metadata_client::RebaseRequest,
-    ) -> se_metadata_client::Result<()> {
-        // PANIC: Ingestion does not reconcile tables.
-        unreachable!("ingestion does not reconcile tables")
-    }
-
-    async fn rebase_input(
-        &self,
-        _: TaskToken,
-        _: u64,
-        _: u64,
-    ) -> se_metadata_client::Result<se_metadata_client::RebaseInput> {
-        // PANIC: Ingestion does not materialize tables.
-        unreachable!("ingestion does not materialize tables")
-    }
-
-    async fn complete_rebase(
-        &self,
-        _: TaskToken,
-        _: se_metadata_client::RebaseResult,
-    ) -> se_metadata_client::Result<()> {
-        // PANIC: Ingestion does not materialize tables.
-        unreachable!("ingestion does not materialize tables")
-    }
-
-    async fn reconciliation_input(
-        &self,
-        _: TaskToken,
-    ) -> se_metadata_client::Result<se_metadata_client::ReconciliationInput> {
-        // PANIC: Ingestion does not reconcile tables.
-        unreachable!("ingestion does not reconcile tables")
-    }
-
-    async fn complete_reconciliation(
-        &self,
-        _: TaskToken,
-        _: se_metadata_client::PreparedCommit,
-    ) -> se_metadata_client::Result<()> {
-        // PANIC: Ingestion does not reconcile tables.
-        unreachable!("ingestion does not reconcile tables")
     }
 
     async fn wal_append(

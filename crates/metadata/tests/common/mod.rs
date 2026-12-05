@@ -7,8 +7,8 @@ use object_store::memory::InMemory;
 use se_common::clock::MockSystemClock;
 use se_iceberg::testing::{MockRestCatalog, test_table};
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, Error, MaterializationResult, Metadata,
-    RestCatalogConfig, Task, TaskAssignment,
+    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Error,
+    MaterializationResult, Metadata, RestCatalogConfig, TaskClaim, TaskCompletion,
     testing::{GoldenFixture, build_golden_fixture, decode_golden_fixture},
 };
 use se_secret_store::testing::MockSecretStore;
@@ -77,26 +77,26 @@ pub async fn resolve_with_properties(
 pub async fn claim_foreground(
     metadata: &Metadata,
     worker: Uuid,
-) -> Result<Option<TaskAssignment>, se_metadata::Error> {
+) -> Result<Option<TaskClaim>, se_metadata::Error> {
     loop {
-        let assignment = metadata.claim_task(worker).await?;
+        let claim = metadata.claim_task(worker).await?;
 
-        match assignment {
-            Some(assignment) if matches!(assignment.task, Task::GarbageCollectWal { .. }) => {
-                metadata.complete_wal_cleanup(&assignment.token).await?;
+        match claim {
+            Some(claim) if matches!(claim.task, ClaimedTask::GarbageCollectWal { .. }) => {
+                metadata
+                    .complete_task(&claim.token, TaskCompletion::GarbageCollectWal)
+                    .await?;
             }
-            assignment => return Ok(assignment),
+            claim => return Ok(claim),
         }
     }
 }
 
-/// Builds an empty materialization result matching the supplied assignment.
-pub fn empty_materialization_result(
-    assignment: &TaskAssignment,
-) -> Result<MaterializationResult, Error> {
-    let Task::Materialize {
+/// Builds an empty materialization result matching the supplied claim.
+pub fn empty_materialization_result(claim: &TaskClaim) -> Result<MaterializationResult, Error> {
+    let ClaimedTask::Materialize {
         range, schema_id, ..
-    } = assignment.task
+    } = claim.task
     else {
         return Err(Error::InvalidTaskResult);
     };
@@ -110,14 +110,14 @@ pub fn empty_materialization_result(
     })
 }
 
-/// Completes a materialization assignment with no data files or deletion vectors.
+/// Completes a materialization claim with no data files or deletion vectors.
 pub async fn complete_empty_materialization(
     metadata: &Metadata,
-    assignment: &TaskAssignment,
+    claim: &TaskClaim,
 ) -> Result<(), Error> {
-    let result = empty_materialization_result(assignment)?;
+    let result = empty_materialization_result(claim)?;
     metadata
-        .complete_materialization(&assignment.token, result)
+        .complete_task(&claim.token, TaskCompletion::Materialize(result))
         .await
 }
 

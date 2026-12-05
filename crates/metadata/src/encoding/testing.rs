@@ -13,12 +13,13 @@ use super::{
     encode, values::Value,
 };
 use crate::{
-    BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    Error, FORMAT_VERSION, IndexDelta, IngestionState, LifecycleState, MaterializationResult,
-    PreparedCommit, ReconciliationPlan, ReconciliationState, Result, ScheduledTask, SuspendedWork,
-    TableState, Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile,
-    VersionedDeletionVector, WalDeletion, WalRange,
-    tasks::{MaterializationReceipt, PersistedTaskFailure, Target, TaskKind, WalCleanupReceipt},
+    AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
+    DeletionVectorReplacement, Error, FORMAT_VERSION, IndexDelta, IndexRebaseDelta, IngestionState,
+    LifecycleState, MaterializationResult, PreparedCommit, ReconciliationPlan, ReconciliationState,
+    Result, ScheduledTask, SuspendedWork, TableState, Task, TaskAssignment, TaskFailureCode,
+    TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
+    state::{PersistedTaskFailure, Target, TaskKind},
+    tasks::{MaterializationReceipt, WalCleanupReceipt},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -42,7 +43,6 @@ struct DecodedFixture {
     task_assignments: Vec<TaskAssignment>,
     versioned_data_files: Vec<VersionedDataFile>,
     versioned_deletion_vector: VersionedDeletionVector,
-    index_delta: IndexDelta,
     materialization_receipt: MaterializationReceipt,
     wal_cleanup_receipt: WalCleanupReceipt,
     task_failures: Vec<PersistedTaskFailure>,
@@ -83,7 +83,6 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
             decode_hex(&fixture.values, "versioned_data_file_puffin")?,
         ],
         versioned_deletion_vector: decode_hex(&fixture.values, "versioned_deletion_vector")?,
-        index_delta: decode_hex(&fixture.values, "index_delta")?,
         materialization_receipt: decode_hex(&fixture.values, "materialization_receipt")?,
         wal_cleanup_receipt: decode_hex(&fixture.values, "wal_cleanup_receipt")?,
         task_failures: vec![
@@ -181,7 +180,6 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             "prepared_commit".into(),
             hex::encode(table_key.record(TableRecordType::PreparedCommit)),
         ),
-        ("index_delta".into(), hex::encode(table_key.index_delta(10))),
         (
             "materialization_receipt".into(),
             hex::encode(table_key.materialization_receipt(attempt_id)),
@@ -290,6 +288,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         reconciled_revision: 7,
         reconciled_snapshot_id: Some(987_654_321),
         index_rebase_seq: 1,
+        last_index_delta: Some(AcceptedIndexDelta::Materialize(IndexDelta {
+            id: delta_id,
+            range,
+        })),
         lifecycle: LifecycleState::Active {
             ingestion: IngestionState::Normal {
                 materialization: Some(ScheduledTask::Running {
@@ -306,6 +308,11 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         },
     };
     let table_state_rebasing = TableState {
+        last_index_delta: Some(AcceptedIndexDelta::Rebase(IndexRebaseDelta {
+            id: delta_id,
+            seq: 1,
+            applied_through: 25,
+        })),
         lifecycle: LifecycleState::Active {
             ingestion: IngestionState::Rebasing {
                 rebase_id: delta_id,
@@ -320,6 +327,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         ..table_state.clone()
     };
     let table_state_halted = TableState {
+        last_index_delta: None,
         lifecycle: LifecycleState::Halted {
             suspended: SuspendedWork::Reconciliation {
                 plan,
@@ -330,6 +338,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         ..table_state.clone()
     };
     let table_state_deleting = TableState {
+        last_index_delta: None,
         lifecycle: LifecycleState::Deleting {
             task: ScheduledTask::Waiting {
                 eligible_at: timestamp,
@@ -533,13 +542,6 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
                 metadata: deletion_vector,
                 added_revision: 7,
                 removed_revision: None,
-            })?,
-        ),
-        (
-            "index_delta".into(),
-            encode_hex(&IndexDelta {
-                id: delta_id,
-                range,
             })?,
         ),
         (

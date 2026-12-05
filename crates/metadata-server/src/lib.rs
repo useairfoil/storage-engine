@@ -35,7 +35,10 @@ pub fn router(metadata: Metadata, clock: Arc<dyn SystemClock>) -> Router {
             "/catalogs/{id}/tables/{namespace}/{table}",
             get(table::resolve),
         )
-        .route("/catalogs/{id}/by-uuid/{table_uuid}/wal", post(wal::action))
+        .route(
+            "/catalogs/{id}/by-uuid/{table_uuid}/wal",
+            get(wal::read_after).post(wal::append),
+        )
         .route(
             "/catalogs/{id}/by-uuid/{table_uuid}",
             patch(table::update).delete(table::delete),
@@ -52,7 +55,10 @@ pub fn router(metadata: Metadata, clock: Arc<dyn SystemClock>) -> Router {
             "/catalogs/{id}/by-uuid/{table_uuid}/status",
             get(table::status),
         )
-        .route("/tasks", post(tasks::action))
+        .route("/tasks/claim", post(tasks::claim))
+        .route("/tasks/heartbeat", post(tasks::heartbeat))
+        .route("/tasks/complete", post(tasks::complete))
+        .route("/tasks/fail", post(tasks::fail))
         .with_state(metadata)
         .layer(Extension(TaskPolling {
             notify: Arc::new(Notify::new()),

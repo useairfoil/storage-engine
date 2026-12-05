@@ -1,6 +1,6 @@
 use futures::TryStreamExt;
 use object_store::{ObjectStoreExt, path::Path};
-use se_metadata_client::{Heartbeat, TaskToken};
+use se_metadata_client::{Heartbeat, TaskCompletion, TaskToken};
 use tracing::instrument;
 
 use crate::{Error, Result, Worker};
@@ -28,7 +28,7 @@ impl Worker {
         heartbeat.beat().await.map_err(Error::Heartbeat)?;
 
         self.metadata
-            .complete_delete_table(token)
+            .complete_task(token, TaskCompletion::DeleteTable)
             .await
             .map_err(Into::into)
     }

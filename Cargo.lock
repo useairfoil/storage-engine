@@ -5153,8 +5153,6 @@ dependencies = [
  "se-metadata",
  "se-metadata-client",
  "se-secret-store",
- "se-wal",
- "serde",
  "serde_json",
  "slatedb 0.16.0",
  "thiserror 2.0.20",

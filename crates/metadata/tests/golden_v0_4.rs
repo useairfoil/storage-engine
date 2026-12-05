@@ -12,11 +12,6 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
     catalog_secret_id: 014D2PF2DBSQQZXQ5TK1V58CGG
     format_version:
       version: 2
-    index_delta:
-      id: 00000000-0000-0000-0000-000000000006
-      range:
-        end: 25
-        start: 10
     materialization_receipt:
       completed_at: "2023-11-14T22:13:20.123456789Z"
       result:
@@ -99,6 +94,12 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       checkpoint_interval_sec: 15
       desired_revision: 8
       index_rebase_seq: 1
+      last_index_delta:
+        materialize:
+          id: 00000000-0000-0000-0000-000000000006
+          range:
+            end: 25
+            start: 10
       lifecycle:
         ingestion:
           materialization:
@@ -188,6 +189,11 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       checkpoint_interval_sec: 15
       desired_revision: 8
       index_rebase_seq: 1
+      last_index_delta:
+        rebase:
+          applied_through: 25
+          id: 00000000-0000-0000-0000-000000000006
+          seq: 1
       lifecycle:
         ingestion:
           mode: rebasing
