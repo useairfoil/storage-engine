@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use object_store::path::Path;
 use se_iceberg::schema::{SchemaExt, TableMode};
-use se_materialization::TableIndex;
-use se_metadata_client::{Heartbeat, IndexDelta, TaskToken, WalClient, WalRange};
+use se_metadata_client::{
+    AcceptedIndexDelta, Heartbeat, IndexDelta, TaskCompletion, TaskToken, WalClient, WalRange,
+};
 use tracing::{Instrument, info_span, instrument};
 
 use crate::{Error, Result, Worker};
@@ -16,6 +16,7 @@ impl Worker {
         range: WalRange,
         schema_id: i32,
         epoch: u64,
+        last_index_delta: Option<AcceptedIndexDelta>,
         heartbeat: Heartbeat,
     ) -> Result<()> {
         let table = self.load_table(&token).await?;
@@ -33,25 +34,15 @@ impl Worker {
             .ok_or(se_materialization::Error::SchemaMissing(schema_id))?;
 
         let (result, index) = if schema.table_mode() == TableMode::Upsert {
-            let path = Path::from("catalogs")
-                .join(token.catalog_id.to_string())
-                .join("tables")
-                .join(token.table_uuid.to_string())
-                .join("pk-index");
-            let index =
-                TableIndex::open(path, self.object_store.clone(), epoch, self.clock.clone())
-                    .await?;
+            let index = self.open_index(&token, epoch).await?;
             let result = async {
-                let applied = index.applied_through().await?;
-                let input = self
-                    .metadata
-                    .materialization_input(token.clone(), applied)
-                    .await?;
-
-                index
-                    .catch_up(&input.deltas, &heartbeat)
-                    .instrument(info_span!("materialize.index_catch_up"))
-                    .await?;
+                if let Some(delta) = &last_index_delta {
+                    index
+                        .recover(delta)
+                        .instrument(info_span!("materialize.index_recover"))
+                        .await?;
+                    heartbeat.beat().await.map_err(Error::Heartbeat)?;
+                }
 
                 Ok::<_, Error>(
                     se_materialization::upsert::run(
@@ -76,51 +67,44 @@ impl Worker {
             match result {
                 Ok(result) => (result, Some(index)),
                 Err(error) => {
-                    index.close().await?;
+                    let _ = index.close().await;
                     return Err(error);
                 }
             }
         } else {
-            (
-                se_materialization::append::run(
-                    &table,
-                    wal,
-                    self.object_store.clone(),
-                    range,
-                    schema_id,
-                    heartbeat,
-                )
-                .instrument(info_span!(
-                    "materialize.materialization",
-                    table.mode = "append",
-                ))
-                .await?,
-                None,
+            let result = se_materialization::append::run(
+                &table,
+                wal,
+                self.object_store.clone(),
+                range,
+                schema_id,
+                heartbeat,
             )
+            .instrument(info_span!(
+                "materialize.materialization",
+                table.mode = "append",
+            ))
+            .await?;
+
+            (result, None)
         };
 
         let delta = result.index_delta.map(|id| IndexDelta {
             id,
             range: result.range,
         });
-        let completion = self.metadata.complete_materialization(token, result).await;
+        let completion = self
+            .metadata
+            .complete_task(token.clone(), TaskCompletion::Materialize(result))
+            .await;
 
         if let Some(index) = index {
-            // A timeout is not a rejection: recover from metadata on the next assignment.
-            let applied = if completion.is_ok() {
-                if let Some(delta) = delta {
-                    index.apply(&delta).await
-                } else {
-                    Ok(())
-                }
-            } else {
-                Ok(())
+            let applied = match (&completion, delta) {
+                (Ok(()), Some(delta)) => index.apply(&delta).await,
+                _ => Ok(()),
             };
-            let closed = index.close().await;
-            if let Err(error) = applied.and(closed) {
-                // Local maintenance must not turn an accepted completion into a failed task.
-                tracing::warn!(error = %error, message = "index maintenance failed; recovering on next assignment");
-            }
+            self.release_index(&token, index, completion.is_ok(), applied)
+                .await;
         }
 
         completion.map_err(Into::into)

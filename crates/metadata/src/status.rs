@@ -5,9 +5,10 @@ use slatedb::DbSnapshot;
 use uuid::Uuid;
 
 use crate::{
-    BatchMetadata, CatalogId, Error, Metadata, Result, Scheduled, TableWork, TaskFailureCode,
+    BatchMetadata, CatalogId, Error, IngestionState, LifecycleState, Metadata, ReconciliationState,
+    Result, ScheduledTask, SuspendedWork, TableState, TaskFailureCode,
     encoding::{TableKey, TableRecordType, WalStateValue, decode},
-    tasks::{PersistedTaskFailure, TaskKind},
+    state::{PersistedTaskFailure, TaskKind},
 };
 
 const TRANSIENT_FAILURE_THRESHOLD: u32 = 5;
@@ -119,9 +120,9 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let work: TableWork = decode(
+        let state: TableState = decode(
             &snapshot
-                .get(table.record(TableRecordType::TableWork))
+                .get(table.record(TableRecordType::TableState))
                 .await?
                 .ok_or(Error::TableNotResolved(table_uuid))?,
         )?;
@@ -132,85 +133,122 @@ impl Metadata {
             .transpose()?
             .unwrap_or_default();
 
-        let mut wal = TableWalStatus {
-            accepted_next_sequence: wal_state.next_sequence,
-            materialized_next_sequence: work.materialized_next,
-            pending_batches: 0,
-            pending_bytes: 0,
-            oldest_pending_at: None,
+        let oldest_pending_at = if wal_state.pending_batches > 0 {
+            snapshot
+                .get(table.wal_batch(state.materialized_next))
+                .await?
+                .map(|bytes| Ok::<_, Error>(decode::<BatchMetadata>(&bytes)?.timestamp))
+                .transpose()?
+        } else {
+            None
         };
-        let scan = table.wal_batches(work.materialized_next..);
-        let mut batches = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let wal = TableWalStatus {
+            accepted_next_sequence: wal_state.next_sequence,
+            materialized_next_sequence: state.materialized_next,
+            pending_batches: wal_state.pending_batches,
+            pending_bytes: wal_state.pending_bytes,
+            oldest_pending_at,
+        };
 
-        while let Some(batch) = batches.next().await? {
-            let batch: BatchMetadata = decode(&batch.value)?;
-            wal.pending_batches += 1;
-            wal.pending_bytes += batch.wal_size_bytes;
-            wal.oldest_pending_at = Some(
-                wal.oldest_pending_at
-                    .map_or(batch.timestamp, |oldest| oldest.min(batch.timestamp)),
-            );
-        }
-
-        let mut wal_gc_pending_batches = 0;
-        let mut wal_gc_pending_bytes = 0;
-        let mut wal_gc_oldest_pending_at: Option<DateTime<Utc>> = None;
-        let scan = table.scan(TableRecordType::WalDeletion);
-        let mut deletions = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-
-        while let Some(entry) = deletions.next().await? {
-            let deletion: crate::WalDeletion = decode(&entry.value)?;
-            wal_gc_pending_batches += 1;
-            wal_gc_pending_bytes += deletion.metadata.wal_size_bytes;
-            wal_gc_oldest_pending_at = Some(
-                wal_gc_oldest_pending_at
-                    .map_or(deletion.queued_at, |oldest| oldest.min(deletion.queued_at)),
-            );
-        }
+        let wal_gc_pending_batches = wal_state.pending_deletion_batches;
+        let wal_gc_pending_bytes = wal_state.pending_deletion_bytes;
+        let wal_gc_oldest_pending_at = if wal_gc_pending_batches > 0 {
+            let scan = table.scan(TableRecordType::WalDeletion);
+            let mut deletions = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+            deletions
+                .next()
+                .await?
+                .map(|entry| Ok::<_, Error>(decode::<crate::WalDeletion>(&entry.value)?.queued_at))
+                .transpose()?
+        } else {
+            None
+        };
 
         let materialization_failure =
             read_task_failure(&snapshot, &table, TaskKind::Materialize).await?;
         let reconciliation_failure =
             read_task_failure(&snapshot, &table, TaskKind::Reconcile).await?;
-        let materialization_halted = work.halted
-            && (work.materialized_next < wal_state.next_sequence
-                || materialization_failure.is_some());
-        let reconciliation_halted = work.halted
-            && (work.desired_revision > work.reconciled_revision
-                || reconciliation_failure.is_some());
+        let wal_gc_failure =
+            read_task_failure(&snapshot, &table, TaskKind::GarbageCollectWal).await?;
+        let deletion_failure = read_task_failure(&snapshot, &table, TaskKind::DeleteTable).await?;
 
-        let materialization = TableTaskStatus::new(
-            work.materialization.as_ref(),
-            materialization_failure,
-            materialization_halted,
-            now,
-        );
-        let reconciliation = TableTaskStatus::new(
-            work.reconciliation.as_ref(),
-            reconciliation_failure,
-            reconciliation_halted,
-            now,
-        );
-        let wal_gc_task = TableTaskStatus::new(
-            work.wal_cleanup.as_ref(),
-            read_task_failure(&snapshot, &table, TaskKind::GarbageCollectWal).await?,
-            false,
-            now,
-        );
-        let deletion = TableTaskStatus::new(
-            work.deletion.as_ref(),
-            read_task_failure(&snapshot, &table, TaskKind::DeleteTable).await?,
-            false,
-            now,
-        );
+        let (lifecycle, materialization, reconciliation, wal_gc_task, deletion) = match &state
+            .lifecycle
+        {
+            LifecycleState::Active {
+                ingestion,
+                wal_cleanup,
+            } => {
+                let (materialization, reconciliation) = match ingestion {
+                    IngestionState::Normal {
+                        materialization,
+                        reconciliation,
+                    } => (
+                        TableTaskStatus::from_task(
+                            materialization.as_ref(),
+                            materialization_failure,
+                            false,
+                            now,
+                        ),
+                        TableTaskStatus::from_reconciliation(
+                            reconciliation,
+                            reconciliation_failure,
+                            now,
+                        ),
+                    ),
+                    IngestionState::Rebasing { task, .. } => (
+                        TableTaskStatus::from_task(Some(task), materialization_failure, false, now),
+                        TableTaskStatus::from_task(None, reconciliation_failure, false, now),
+                    ),
+                };
 
-        let lifecycle = if work.deletion.is_some() {
-            TableLifecycle::Deleting
-        } else if work.halted {
-            TableLifecycle::Halted
-        } else {
-            TableLifecycle::Active
+                (
+                    TableLifecycle::Active,
+                    materialization,
+                    reconciliation,
+                    TableTaskStatus::from_task(wal_cleanup.as_ref(), wal_gc_failure, false, now),
+                    TableTaskStatus::from_task(None, deletion_failure, false, now),
+                )
+            }
+            LifecycleState::Halted {
+                suspended,
+                wal_cleanup,
+            } => {
+                let materialization_halted = matches!(suspended, SuspendedWork::Rebase { .. })
+                    || state.materialized_next < wal_state.next_sequence
+                    || materialization_failure.is_some();
+                let reconciliation_halted =
+                    matches!(suspended, SuspendedWork::Reconciliation { .. })
+                        || state.desired_revision > state.reconciled_revision
+                        || reconciliation_failure.is_some();
+
+                (
+                    TableLifecycle::Halted,
+                    TableTaskStatus::from_task(
+                        None,
+                        materialization_failure,
+                        materialization_halted,
+                        now,
+                    ),
+                    TableTaskStatus::from_task(
+                        None,
+                        reconciliation_failure,
+                        reconciliation_halted,
+                        now,
+                    ),
+                    TableTaskStatus::from_task(wal_cleanup.as_ref(), wal_gc_failure, false, now),
+                    TableTaskStatus::from_task(None, deletion_failure, false, now),
+                )
+            }
+            LifecycleState::Deleting { task } => (
+                TableLifecycle::Deleting,
+                TableTaskStatus::from_task(None, materialization_failure, false, now),
+                TableTaskStatus::from_task(None, reconciliation_failure, false, now),
+                TableTaskStatus::from_task(None, wal_gc_failure, false, now),
+                TableTaskStatus::from_task(Some(task), deletion_failure, false, now),
+            ),
         };
+
         let health = match lifecycle {
             TableLifecycle::Deleting => task_health(&deletion),
             TableLifecycle::Halted => TableHealth::Failing,
@@ -223,17 +261,17 @@ impl Metadata {
 
         Ok(TableStatus {
             table_uuid,
-            table_ident: work.table_ident,
-            checkpoint_interval_sec: work.checkpoint_interval_sec,
+            table_ident: state.table_ident,
+            checkpoint_interval_sec: state.checkpoint_interval_sec,
             observed_at: now,
             lifecycle,
             health,
             ingestion: TableIngestionStatus {
                 wal,
                 iceberg: TableIcebergStatus {
-                    desired_revision: work.desired_revision,
-                    reconciled_revision: work.reconciled_revision,
-                    reconciled_snapshot_id: work.reconciled_snapshot_id,
+                    desired_revision: state.desired_revision,
+                    reconciled_revision: state.reconciled_revision,
+                    reconciled_snapshot_id: state.reconciled_snapshot_id,
                 },
                 materialization,
                 reconciliation,
@@ -252,8 +290,25 @@ impl Metadata {
 }
 
 impl TableTaskStatus {
-    fn new(
-        scheduled: Option<&Scheduled>,
+    fn from_reconciliation(
+        reconciliation: &ReconciliationState,
+        persisted_failure: Option<PersistedTaskFailure>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        match reconciliation {
+            ReconciliationState::Idle => Self::from_task(None, persisted_failure, false, now),
+            ReconciliationState::Waiting { eligible_at } => {
+                Self::from_waiting(*eligible_at, persisted_failure, now)
+            }
+            ReconciliationState::Planned { task, .. }
+            | ReconciliationState::Prepared { task, .. } => {
+                Self::from_task(Some(task), persisted_failure, false, now)
+            }
+        }
+    }
+
+    fn from_task(
+        scheduled: Option<&ScheduledTask>,
         persisted_failure: Option<PersistedTaskFailure>,
         halted: bool,
         now: DateTime<Utc>,
@@ -271,33 +326,44 @@ impl TableTaskStatus {
             };
         };
 
-        if let Some(assignment) = &scheduled.assignment {
-            if assignment.expires_at > now {
-                return Self {
-                    state: TableTaskState::Running,
-                    eligible_at: None,
-                    lease_expires_at: Some(assignment.expires_at),
-                    failure: persisted_failure.map(TableTaskFailure::from),
-                };
+        match scheduled {
+            ScheduledTask::Waiting { eligible_at } => {
+                Self::from_waiting(*eligible_at, persisted_failure, now)
             }
+            ScheduledTask::Running { assignment } => {
+                if assignment.expires_at > now {
+                    return Self {
+                        state: TableTaskState::Running,
+                        eligible_at: None,
+                        lease_expires_at: Some(assignment.expires_at),
+                        failure: persisted_failure.map(TableTaskFailure::from),
+                    };
+                }
 
-            let consecutive_failures = persisted_failure
-                .map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
+                let consecutive_failures = persisted_failure
+                    .map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
 
-            return Self {
-                state: TableTaskState::Queued,
-                eligible_at: Some(scheduled.eligible_at),
-                lease_expires_at: None,
-                failure: Some(TableTaskFailure::from(PersistedTaskFailure {
-                    code: TaskFailureCode::LeaseExpired,
-                    failed_at: assignment.expires_at,
-                    consecutive_failures,
-                })),
-            };
+                Self {
+                    state: TableTaskState::Queued,
+                    eligible_at: Some(assignment.expires_at),
+                    lease_expires_at: None,
+                    failure: Some(TableTaskFailure::from(PersistedTaskFailure {
+                        code: TaskFailureCode::LeaseExpired,
+                        failed_at: assignment.expires_at,
+                        consecutive_failures,
+                    })),
+                }
+            }
         }
+    }
 
+    fn from_waiting(
+        eligible_at: DateTime<Utc>,
+        persisted_failure: Option<PersistedTaskFailure>,
+        now: DateTime<Utc>,
+    ) -> Self {
         let failure = persisted_failure.map(TableTaskFailure::from);
-        let state = if scheduled.eligible_at > now {
+        let state = if eligible_at > now {
             if failure.is_some() {
                 TableTaskState::Retrying
             } else {
@@ -309,7 +375,7 @@ impl TableTaskStatus {
 
         Self {
             state,
-            eligible_at: Some(scheduled.eligible_at),
+            eligible_at: Some(eligible_at),
             lease_expires_at: None,
             failure,
         }

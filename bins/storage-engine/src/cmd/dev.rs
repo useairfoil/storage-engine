@@ -9,7 +9,7 @@ use se_flight_server::FlightService;
 use se_iceberg::storage::ObjectStoreStorageFactory;
 use se_metadata::Metadata;
 use se_metadata_client::{HttpMetadataClient, MetadataClient};
-use se_worker::Worker;
+use se_worker::{DEFAULT_INDEX_CACHE_SIZE, Worker, WorkerOptions};
 use tokio_util::sync::CancellationToken;
 use tonic::service::Routes;
 use tracing::info;
@@ -31,6 +31,14 @@ pub struct DevArgs {
 
     #[command(flatten)]
     secret_store: SecretStoreArgs,
+
+    /// Maximum number of warm primary-key table indexes cached on the worker (0 disables caching).
+    #[arg(
+        long = "worker.index-cache-size",
+        env = "SE_WORKER_INDEX_CACHE_SIZE",
+        default_value_t = DEFAULT_INDEX_CACHE_SIZE
+    )]
+    index_cache_size: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -111,6 +119,9 @@ impl DevArgs {
             client.clone(),
             object_store.clone(),
             Arc::new(ObjectStoreStorageFactory),
+            WorkerOptions {
+                index_cache_size: self.index_cache_size,
+            },
             clock.clone(),
         );
         let service = FlightService::new(

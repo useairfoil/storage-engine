@@ -24,7 +24,7 @@ pub use ingestion::IngestionOptions;
 use object_store::ObjectStore;
 use se_common::{clock::SystemClock, rand::SeRand};
 use se_ingestion::Ingestor;
-use se_metadata_client::{CatalogConfig, CatalogId, MetadataClient};
+use se_metadata_client::{CatalogCache, CatalogCacheError, CatalogId, MetadataClient};
 use serde::Deserialize;
 use tokio_stream::StreamExt;
 use tokio_util::sync::CancellationToken;
@@ -37,8 +37,7 @@ const SQL_CATALOG: &str = "default";
 
 #[derive(Clone)]
 pub struct FlightService {
-    metadata: Arc<dyn MetadataClient>,
-    storage_factory: Arc<dyn StorageFactory>,
+    catalogs: CatalogCache,
     ingestor: Ingestor,
     ct: CancellationToken,
     options: IngestionOptions,
@@ -80,11 +79,11 @@ impl FlightService {
         ct: CancellationToken,
     ) -> Self {
         let options = IngestionOptions::default();
-        let ingestor = Ingestor::new(metadata.clone(), object_store, rng, clock);
+        let catalogs = CatalogCache::new(metadata.clone(), storage_factory, clock.clone());
+        let ingestor = Ingestor::new(metadata, object_store, rng, clock);
 
         Self {
-            metadata,
-            storage_factory,
+            catalogs,
             ingestor,
             ct,
             options,
@@ -110,10 +109,10 @@ impl FlightService {
         Ok(Response::new(Box::pin(TracedStream::new(output))))
     }
 
-    async fn get_catalog<T>(
+    async fn open_catalog<T>(
         &self,
         request: &Request<T>,
-    ) -> Result<(CatalogId, CatalogConfig), Status> {
+    ) -> Result<(CatalogId, Arc<dyn Catalog>, bool), Status> {
         let metadata = request
             .metadata()
             .get("query-metadata")
@@ -125,14 +124,29 @@ impl FlightService {
 
         Span::current().record("catalog.id", tracing::field::display(&id));
 
-        let config = self
-            .metadata
-            .get_catalog(&id)
+        let (catalog, from_cache) = self
+            .catalogs
+            .get_with_status(&id)
             .await
-            .map_err(|_| Status::internal("failed to load catalog"))?
+            .map_err(catalog_cache_status)?
             .ok_or_else(|| Status::not_found("catalog not found"))?;
 
-        Ok((id, config))
+        Ok((id, catalog, from_cache))
+    }
+
+    async fn refresh_catalog_on_error(
+        &self,
+        id: &CatalogId,
+        failed: &Arc<dyn Catalog>,
+    ) -> Result<Option<Arc<dyn Catalog>>, Status> {
+        let (refreshed, config_changed) = self
+            .catalogs
+            .refresh_after_error(id, failed)
+            .await
+            .map_err(catalog_cache_status)?
+            .ok_or_else(|| Status::not_found("catalog not found"))?;
+
+        Ok(config_changed.then_some(refreshed))
     }
 }
 
@@ -146,11 +160,12 @@ impl FlightSqlService for FlightService {
         command: CommandStatementQuery,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        let (id, config) = self.get_catalog(&request).await?;
+        let (id, catalog, from_cache) = self.open_catalog(&request).await?;
         query::flight_info(
             id,
-            config,
-            self.storage_factory.clone(),
+            catalog,
+            from_cache,
+            &self.catalogs,
             command,
             request.into_inner(),
             &self.ct,
@@ -164,8 +179,8 @@ impl FlightSqlService for FlightService {
         ticket: TicketStatementQuery,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as ArrowFlightService>::DoGetStream>, Status> {
-        let (id, config) = self.get_catalog(&request).await?;
-        query::do_get(id, config, self.storage_factory.clone(), ticket, &self.ct).await
+        let (id, catalog, from_cache) = self.open_catalog(&request).await?;
+        query::do_get(id, catalog, from_cache, &self.catalogs, ticket, &self.ct).await
     }
 
     #[instrument(skip_all, fields(catalog.id), err)]
@@ -174,7 +189,7 @@ impl FlightSqlService for FlightService {
         query: CommandGetCatalogs,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.get_catalog(&request).await?;
+        self.open_catalog(&request).await?;
         flight_info(request.into_inner(), &query.into_builder().schema())
     }
 
@@ -184,7 +199,7 @@ impl FlightSqlService for FlightService {
         query: CommandGetDbSchemas,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.get_catalog(&request).await?;
+        self.open_catalog(&request).await?;
         flight_info(request.into_inner(), &query.into_builder().schema())
     }
 
@@ -194,7 +209,7 @@ impl FlightSqlService for FlightService {
         query: CommandGetTables,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.get_catalog(&request).await?;
+        self.open_catalog(&request).await?;
         flight_info(request.into_inner(), &query.into_builder().schema())
     }
 
@@ -204,7 +219,7 @@ impl FlightSqlService for FlightService {
         query: CommandGetTableTypes,
         request: Request<FlightDescriptor>,
     ) -> Result<Response<FlightInfo>, Status> {
-        self.get_catalog(&request).await?;
+        self.open_catalog(&request).await?;
         flight_info(request.into_inner(), &query.into_builder().schema())
     }
 
@@ -214,7 +229,7 @@ impl FlightSqlService for FlightService {
         query: CommandGetCatalogs,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as ArrowFlightService>::DoGetStream>, Status> {
-        self.get_catalog(&request).await?;
+        self.open_catalog(&request).await?;
         let mut builder = query.into_builder();
         builder.append(SQL_CATALOG);
         batch_response(builder.build().map_err(metadata_status)?)
@@ -226,17 +241,20 @@ impl FlightSqlService for FlightService {
         query: CommandGetDbSchemas,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as ArrowFlightService>::DoGetStream>, Status> {
-        let (id, config) = self.get_catalog(&request).await?;
-        let catalog = config
-            .to_catalog(&id, self.storage_factory.clone())
-            .await
-            .map_err(|_| Status::internal("failed to connect to catalog"))?;
+        let (id, catalog, from_cache) = self.open_catalog(&request).await?;
+        let namespaces = match get_all_namespaces(catalog.as_ref()).await {
+            Ok(namespaces) => namespaces,
+            Err(error) if from_cache => match self.refresh_catalog_on_error(&id, &catalog).await? {
+                Some(refreshed) => get_all_namespaces(refreshed.as_ref())
+                    .await
+                    .map_err(iceberg_status)?,
+                None => return Err(iceberg_status(error)),
+            },
+            Err(error) => return Err(iceberg_status(error)),
+        };
 
         let mut builder = query.into_builder();
-        for namespace in get_all_namespaces(catalog.as_ref())
-            .await
-            .map_err(iceberg_status)?
-        {
+        for namespace in namespaces {
             builder.append(SQL_CATALOG, namespace.join("."));
         }
 
@@ -249,17 +267,24 @@ impl FlightSqlService for FlightService {
         query: CommandGetTables,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as ArrowFlightService>::DoGetStream>, Status> {
-        let (id, config) = self.get_catalog(&request).await?;
-        let catalog = config
-            .to_catalog(&id, self.storage_factory.clone())
-            .await
-            .map_err(|_| Status::internal("failed to connect to catalog"))?;
+        let (id, mut catalog, from_cache) = self.open_catalog(&request).await?;
+        let namespaces = match get_all_namespaces(catalog.as_ref()).await {
+            Ok(namespaces) => namespaces,
+            Err(error) if from_cache => match self.refresh_catalog_on_error(&id, &catalog).await? {
+                Some(refreshed) => {
+                    let namespaces = get_all_namespaces(refreshed.as_ref())
+                        .await
+                        .map_err(iceberg_status)?;
+                    catalog = refreshed;
+                    namespaces
+                }
+                None => return Err(iceberg_status(error)),
+            },
+            Err(error) => return Err(iceberg_status(error)),
+        };
 
         let mut builder = query.into_builder();
-        for namespace in get_all_namespaces(catalog.as_ref())
-            .await
-            .map_err(iceberg_status)?
-        {
+        for namespace in namespaces {
             for ident in catalog
                 .list_tables(&namespace)
                 .await
@@ -294,7 +319,7 @@ impl FlightSqlService for FlightService {
         query: CommandGetTableTypes,
         request: Request<Ticket>,
     ) -> Result<Response<<Self as ArrowFlightService>::DoGetStream>, Status> {
-        self.get_catalog(&request).await?;
+        self.open_catalog(&request).await?;
         let mut builder = query.into_builder();
         builder.append("TABLE");
         batch_response(builder.build().map_err(metadata_status)?)
@@ -349,6 +374,13 @@ async fn get_all_namespaces(catalog: &dyn Catalog) -> iceberg::Result<Vec<Namesp
         result.push(namespace);
     }
     Ok(result)
+}
+
+fn catalog_cache_status(error: CatalogCacheError) -> Status {
+    match error {
+        CatalogCacheError::Metadata(_) => Status::internal("failed to load catalog"),
+        CatalogCacheError::Iceberg(_) => Status::internal("failed to connect to catalog"),
+    }
 }
 
 fn iceberg_status(_error: iceberg::Error) -> Status {

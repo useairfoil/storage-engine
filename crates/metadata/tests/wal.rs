@@ -3,7 +3,7 @@ mod common;
 use chrono::DateTime;
 use common::TestEnvironment;
 use iceberg::TableIdent;
-use se_metadata::{CatalogId, Task};
+use se_metadata::{CatalogId, ClaimedTask, TaskCompletion};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -512,7 +512,7 @@ async fn wal_cleanup_drains_materialized_batches_reschedules_and_is_idempotent()
         .claim_task(reconciler)
         .await?
         .ok_or("missing reconciliation")?;
-    assert!(matches!(reconcile.task, Task::Reconcile { .. }));
+    assert!(matches!(reconcile.task, ClaimedTask::Reconcile(_)));
 
     // Hold the second materialization on the materializer worker so only cleanup can be claimed.
     clock.set(31_000);
@@ -520,7 +520,7 @@ async fn wal_cleanup_drains_materialized_batches_reschedules_and_is_idempotent()
         .claim_task(materializer)
         .await?
         .ok_or("missing second materialization")?;
-    assert!(matches!(second_mat.task, Task::Materialize { .. }));
+    assert!(matches!(second_mat.task, ClaimedTask::Materialize { .. }));
 
     // Keep active leases alive across the 60s WAL cleanup delay.
     clock.set(50_000);
@@ -567,14 +567,21 @@ async fn wal_cleanup_drains_materialized_batches_reschedules_and_is_idempotent()
     // Queue another WAL deletion while the first cleanup is still in flight.
     common::complete_empty_materialization(&metadata, &second_mat).await?;
 
-    metadata.complete_wal_cleanup(&first_cleanup.token).await?;
+    metadata
+        .complete_task(&first_cleanup.token, TaskCompletion::GarbageCollectWal)
+        .await?;
 
     // Retrying with the exact token is idempotent; a mismatched worker token is rejected.
-    metadata.complete_wal_cleanup(&first_cleanup.token).await?;
+    metadata
+        .complete_task(&first_cleanup.token, TaskCompletion::GarbageCollectWal)
+        .await?;
     let mut forged = first_cleanup.token.clone();
     forged.worker_id = Uuid::from_u128(99);
     insta::assert_compact_debug_snapshot!(
-        metadata.complete_wal_cleanup(&forged).await.err(),
+        metadata
+            .complete_task(&forged, TaskCompletion::GarbageCollectWal)
+            .await
+            .err(),
         @"Some(InvalidTaskResult)"
     );
 
@@ -600,7 +607,9 @@ async fn wal_cleanup_drains_materialized_batches_reschedules_and_is_idempotent()
     }
     "#);
 
-    metadata.complete_wal_cleanup(&second_cleanup.token).await?;
+    metadata
+        .complete_task(&second_cleanup.token, TaskCompletion::GarbageCollectWal)
+        .await?;
     insta::assert_debug_snapshot!(
         metadata.debug_table(&catalog, table).await?.wal_deletions,
         @"[]"
@@ -643,7 +652,10 @@ async fn wal_cleanup_fences_expired_and_wrong_kind_tokens() -> Result<(), Box<dy
         .await?
         .ok_or("missing materialization")?;
     insta::assert_compact_debug_snapshot!(
-        metadata.complete_wal_cleanup(&mat.token).await.err(),
+        metadata
+            .complete_task(&mat.token, TaskCompletion::GarbageCollectWal)
+            .await
+            .err(),
         @"Some(InvalidTaskResult)"
     );
     common::complete_empty_materialization(&metadata, &mat).await?;
@@ -669,7 +681,10 @@ async fn wal_cleanup_fences_expired_and_wrong_kind_tokens() -> Result<(), Box<dy
 
     clock.set(106_000);
     insta::assert_compact_debug_snapshot!(
-        metadata.complete_wal_cleanup(&expired_cleanup.token).await.err(),
+        metadata
+            .complete_task(&expired_cleanup.token, TaskCompletion::GarbageCollectWal)
+            .await
+            .err(),
         @"Some(TaskFenced)"
     );
 
@@ -679,7 +694,9 @@ async fn wal_cleanup_fences_expired_and_wrong_kind_tokens() -> Result<(), Box<dy
         .await?
         .ok_or("missing recovered wal cleanup")?;
     assert_ne!(recovered.token.attempt_id, expired_cleanup.token.attempt_id);
-    metadata.complete_wal_cleanup(&recovered.token).await?;
+    metadata
+        .complete_task(&recovered.token, TaskCompletion::GarbageCollectWal)
+        .await?;
 
     insta::assert_debug_snapshot!(
         metadata.debug_table(&catalog, table).await?.wal_deletions,

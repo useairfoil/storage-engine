@@ -3,27 +3,43 @@
 mod delete_table;
 mod garbage_collect_wal;
 mod materialize;
+mod rebase_index;
 mod reconcile;
-pub mod reconciliation;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use iceberg::{io::StorageFactory, table::Table};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
-use se_metadata_client::{MetadataClient, Task, TaskAssignment, TaskFailureCode, TaskToken};
+use se_materialization::TableIndex;
+use se_metadata_client::{
+    CatalogCache, CatalogCacheError, CatalogId, ClaimedTask, MetadataClient, TaskClaim,
+    TaskFailureCode, TaskToken,
+};
 use tokio_util::sync::CancellationToken;
-use tracing::{Span, info, instrument};
+use tracing::{Span, info, instrument, warn};
 use uuid::Uuid;
 
+pub const DEFAULT_INDEX_CACHE_SIZE: usize = 64;
+
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerOptions {
+    pub index_cache_size: usize,
+}
 
 pub struct Worker {
     worker_id: Uuid,
     metadata: Arc<dyn MetadataClient>,
+    catalogs: CatalogCache,
     clock: Arc<dyn SystemClock>,
     object_store: Arc<dyn ObjectStore>,
-    storage_factory: Arc<dyn StorageFactory>,
+    index_cache: Mutex<IndexCache<TableIndex>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -46,34 +62,58 @@ pub enum Error {
     #[error("materialization failed: {0}")]
     Materialization(#[from] se_materialization::Error),
 
+    #[error("reconciliation failed: {0}")]
+    Reconciliation(#[from] se_reconciliation::Error),
+
     #[error("progress heartbeat failed: {0}")]
     Heartbeat(se_metadata_client::Error),
-
-    #[error("invalid reconciliation input: {0}")]
-    InvalidReconciliation(String),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+struct IndexCache<V> {
+    capacity: usize,
+    entries: VecDeque<((CatalogId, Uuid), V)>,
+}
+
+impl Default for WorkerOptions {
+    fn default() -> Self {
+        Self {
+            index_cache_size: DEFAULT_INDEX_CACHE_SIZE,
+        }
+    }
+}
+
 impl Worker {
+    /// Creates a new worker bound to the given metadata client and storage backends.
     pub fn new(
         worker_id: Uuid,
         metadata: Arc<dyn MetadataClient>,
         object_store: Arc<dyn ObjectStore>,
         storage_factory: Arc<dyn StorageFactory>,
+        options: WorkerOptions,
         clock: Arc<dyn SystemClock>,
     ) -> Self {
+        let catalogs = CatalogCache::new(metadata.clone(), storage_factory, clock.clone());
+
         Self {
             worker_id,
             metadata,
+            catalogs,
             clock,
             object_store,
-            storage_factory,
+            index_cache: Mutex::new(IndexCache::new(options.index_cache_size)),
         }
     }
 
     /// Executes and supervises one task at a time, finishing the current task before cancellation.
     pub async fn run(self, ct: CancellationToken) -> Result<()> {
+        let outcome = self.run_loop(ct).await;
+        self.close_cached_indexes().await;
+        outcome
+    }
+
+    async fn run_loop(&self, ct: CancellationToken) -> Result<()> {
         loop {
             let Some(assignment) = ct
                 .run_until_cancelled(self.metadata.claim_task(self.worker_id))
@@ -83,14 +123,14 @@ impl Worker {
             };
 
             match assignment? {
-                Some(assignment) => {
-                    let timeout = assignment.timeout;
-                    let assignment = assignment.assignment;
-                    let token = assignment.token.clone();
-                    let task_kind = assignment.task.task_kind();
+                Some(claimed) => {
+                    let timeout = claimed.timeout;
+                    let claim = claimed.claim;
+                    let token = claim.token.clone();
+                    let task_kind = claim.task.task_kind();
                     info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task assigned");
 
-                    match self.run_task(assignment, timeout).await {
+                    match self.run_task(claim, timeout).await {
                         Ok(()) => {
                             info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task completed");
                         }
@@ -130,17 +170,17 @@ impl Worker {
         skip_all,
         fields(
             worker.id = %self.worker_id,
-            attempt.id = %assignment.token.attempt_id,
-            catalog.id = %assignment.token.catalog_id,
-            table.ident = %assignment.token.table_ident,
-            table.uuid = %assignment.token.table_uuid,
-            task.kind = assignment.task.task_kind(),
+            attempt.id = %claim.token.attempt_id,
+            catalog.id = %claim.token.catalog_id,
+            table.ident = %claim.token.table_ident,
+            table.uuid = %claim.token.table_uuid,
+            task.kind = claim.task.task_kind(),
             task.start_delay_ms,
         ),
         err
     )]
-    async fn run_task(&self, assignment: TaskAssignment, timeout: Duration) -> Result<()> {
-        if let Some(eligible_at) = assignment.eligible_at {
+    async fn run_task(&self, claim: TaskClaim, timeout: Duration) -> Result<()> {
+        if let Some(eligible_at) = claim.eligible_at {
             let delay = (self.clock.now() - eligible_at)
                 .to_std()
                 .unwrap_or_default();
@@ -149,37 +189,88 @@ impl Worker {
 
         let heartbeat =
             self.metadata
-                .heartbeat_task(assignment.token.clone(), timeout, self.clock.clone());
-        match assignment.task {
-            Task::Materialize {
+                .heartbeat_task(claim.token.clone(), timeout, self.clock.clone());
+        match claim.task {
+            ClaimedTask::Materialize {
                 range,
                 schema_id,
                 epoch,
+                last_index_delta,
             } => {
-                self.materialize(assignment.token, range, schema_id, epoch, heartbeat)
-                    .await
+                self.materialize(
+                    claim.token,
+                    range,
+                    schema_id,
+                    epoch,
+                    last_index_delta,
+                    heartbeat,
+                )
+                .await
             }
-            Task::Reconcile { plan } => self.reconcile(assignment.token, plan, heartbeat).await,
-            Task::DeleteTable => self.delete_table(assignment.token, heartbeat).await,
-            Task::GarbageCollectWal { batches } => {
-                self.garbage_collect_wal(assignment.token, batches, heartbeat)
+            ClaimedTask::RebaseIndex {
+                epoch,
+                applied_through,
+                last_index_delta,
+                rebase,
+            } => {
+                self.rebase_index(
+                    claim.token,
+                    epoch,
+                    applied_through,
+                    last_index_delta,
+                    rebase,
+                    heartbeat,
+                )
+                .await
+            }
+            ClaimedTask::Reconcile(input) => self.reconcile(claim.token, input, heartbeat).await,
+            ClaimedTask::DeleteTable => self.delete_table(claim.token, heartbeat).await,
+            ClaimedTask::GarbageCollectWal { batches } => {
+                self.garbage_collect_wal(claim.token, batches, heartbeat)
                     .await
             }
         }
     }
 
     async fn load_table(&self, token: &TaskToken) -> Result<Table> {
-        let config = self
-            .metadata
-            .get_catalog(&token.catalog_id)
-            .await?
+        let (catalog, from_cache) = self
+            .catalogs
+            .get_with_status(&token.catalog_id)
+            .await
+            .map_err(|error| match error {
+                CatalogCacheError::Metadata(error) => Error::Metadata(error),
+                CatalogCacheError::Iceberg(error) => Error::Iceberg(error),
+            })?
             .ok_or(Error::CatalogNotFound)?;
 
-        let catalog = config
-            .to_catalog(&token.catalog_id, self.storage_factory.clone())
-            .await?;
+        let table = match catalog.load_table(&token.table_ident).await {
+            Ok(table) => table,
+            Err(error)
+                if from_cache
+                    && !matches!(
+                        error.kind(),
+                        iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                    ) =>
+            {
+                let (refreshed, config_changed) = self
+                    .catalogs
+                    .refresh_after_error(&token.catalog_id, &catalog)
+                    .await
+                    .map_err(|refresh_error| match refresh_error {
+                        CatalogCacheError::Metadata(err) => Error::Metadata(err),
+                        CatalogCacheError::Iceberg(err) => Error::Iceberg(err),
+                    })?
+                    .ok_or(Error::CatalogNotFound)?;
 
-        let table = catalog.load_table(&token.table_ident).await?;
+                if config_changed {
+                    refreshed.load_table(&token.table_ident).await?
+                } else {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        };
+
         let actual = table.metadata().uuid();
 
         if actual != token.table_uuid {
@@ -191,6 +282,91 @@ impl Worker {
 
         Ok(table)
     }
+
+    pub(crate) fn index_path(token: &TaskToken) -> Path {
+        Path::from("catalogs")
+            .join(token.catalog_id.to_string())
+            .join("tables")
+            .join(token.table_uuid.to_string())
+            .join("pk-index")
+    }
+
+    async fn open_index(&self, token: &TaskToken, epoch: u64) -> Result<TableIndex> {
+        let key = (token.catalog_id.clone(), token.table_uuid);
+        let cached = self.take_cached_index(&key);
+
+        if let Some(mut index) = cached {
+            if epoch < index.epoch() {
+                if let Some(evicted) = self.put_cached_index(key, index) {
+                    let _ = evicted.close().await;
+                }
+                return Err(se_materialization::Error::IndexFenced.into());
+            }
+
+            match index.acquire_epoch(epoch).await {
+                Ok(()) => return Ok(index),
+                Err(_) => {
+                    let _ = index.close().await;
+                }
+            }
+        }
+
+        Ok(TableIndex::open(
+            Self::index_path(token),
+            self.object_store.clone(),
+            epoch,
+            self.clock.clone(),
+        )
+        .await?)
+    }
+
+    pub(crate) async fn release_index(
+        &self,
+        token: &TaskToken,
+        index: TableIndex,
+        completed: bool,
+        applied: se_materialization::Result<()>,
+    ) {
+        if completed && applied.is_ok() {
+            let key = (token.catalog_id.clone(), token.table_uuid);
+            if let Some(evicted) = self.put_cached_index(key, index) {
+                close_index(evicted, Ok(())).await;
+            }
+        } else {
+            close_index(index, applied).await;
+        }
+    }
+
+    pub(crate) async fn evict_index(&self, token: &TaskToken) -> bool {
+        let key = (token.catalog_id.clone(), token.table_uuid);
+        if let Some(index) = self.take_cached_index(&key) {
+            close_index(index, Ok(())).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn close_cached_indexes(&self) {
+        // PANIC: index_cache mutex only guards in-memory VecDeque operations and is never poisoned.
+        let indexes = self.index_cache.lock().expect("index_cache lock").drain();
+        for index in indexes {
+            close_index(index, Ok(())).await;
+        }
+    }
+
+    fn take_cached_index(&self, key: &(CatalogId, Uuid)) -> Option<TableIndex> {
+        // PANIC: index_cache mutex only guards in-memory VecDeque operations and is never poisoned.
+        self.index_cache.lock().expect("index_cache lock").take(key)
+    }
+
+    fn put_cached_index(&self, key: (CatalogId, Uuid), index: TableIndex) -> Option<TableIndex> {
+        // PANIC: index_cache mutex only guards in-memory VecDeque operations and is never poisoned.
+        self.index_cache
+            .lock()
+            .expect("index_cache lock")
+            .insert(key, index)
+    }
 }
 
 impl Error {
@@ -200,7 +376,13 @@ impl Error {
             self,
             Self::Metadata(se_metadata_client::Error::TaskFenced)
                 | Self::Heartbeat(se_metadata_client::Error::TaskFenced)
-                | Self::Materialization(se_materialization::Error::Heartbeat(
+                | Self::Materialization(
+                    se_materialization::Error::IndexFenced
+                        | se_materialization::Error::Heartbeat(
+                            se_metadata_client::Error::TaskFenced,
+                        )
+                )
+                | Self::Reconciliation(se_reconciliation::Error::Heartbeat(
                     se_metadata_client::Error::TaskFenced,
                 ))
         )
@@ -210,7 +392,9 @@ impl Error {
     pub fn is_heartbeat(&self) -> bool {
         matches!(
             self,
-            Self::Heartbeat(_) | Self::Materialization(se_materialization::Error::Heartbeat(_))
+            Self::Heartbeat(_)
+                | Self::Materialization(se_materialization::Error::Heartbeat(_))
+                | Self::Reconciliation(se_reconciliation::Error::Heartbeat(_))
         )
     }
 
@@ -227,6 +411,11 @@ impl Error {
                 error if error.is_storage() => TaskFailureCode::StorageError,
                 _ => TaskFailureCode::MaterializationError,
             },
+            Self::Reconciliation(error) => match error {
+                se_reconciliation::Error::Iceberg(error) => classify_iceberg_error(error),
+                se_reconciliation::Error::Conflict(_) => TaskFailureCode::ReconciliationConflict,
+                _ => TaskFailureCode::InternalError,
+            },
             Self::Metadata(error) => match error {
                 se_metadata_client::Error::ReconciliationConflict => {
                     TaskFailureCode::ReconciliationConflict
@@ -238,8 +427,50 @@ impl Error {
                 | se_metadata_client::Error::TableNotFound(_) => TaskFailureCode::TableNotFound,
                 _ => TaskFailureCode::InternalError,
             },
-            Self::Heartbeat(_) | Self::InvalidReconciliation(_) => TaskFailureCode::InternalError,
+            Self::Heartbeat(_) => TaskFailureCode::InternalError,
         }
+    }
+}
+
+impl<V> IndexCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    fn take(&mut self, key: &(CatalogId, Uuid)) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        self.entries.remove(pos).map(|(_, index)| index)
+    }
+
+    fn insert(&mut self, key: (CatalogId, Uuid), index: V) -> Option<V> {
+        if self.capacity == 0 {
+            return Some(index);
+        }
+
+        let mut evicted = self.take(&key);
+        if evicted.is_none() && self.entries.len() >= self.capacity {
+            evicted = self.entries.pop_front().map(|(_, old)| old);
+        }
+        self.entries.push_back((key, index));
+        evicted
+    }
+
+    fn drain(&mut self) -> Vec<V> {
+        self.entries.drain(..).map(|(_, index)| index).collect()
+    }
+}
+
+async fn close_index(index: TableIndex, applied: se_materialization::Result<()>) {
+    let closed = index.close().await;
+    if let Err(error) = applied.and(closed) {
+        // Local maintenance must not turn an accepted completion into a failed task.
+        warn!(
+            error = %error,
+            message = "index maintenance failed; recovering on next assignment"
+        );
     }
 }
 
@@ -319,7 +550,21 @@ mod tests {
             ),
             (
                 "invalid_reconciliation",
-                Error::InvalidReconciliation("bad plan".into()).failure_code(),
+                Error::Reconciliation(se_reconciliation::Error::InvalidInput("bad plan".into()))
+                    .failure_code(),
+            ),
+            (
+                "reconciliation_conflict_error",
+                Error::Reconciliation(se_reconciliation::Error::Conflict("external append"))
+                    .failure_code(),
+            ),
+            (
+                "reconciliation_iceberg_table_not_found",
+                Error::Reconciliation(se_reconciliation::Error::Iceberg(iceberg::Error::new(
+                    iceberg::ErrorKind::TableNotFound,
+                    "missing",
+                )))
+                .failure_code(),
             ),
         ];
 
@@ -348,6 +593,48 @@ mod tests {
           - table_not_found
         - - invalid_reconciliation
           - internal_error
+        - - reconciliation_conflict_error
+          - reconciliation_conflict
+        - - reconciliation_iceberg_table_not_found
+          - table_not_found
         ");
+    }
+
+    #[test]
+    fn index_cache_respects_capacity_and_lru_order() {
+        let key = |id: u128| (CatalogId::from(Uuid::from_u128(1)), Uuid::from_u128(id));
+
+        let mut disabled = IndexCache::new(0);
+        let evicted_when_disabled = disabled.insert(key(1), "idx-1");
+
+        let mut lru = IndexCache::new(2);
+        let first_evicted = lru.insert(key(1), "idx-1");
+        let second_evicted = lru.insert(key(2), "idx-2");
+        let hit_one = lru.take(&key(1));
+        let reinsert_one = lru.insert(key(1), "idx-1b");
+        let third_evicted = lru.insert(key(3), "idx-3");
+        let remaining = lru.drain();
+
+        insta::assert_yaml_snapshot!(
+            (
+                evicted_when_disabled,
+                first_evicted,
+                second_evicted,
+                hit_one,
+                reinsert_one,
+                third_evicted,
+                remaining,
+            ),
+            @r"
+        - idx-1
+        - ~
+        - ~
+        - idx-1
+        - ~
+        - idx-2
+        - - idx-1b
+          - idx-3
+        "
+        );
     }
 }

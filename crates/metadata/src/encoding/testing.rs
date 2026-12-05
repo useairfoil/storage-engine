@@ -8,19 +8,18 @@ use ulid::Ulid;
 use uuid::Uuid;
 
 use super::{
-    CatalogKey, CatalogValue, FormatVersionKey, FormatVersionValue, ReadyWorkKey,
-    ReceiptPruneCursorValue, TableKey, TableRecordType, WalStateValue, WorkerAssignmentKey, decode,
-    encode, values::Value,
+    CatalogKey, CatalogValue, DataFileRevisionValue, DeletionVectorRevisionValue, FormatVersionKey,
+    FormatVersionValue, ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType,
+    WalStateValue, WorkerAssignmentKey, decode, encode, values::Value,
 };
 use crate::{
-    BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    Error, FORMAT_VERSION, IndexDelta, MaterializationResult, PreparedCommit, ReconciliationPlan,
-    Result, Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile,
-    VersionedDeletionVector, WalDeletion, WalRange,
-    tasks::{
-        MaterializationReceipt, PersistedTaskFailure, Scheduled, TableWork, Target, TaskKind,
-        WalCleanupReceipt,
-    },
+    AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
+    DeletionVectorReplacement, Error, FORMAT_VERSION, IndexDelta, IndexRebaseDelta, IngestionState,
+    LifecycleState, MaterializationResult, PreparedCommit, ReconciliationPlan, ReconciliationState,
+    Result, ScheduledTask, SuspendedWork, TableState, Task, TaskAssignment, TaskFailureCode,
+    TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
+    state::{PersistedTaskFailure, Target, TaskKind},
+    tasks::{MaterializationReceipt, WalCleanupReceipt},
 };
 
 #[derive(Serialize, Deserialize)]
@@ -36,12 +35,16 @@ struct DecodedFixture {
     wal_state: WalStateValue,
     receipt_prune_cursor_hex: String,
     batch_metadata: BatchMetadata,
-    table_work: TableWork,
+    table_state: TableState,
+    table_state_rebasing: TableState,
+    table_state_halted: TableState,
+    table_state_deleting: TableState,
     targets: Vec<Target>,
     task_assignments: Vec<TaskAssignment>,
     versioned_data_files: Vec<VersionedDataFile>,
     versioned_deletion_vector: VersionedDeletionVector,
-    index_delta: IndexDelta,
+    data_file_revision: DataFileRevisionValue,
+    deletion_vector_revision: DeletionVectorRevisionValue,
     materialization_receipt: MaterializationReceipt,
     wal_cleanup_receipt: WalCleanupReceipt,
     task_failures: Vec<PersistedTaskFailure>,
@@ -59,7 +62,10 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
         wal_state: decode_hex(&fixture.values, "wal_state")?,
         receipt_prune_cursor_hex: hex::encode(&receipt_prune_cursor.key_suffix),
         batch_metadata: decode_hex(&fixture.values, "batch_metadata")?,
-        table_work: decode_hex(&fixture.values, "table_work")?,
+        table_state: decode_hex(&fixture.values, "table_state")?,
+        table_state_rebasing: decode_hex(&fixture.values, "table_state_rebasing")?,
+        table_state_halted: decode_hex(&fixture.values, "table_state_halted")?,
+        table_state_deleting: decode_hex(&fixture.values, "table_state_deleting")?,
         targets: vec![
             decode_hex(&fixture.values, "target_materialize")?,
             decode_hex(&fixture.values, "target_reconcile")?,
@@ -79,7 +85,8 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
             decode_hex(&fixture.values, "versioned_data_file_puffin")?,
         ],
         versioned_deletion_vector: decode_hex(&fixture.values, "versioned_deletion_vector")?,
-        index_delta: decode_hex(&fixture.values, "index_delta")?,
+        data_file_revision: decode_hex(&fixture.values, "data_file_revision")?,
+        deletion_vector_revision: decode_hex(&fixture.values, "deletion_vector_revision")?,
         materialization_receipt: decode_hex(&fixture.values, "materialization_receipt")?,
         wal_cleanup_receipt: decode_hex(&fixture.values, "wal_cleanup_receipt")?,
         task_failures: vec![
@@ -158,8 +165,8 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         ),
         ("wal_batch".into(), hex::encode(table_key.wal_batch(42))),
         (
-            "table_work".into(),
-            hex::encode(table_key.record(TableRecordType::TableWork)),
+            "table_state".into(),
+            hex::encode(table_key.record(TableRecordType::TableState)),
         ),
         (
             "data_file".into(),
@@ -177,7 +184,6 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             "prepared_commit".into(),
             hex::encode(table_key.record(TableRecordType::PreparedCommit)),
         ),
-        ("index_delta".into(), hex::encode(table_key.index_delta(10))),
         (
             "materialization_receipt".into(),
             hex::encode(table_key.materialization_receipt(attempt_id)),
@@ -197,6 +203,14 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         (
             "task_failure".into(),
             hex::encode(table_key.task_failure(TaskKind::Materialize)),
+        ),
+        (
+            "data_file_revision".into(),
+            hex::encode(table_key.data_file_revision(7, "data/part-0001.parquet")),
+        ),
+        (
+            "deletion_vector_revision".into(),
+            hex::encode(table_key.deletion_vector_revision(7, "data/part-0001.parquet", 3)),
         ),
     ]);
 
@@ -257,7 +271,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         token: token.clone(),
         eligible_at: None,
         expires_at: timestamp,
-        task: Task::Reconcile { plan: plan.clone() },
+        task: Task::Reconcile {
+            plan: plan.clone(),
+            has_deletion_vectors: true,
+        },
     };
     let assignment_delete = TaskAssignment {
         token: token.clone(),
@@ -278,25 +295,71 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         },
     };
 
-    let table_work = TableWork {
-        table_ident,
-        halted: true,
-        deletion: Some(Scheduled {
-            eligible_at: timestamp,
-            assignment: None,
-        }),
+    let table_state = TableState {
+        table_ident: table_ident.clone(),
         checkpoint_interval_sec: 15,
         materialized_next: 25,
         desired_revision: 8,
         reconciled_revision: 7,
         reconciled_snapshot_id: Some(987_654_321),
-        materialization: Some(Scheduled {
-            eligible_at: timestamp,
-            assignment: Some(assignment_materialize.clone()),
-        }),
-        reconciliation: None,
-        reconciliation_plan: Some(plan),
-        wal_cleanup: None,
+        index_rebase_seq: 1,
+        last_index_delta: Some(AcceptedIndexDelta::Materialize(IndexDelta {
+            id: delta_id,
+            range,
+        })),
+        lifecycle: LifecycleState::Active {
+            ingestion: IngestionState::Normal {
+                materialization: Some(ScheduledTask::Running {
+                    assignment: Box::new(assignment_materialize.clone()),
+                }),
+                reconciliation: ReconciliationState::Prepared {
+                    plan: plan.clone(),
+                    task: ScheduledTask::Waiting {
+                        eligible_at: timestamp,
+                    },
+                },
+            },
+            wal_cleanup: None,
+        },
+    };
+    let table_state_rebasing = TableState {
+        last_index_delta: Some(AcceptedIndexDelta::Rebase(IndexRebaseDelta {
+            id: delta_id,
+            seq: 1,
+            applied_through: 25,
+        })),
+        lifecycle: LifecycleState::Active {
+            ingestion: IngestionState::Rebasing {
+                rebase_id: delta_id,
+                task: ScheduledTask::Waiting {
+                    eligible_at: timestamp,
+                },
+            },
+            wal_cleanup: Some(ScheduledTask::Waiting {
+                eligible_at: timestamp,
+            }),
+        },
+        ..table_state.clone()
+    };
+    let table_state_halted = TableState {
+        last_index_delta: None,
+        lifecycle: LifecycleState::Halted {
+            suspended: SuspendedWork::Reconciliation {
+                plan,
+                prepared: true,
+            },
+            wal_cleanup: None,
+        },
+        ..table_state.clone()
+    };
+    let table_state_deleting = TableState {
+        last_index_delta: None,
+        lifecycle: LifecycleState::Deleting {
+            task: ScheduledTask::Waiting {
+                eligible_at: timestamp,
+            },
+        },
+        ..table_state.clone()
     };
 
     let materialization_receipt = MaterializationReceipt {
@@ -347,6 +410,11 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             encode_hex(&WalStateValue {
                 next_sequence: 43,
                 materializer_epoch: 9,
+                pending_batches: 18,
+                pending_bytes: 73_728,
+                pending_deletion_batches: 1,
+                pending_deletion_bytes: 4_096,
+                last_worker_id: None,
             })?,
         ),
         (
@@ -356,7 +424,19 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             })?,
         ),
         ("batch_metadata".into(), encode_hex(&batch_metadata)?),
-        ("table_work".into(), encode_hex(&table_work)?),
+        ("table_state".into(), encode_hex(&table_state)?),
+        (
+            "table_state_rebasing".into(),
+            encode_hex(&table_state_rebasing)?,
+        ),
+        (
+            "table_state_halted".into(),
+            encode_hex(&table_state_halted)?,
+        ),
+        (
+            "table_state_deleting".into(),
+            encode_hex(&table_state_deleting)?,
+        ),
         (
             "target_materialize".into(),
             encode_hex(&target_materialize)?,
@@ -485,10 +565,16 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             })?,
         ),
         (
-            "index_delta".into(),
-            encode_hex(&IndexDelta {
-                id: delta_id,
-                range,
+            "data_file_revision".into(),
+            encode_hex(&DataFileRevisionValue {
+                path: "data/part-0001.parquet".into(),
+            })?,
+        ),
+        (
+            "deletion_vector_revision".into(),
+            encode_hex(&DeletionVectorRevisionValue {
+                target_file: "data/part-0001.parquet".into(),
+                added_revision: 3,
             })?,
         ),
         (

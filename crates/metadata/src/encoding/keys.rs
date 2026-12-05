@@ -2,12 +2,15 @@ use std::ops::{Bound, RangeBounds};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use common::serde::{sortable::encode_i64_sortable, terminated_bytes};
+use common::serde::{
+    sortable::{decode_i64_sortable, encode_i64_sortable},
+    terminated_bytes,
+};
 use uuid::Uuid;
 
 use crate::{
     CatalogId, Error, Result, TaskToken,
-    tasks::{Target, TaskKind},
+    state::{Target, TaskKind},
 };
 
 const GLOBAL_SCOPE: u8 = 0x00;
@@ -35,8 +38,8 @@ pub(crate) enum TableRecordType {
     WalState = 0x01,
     // Key: TableKey::wal_batch(sequence: u64); value: BatchMetadata.
     WalBatch = 0x02,
-    // Key: TableKey::record(TableWork); value: TableWork.
-    TableWork = 0x03,
+    // Key: TableKey::record(TableState); value: TableState.
+    TableState = 0x03,
     // Key: TableKey::data_file(path: &str); value: VersionedDataFile.
     DataFile = 0x04,
     // Key: TableKey::deletion_vector(target: &str, revision: u64); value: VersionedDeletionVector.
@@ -45,8 +48,7 @@ pub(crate) enum TableRecordType {
     CurrentDeletionVector = 0x06,
     // Key: TableKey::record(PreparedCommit); value: PreparedCommit.
     PreparedCommit = 0x07,
-    // Key: TableKey::index_delta(start: u64); value: IndexDelta.
-    IndexDelta = 0x08,
+    // 0x08 removed (was IndexDelta).
     // Key: TableKey::materialization_receipt(attempt_id: Uuid); value: MaterializationReceipt.
     MaterializationReceipt = 0x09,
     // Key: TableKey::wal_deletion(sequence: u64); value: WalDeletion.
@@ -57,6 +59,14 @@ pub(crate) enum TableRecordType {
     ReceiptPruneCursor = 0x0c,
     // Key: TableKey::task_failure(kind); value: PersistedTaskFailure.
     TaskFailure = 0x0d,
+    // Key: TableKey::record(PendingRebase); value: PendingRebase.
+    PendingRebase = 0x0e,
+    // 0x0f removed (was IndexRebaseDelta).
+    // Key: TableKey::data_file_revision(revision: u64, path: &str); value: DataFileRevisionValue.
+    DataFileRevision = 0x10,
+    // Key: TableKey::deletion_vector_revision(revision: u64, target: &str, added_revision: u64);
+    // value: DeletionVectorRevisionValue.
+    DeletionVectorRevision = 0x11,
 }
 
 pub(crate) struct Scan {
@@ -155,12 +165,39 @@ impl<'a> TableKey<'a> {
         bytes.freeze()
     }
 
-    pub fn index_delta(&self, start: u64) -> Bytes {
-        self.numbered(TableRecordType::IndexDelta, start)
+    pub fn deletion_vectors_for_target(&self, target: &str) -> Scan {
+        Scan {
+            prefix: self.file(TableRecordType::DeletionVector, target).freeze(),
+            suffix: (Bound::Unbounded, Bound::Unbounded),
+        }
     }
 
-    pub fn index_deltas_before(&self, sequence: u64) -> Scan {
-        self.numbered_scan(TableRecordType::IndexDelta, ..sequence)
+    pub fn data_file_revision(&self, revision: u64, path: &str) -> Bytes {
+        let mut bytes = self.buffer(TableRecordType::DataFileRevision);
+        bytes.put_u64(revision);
+        terminated_bytes::serialize(path.as_bytes(), &mut bytes);
+        bytes.freeze()
+    }
+
+    pub fn data_file_revisions(&self, range: impl RangeBounds<u64>) -> Option<Scan> {
+        self.revision_scan(TableRecordType::DataFileRevision, range)
+    }
+
+    pub fn deletion_vector_revision(
+        &self,
+        revision: u64,
+        target: &str,
+        added_revision: u64,
+    ) -> Bytes {
+        let mut bytes = self.buffer(TableRecordType::DeletionVectorRevision);
+        bytes.put_u64(revision);
+        terminated_bytes::serialize(target.as_bytes(), &mut bytes);
+        bytes.put_u64(added_revision);
+        bytes.freeze()
+    }
+
+    pub fn deletion_vector_revisions(&self, range: impl RangeBounds<u64>) -> Option<Scan> {
+        self.revision_scan(TableRecordType::DeletionVectorRevision, range)
     }
 
     pub fn materialization_receipt(&self, attempt_id: Uuid) -> Bytes {
@@ -229,9 +266,43 @@ impl<'a> TableKey<'a> {
             ),
         }
     }
+
+    fn revision_scan(&self, kind: TableRecordType, range: impl RangeBounds<u64>) -> Option<Scan> {
+        let start = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&number) => number,
+            Bound::Excluded(&number) => number.checked_add(1)?,
+        };
+        let end = match range.end_bound() {
+            Bound::Unbounded => u64::MAX,
+            Bound::Included(&number) => number,
+            Bound::Excluded(&number) => number.checked_sub(1)?,
+        };
+        if start > end {
+            return None;
+        }
+
+        let start_bound = if start == 0 {
+            Bound::Unbounded
+        } else {
+            Bound::Included(Bytes::copy_from_slice(&start.to_be_bytes()))
+        };
+        let end_bound = match end.checked_add(1) {
+            Some(next) => Bound::Excluded(Bytes::copy_from_slice(&next.to_be_bytes())),
+            None => Bound::Unbounded,
+        };
+
+        Some(Scan {
+            prefix: self.record(kind),
+            suffix: (start_bound, end_bound),
+        })
+    }
 }
 
 impl ReadyWorkKey<'_> {
+    const TARGET_LEN: usize = 16 + 16 + 1;
+    const SUFFIX_LEN: usize = 8 + 4 + Self::TARGET_LEN;
+
     pub fn encode(&self) -> Bytes {
         let mut bytes = GlobalRecordType::ReadyWork.prefix();
         bytes.put_u64(encode_i64_sortable(self.at.timestamp()));
@@ -247,6 +318,52 @@ impl ReadyWorkKey<'_> {
             prefix: GlobalRecordType::ReadyWork.prefix().freeze(),
             suffix: (Bound::Unbounded, Bound::Unbounded),
         }
+    }
+
+    pub fn scan_through(at: DateTime<Utc>) -> Scan {
+        Scan {
+            prefix: GlobalRecordType::ReadyWork.prefix().freeze(),
+            suffix: (Bound::Unbounded, Bound::Included(Self::upper_suffix(at))),
+        }
+    }
+
+    pub fn scan_after(at: DateTime<Utc>) -> Scan {
+        Scan {
+            prefix: GlobalRecordType::ReadyWork.prefix().freeze(),
+            suffix: (Bound::Excluded(Self::upper_suffix(at)), Bound::Unbounded),
+        }
+    }
+
+    pub fn decode_timestamp(key: &[u8]) -> Result<DateTime<Utc>> {
+        let prefix = GlobalRecordType::ReadyWork.prefix();
+        let suffix = key
+            .strip_prefix(prefix.as_ref())
+            .ok_or(Error::InvalidEncoding("invalid ready work key prefix"))?;
+        if suffix.len() != Self::SUFFIX_LEN {
+            return Err(Error::InvalidEncoding("invalid ready work key length"));
+        }
+
+        let seconds = decode_i64_sortable(u64::from_be_bytes(
+            suffix[..8]
+                .try_into()
+                .map_err(|_| Error::InvalidEncoding("invalid ready work timestamp"))?,
+        ));
+        let nanos = u32::from_be_bytes(
+            suffix[8..12]
+                .try_into()
+                .map_err(|_| Error::InvalidEncoding("invalid ready work timestamp"))?,
+        );
+
+        DateTime::from_timestamp(seconds, nanos)
+            .ok_or(Error::InvalidEncoding("invalid ready work timestamp"))
+    }
+
+    fn upper_suffix(at: DateTime<Utc>) -> Bytes {
+        let mut bytes = BytesMut::with_capacity(Self::SUFFIX_LEN);
+        bytes.put_u64(encode_i64_sortable(at.timestamp()));
+        bytes.put_u32(at.timestamp_subsec_nanos());
+        bytes.put_bytes(0xff, Self::TARGET_LEN);
+        bytes.freeze()
     }
 }
 
@@ -345,14 +462,15 @@ mod tests {
         let keys = [
             table.record(TableRecordType::WalState),
             table.wal_batch(257),
-            table.record(TableRecordType::TableWork),
+            table.record(TableRecordType::TableState),
             table.data_file("data/\0é"),
             table.deletion_vector("data/\0é", 256),
             table.current_deletion_vector("data/\0é"),
             table.record(TableRecordType::PreparedCommit),
-            table.index_delta(255),
             table.materialization_receipt(Uuid::from_u128(23)),
             table.task_failure(TaskKind::Materialize),
+            table.data_file_revision(257, "data/\0é"),
+            table.deletion_vector_revision(257, "data/\0é", 256),
         ];
 
         for key in &keys {
@@ -441,7 +559,103 @@ mod tests {
             assert!(pair[0] < pair[1]);
         }
 
+        let max_target = Target {
+            catalog_id: CatalogId::from(Uuid::from_bytes([0xff; 16])),
+            table_uuid: Uuid::from_bytes([0xff; 16]),
+            kind: TaskKind::GarbageCollectWal,
+        };
+        let min_target = Target {
+            catalog_id: CatalogId::from(Uuid::from_bytes([0x00; 16])),
+            table_uuid: Uuid::from_bytes([0x00; 16]),
+            kind: TaskKind::Materialize,
+        };
+        let cutoff = DateTime::from_timestamp(100, 500_000_000).unwrap();
+        let before = DateTime::from_timestamp(100, 499_999_999).unwrap();
+        let after = DateTime::from_timestamp(100, 500_000_001).unwrap();
+
+        let through_range = absolute_range(ReadyWorkKey::scan_through(cutoff));
+        let after_range = absolute_range(ReadyWorkKey::scan_after(cutoff));
+
+        let before_key = ReadyWorkKey {
+            target: &max_target,
+            at: before,
+        }
+        .encode();
+        let exact_max_key = ReadyWorkKey {
+            target: &max_target,
+            at: cutoff,
+        }
+        .encode();
+        let next_min_key = ReadyWorkKey {
+            target: &min_target,
+            at: after,
+        }
+        .encode();
+
+        assert!(through_range.contains(&before_key));
+        assert!(through_range.contains(&exact_max_key));
+        assert!(!through_range.contains(&next_min_key));
+
+        assert!(!after_range.contains(&before_key));
+        assert!(!after_range.contains(&exact_max_key));
+        assert!(after_range.contains(&next_min_key));
+
+        for ts in [
+            DateTime::from_timestamp(-1_000, 999_999_999).unwrap(),
+            DateTime::UNIX_EPOCH,
+            cutoff,
+        ] {
+            let encoded = ReadyWorkKey {
+                target: &max_target,
+                at: ts,
+            }
+            .encode();
+            assert_eq!(ReadyWorkKey::decode_timestamp(&encoded)?, ts);
+        }
+
         Ok(())
+    }
+
+    #[test]
+    fn revision_scans_bound_composite_file_and_vector_keys() {
+        let catalog = CatalogId::from(Uuid::from_u128(1));
+        let table = TableKey {
+            catalog_id: &catalog,
+            table_uuid: Uuid::from_u128(17),
+        };
+
+        assert!(
+            table
+                .data_file_revisions((Bound::Excluded(5), Bound::Included(5)))
+                .is_none()
+        );
+        assert!(
+            table
+                .data_file_revisions((Bound::Excluded(u64::MAX), Bound::Unbounded))
+                .is_none()
+        );
+
+        let file_range = absolute_range(
+            table
+                .data_file_revisions((Bound::Excluded(255), Bound::Included(257)))
+                .expect("non-empty range"),
+        );
+        let dv_range = absolute_range(
+            table
+                .deletion_vector_revisions(..=257)
+                .expect("non-empty range"),
+        );
+
+        for path in ["", "a/\0é", "\u{10ffff}"] {
+            assert!(!file_range.contains(&table.data_file_revision(255, path)));
+            assert!(file_range.contains(&table.data_file_revision(256, path)));
+            assert!(file_range.contains(&table.data_file_revision(257, path)));
+            assert!(!file_range.contains(&table.data_file_revision(258, path)));
+
+            assert!(dv_range.contains(&table.deletion_vector_revision(0, path, 0)));
+            assert!(dv_range.contains(&table.deletion_vector_revision(257, path, u64::MAX)));
+            assert!(!dv_range.contains(&table.deletion_vector_revision(258, path, 0)));
+        }
     }
 
     fn absolute_range(scan: Scan) -> common::BytesRange {

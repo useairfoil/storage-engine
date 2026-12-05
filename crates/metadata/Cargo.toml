@@ -26,6 +26,7 @@ serde.workspace = true
 serde_json.workspace = true
 slatedb.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 ulid.workspace = true
 uuid.workspace = true
@@ -39,4 +40,3 @@ se-common = { workspace = true, features = ["test-util"] }
 se-iceberg = { workspace = true, features = ["test-util"] }
 se-metadata = { path = ".", features = ["test-util"] }
 se-secret-store = { workspace = true, features = ["test-util"] }
-tokio.workspace = true

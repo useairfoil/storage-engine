@@ -11,14 +11,14 @@ use uuid::Uuid;
 
 use super::pb;
 use crate::{
-    BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    Error, IndexDelta, MaterializationResult, PreparedCommit, ReconciliationPlan, Result, Task,
-    TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile, VersionedDeletionVector,
+    AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
+    DeletionVectorReplacement, Error, ExternalDataFile, IndexDelta, IndexRebaseDelta,
+    IngestionState, LifecycleState, MaterializationResult, PendingRebase, PreparedCommit,
+    ReconciliationPlan, ReconciliationState, Result, ScheduledTask, SuspendedWork, TableState,
+    Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile, VersionedDeletionVector,
     WalDeletion, WalRange,
-    tasks::{
-        DEFAULT_CHECKPOINT_INTERVAL_SEC, MaterializationReceipt, PersistedTaskFailure, Scheduled,
-        TableWork, Target, TaskKind, WalCleanupReceipt,
-    },
+    state::{DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure, Target, TaskKind},
+    tasks::{MaterializationReceipt, WalCleanupReceipt},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -35,6 +35,23 @@ pub(crate) struct CatalogValue {
 pub(crate) struct WalStateValue {
     pub next_sequence: u64,
     pub materializer_epoch: u64,
+    pub pending_batches: u64,
+    pub pending_bytes: u64,
+    pub pending_deletion_batches: u64,
+    pub pending_deletion_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_worker_id: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct DataFileRevisionValue {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct DeletionVectorRevisionValue {
+    pub target_file: String,
+    pub added_revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,6 +133,11 @@ impl ProtoValue for WalStateValue {
         Ok(pb::WalStateValue {
             next_sequence: self.next_sequence,
             materializer_epoch: self.materializer_epoch,
+            pending_batches: self.pending_batches,
+            pending_bytes: self.pending_bytes,
+            pending_deletion_batches: self.pending_deletion_batches,
+            pending_deletion_bytes: self.pending_deletion_bytes,
+            last_worker_id: self.last_worker_id.map(|id| id.as_bytes().to_vec()),
         })
     }
 
@@ -123,6 +145,47 @@ impl ProtoValue for WalStateValue {
         Ok(Self {
             next_sequence: proto.next_sequence,
             materializer_epoch: proto.materializer_epoch,
+            pending_batches: proto.pending_batches,
+            pending_bytes: proto.pending_bytes,
+            pending_deletion_batches: proto.pending_deletion_batches,
+            pending_deletion_bytes: proto.pending_deletion_bytes,
+            last_worker_id: proto
+                .last_worker_id
+                .as_deref()
+                .map(decode_uuid)
+                .transpose()?,
+        })
+    }
+}
+
+impl ProtoValue for DataFileRevisionValue {
+    type Proto = pb::DataFileRevision;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::DataFileRevision {
+            path: self.path.clone(),
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self { path: proto.path })
+    }
+}
+
+impl ProtoValue for DeletionVectorRevisionValue {
+    type Proto = pb::DeletionVectorRevision;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::DeletionVectorRevision {
+            target_file: self.target_file.clone(),
+            added_revision: self.added_revision,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            target_file: proto.target_file,
+            added_revision: proto.added_revision,
         })
     }
 }
@@ -165,40 +228,21 @@ impl ProtoValue for BatchMetadata {
     }
 }
 
-impl ProtoValue for TableWork {
-    type Proto = pb::TableWork;
+impl ProtoValue for TableState {
+    type Proto = pb::TableState;
 
     fn to_proto(&self) -> Result<Self::Proto> {
-        Ok(pb::TableWork {
+        Ok(pb::TableState {
             table_ident: Some(to_table_ident(&self.table_ident)),
-            halted: self.halted,
-            deletion: self
-                .deletion
-                .as_ref()
-                .map(ProtoValue::to_proto)
-                .transpose()?,
             checkpoint_interval_sec: Some(self.checkpoint_interval_sec),
             materialized_next: self.materialized_next,
             desired_revision: self.desired_revision,
             reconciled_revision: self.reconciled_revision,
             reconciled_snapshot_id: self.reconciled_snapshot_id,
-            materialization: self
-                .materialization
-                .as_ref()
-                .map(ProtoValue::to_proto)
-                .transpose()?,
-            reconciliation: self
-                .reconciliation
-                .as_ref()
-                .map(ProtoValue::to_proto)
-                .transpose()?,
-            reconciliation_plan: self
-                .reconciliation_plan
-                .as_ref()
-                .map(ProtoValue::to_proto)
-                .transpose()?,
-            wal_cleanup: self
-                .wal_cleanup
+            index_rebase_seq: self.index_rebase_seq,
+            lifecycle: Some(to_lifecycle_state(&self.lifecycle)?),
+            last_index_delta: self
+                .last_index_delta
                 .as_ref()
                 .map(ProtoValue::to_proto)
                 .transpose()?,
@@ -208,8 +252,6 @@ impl ProtoValue for TableWork {
     fn from_proto(proto: Self::Proto) -> Result<Self> {
         Ok(Self {
             table_ident: require_table_ident(proto.table_ident)?,
-            halted: proto.halted,
-            deletion: proto.deletion.map(ProtoValue::from_proto).transpose()?,
             checkpoint_interval_sec: proto
                 .checkpoint_interval_sec
                 .unwrap_or(DEFAULT_CHECKPOINT_INTERVAL_SEC),
@@ -217,19 +259,16 @@ impl ProtoValue for TableWork {
             desired_revision: proto.desired_revision,
             reconciled_revision: proto.reconciled_revision,
             reconciled_snapshot_id: proto.reconciled_snapshot_id,
-            materialization: proto
-                .materialization
+            index_rebase_seq: proto.index_rebase_seq,
+            last_index_delta: proto
+                .last_index_delta
                 .map(ProtoValue::from_proto)
                 .transpose()?,
-            reconciliation: proto
-                .reconciliation
-                .map(ProtoValue::from_proto)
-                .transpose()?,
-            reconciliation_plan: proto
-                .reconciliation_plan
-                .map(ProtoValue::from_proto)
-                .transpose()?,
-            wal_cleanup: proto.wal_cleanup.map(ProtoValue::from_proto).transpose()?,
+            lifecycle: from_lifecycle_state(
+                proto
+                    .lifecycle
+                    .ok_or(Error::InvalidEncoding("missing table lifecycle state"))?,
+            )?,
         })
     }
 }
@@ -258,26 +297,241 @@ impl ProtoValue for WalDeletion {
     }
 }
 
-impl ProtoValue for Scheduled {
-    type Proto = pb::Scheduled;
+impl ProtoValue for ScheduledTask {
+    type Proto = pb::ScheduledTask;
 
     fn to_proto(&self) -> Result<Self::Proto> {
-        Ok(pb::Scheduled {
-            eligible_at: Some(to_timestamp(self.eligible_at)),
-            assignment: self
-                .assignment
-                .as_ref()
-                .map(ProtoValue::to_proto)
-                .transpose()?,
+        let variant = match self {
+            Self::Waiting { eligible_at } => pb::ScheduledTaskVariant::Waiting(pb::WaitingTask {
+                eligible_at: Some(to_timestamp(*eligible_at)),
+            }),
+            Self::Running { assignment } => {
+                pb::ScheduledTaskVariant::Running(Box::new(pb::RunningTask {
+                    assignment: Some(assignment.to_proto()?),
+                }))
+            }
+        };
+
+        Ok(pb::ScheduledTask {
+            variant: Some(variant),
         })
     }
 
     fn from_proto(proto: Self::Proto) -> Result<Self> {
-        Ok(Self {
-            eligible_at: require_timestamp(proto.eligible_at)?,
-            assignment: proto.assignment.map(ProtoValue::from_proto).transpose()?,
+        match proto
+            .variant
+            .ok_or(Error::InvalidEncoding("missing scheduled task variant"))?
+        {
+            pb::ScheduledTaskVariant::Waiting(waiting) => Ok(Self::Waiting {
+                eligible_at: require_timestamp(waiting.eligible_at)?,
+            }),
+            pb::ScheduledTaskVariant::Running(running) => Ok(Self::Running {
+                assignment: Box::new(TaskAssignment::from_proto(
+                    running
+                        .assignment
+                        .ok_or(Error::InvalidEncoding("missing task assignment"))?,
+                )?),
+            }),
+        }
+    }
+}
+
+impl ProtoValue for ReconciliationState {
+    type Proto = pb::ReconciliationState;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        let variant = match self {
+            Self::Idle => pb::ReconciliationStateVariant::Idle(pb::IdleReconciliationState {}),
+            Self::Waiting { eligible_at } => {
+                pb::ReconciliationStateVariant::Waiting(pb::WaitingReconciliationState {
+                    eligible_at: Some(to_timestamp(*eligible_at)),
+                })
+            }
+            Self::Planned { plan, task } => {
+                pb::ReconciliationStateVariant::Planned(pb::PlannedReconciliationState {
+                    plan: Some(plan.to_proto()?),
+                    task: Some(task.to_proto()?),
+                })
+            }
+            Self::Prepared { plan, task } => {
+                pb::ReconciliationStateVariant::Prepared(pb::PreparedReconciliationState {
+                    plan: Some(plan.to_proto()?),
+                    task: Some(task.to_proto()?),
+                })
+            }
+        };
+
+        Ok(pb::ReconciliationState {
+            variant: Some(variant),
         })
     }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        match proto
+            .variant
+            .ok_or(Error::InvalidEncoding("missing reconciliation state"))?
+        {
+            pb::ReconciliationStateVariant::Idle(_) => Ok(Self::Idle),
+            pb::ReconciliationStateVariant::Waiting(waiting) => Ok(Self::Waiting {
+                eligible_at: require_timestamp(waiting.eligible_at)?,
+            }),
+            pb::ReconciliationStateVariant::Planned(planned) => Ok(Self::Planned {
+                plan: ReconciliationPlan::from_proto(
+                    planned
+                        .plan
+                        .ok_or(Error::InvalidEncoding("missing reconciliation plan"))?,
+                )?,
+                task: ScheduledTask::from_proto(
+                    planned
+                        .task
+                        .ok_or(Error::InvalidEncoding("missing reconciliation task"))?,
+                )?,
+            }),
+            pb::ReconciliationStateVariant::Prepared(prepared) => Ok(Self::Prepared {
+                plan: ReconciliationPlan::from_proto(
+                    prepared
+                        .plan
+                        .ok_or(Error::InvalidEncoding("missing reconciliation plan"))?,
+                )?,
+                task: ScheduledTask::from_proto(
+                    prepared
+                        .task
+                        .ok_or(Error::InvalidEncoding("missing reconciliation task"))?,
+                )?,
+            }),
+        }
+    }
+}
+
+fn to_lifecycle_state(state: &LifecycleState) -> Result<pb::LifecycleStateVariant> {
+    Ok(match state {
+        LifecycleState::Active {
+            ingestion,
+            wal_cleanup,
+        } => pb::LifecycleStateVariant::Active(pb::ActiveLifecycleState {
+            ingestion: Some(to_ingestion_state(ingestion)?),
+            wal_cleanup: wal_cleanup.as_ref().map(ProtoValue::to_proto).transpose()?,
+        }),
+        LifecycleState::Halted {
+            suspended,
+            wal_cleanup,
+        } => pb::LifecycleStateVariant::Halted(pb::HaltedLifecycleState {
+            suspended: Some(to_suspended_work(suspended)?),
+            wal_cleanup: wal_cleanup.as_ref().map(ProtoValue::to_proto).transpose()?,
+        }),
+        LifecycleState::Deleting { task } => {
+            pb::LifecycleStateVariant::Deleting(pb::DeletingLifecycleState {
+                task: Some(task.to_proto()?),
+            })
+        }
+    })
+}
+
+fn from_lifecycle_state(variant: pb::LifecycleStateVariant) -> Result<LifecycleState> {
+    Ok(match variant {
+        pb::LifecycleStateVariant::Active(active) => LifecycleState::Active {
+            ingestion: from_ingestion_state(
+                active
+                    .ingestion
+                    .ok_or(Error::InvalidEncoding("missing ingestion state"))?,
+            )?,
+            wal_cleanup: active.wal_cleanup.map(ProtoValue::from_proto).transpose()?,
+        },
+        pb::LifecycleStateVariant::Halted(halted) => LifecycleState::Halted {
+            suspended: from_suspended_work(
+                halted
+                    .suspended
+                    .ok_or(Error::InvalidEncoding("missing suspended work"))?,
+            )?,
+            wal_cleanup: halted.wal_cleanup.map(ProtoValue::from_proto).transpose()?,
+        },
+        pb::LifecycleStateVariant::Deleting(deleting) => LifecycleState::Deleting {
+            task: ScheduledTask::from_proto(
+                deleting
+                    .task
+                    .ok_or(Error::InvalidEncoding("missing deletion task"))?,
+            )?,
+        },
+    })
+}
+
+fn to_ingestion_state(state: &IngestionState) -> Result<pb::IngestionStateVariant> {
+    Ok(match state {
+        IngestionState::Normal {
+            materialization,
+            reconciliation,
+        } => pb::IngestionStateVariant::Normal(pb::NormalIngestionState {
+            materialization: materialization
+                .as_ref()
+                .map(ProtoValue::to_proto)
+                .transpose()?,
+            reconciliation: Some(reconciliation.to_proto()?),
+        }),
+        IngestionState::Rebasing { rebase_id, task } => {
+            pb::IngestionStateVariant::Rebasing(pb::RebasingIngestionState {
+                rebase_id: rebase_id.as_bytes().to_vec(),
+                task: Some(task.to_proto()?),
+            })
+        }
+    })
+}
+
+fn from_ingestion_state(variant: pb::IngestionStateVariant) -> Result<IngestionState> {
+    Ok(match variant {
+        pb::IngestionStateVariant::Normal(normal) => IngestionState::Normal {
+            materialization: normal
+                .materialization
+                .map(ProtoValue::from_proto)
+                .transpose()?,
+            reconciliation: ReconciliationState::from_proto(
+                normal
+                    .reconciliation
+                    .ok_or(Error::InvalidEncoding("missing reconciliation state"))?,
+            )?,
+        },
+        pb::IngestionStateVariant::Rebasing(rebasing) => IngestionState::Rebasing {
+            rebase_id: decode_uuid(&rebasing.rebase_id)?,
+            task: ScheduledTask::from_proto(
+                rebasing
+                    .task
+                    .ok_or(Error::InvalidEncoding("missing rebase task"))?,
+            )?,
+        },
+    })
+}
+
+fn to_suspended_work(work: &SuspendedWork) -> Result<pb::SuspendedWorkVariant> {
+    Ok(match work {
+        SuspendedWork::None => pb::SuspendedWorkVariant::None(pb::NoSuspendedWork {}),
+        SuspendedWork::Reconciliation { plan, prepared } => {
+            pb::SuspendedWorkVariant::Reconciliation(pb::SuspendedReconciliation {
+                plan: Some(plan.to_proto()?),
+                prepared: *prepared,
+            })
+        }
+        SuspendedWork::Rebase { rebase_id } => {
+            pb::SuspendedWorkVariant::Rebase(pb::SuspendedRebase {
+                rebase_id: rebase_id.as_bytes().to_vec(),
+            })
+        }
+    })
+}
+
+fn from_suspended_work(variant: pb::SuspendedWorkVariant) -> Result<SuspendedWork> {
+    Ok(match variant {
+        pb::SuspendedWorkVariant::None(_) => SuspendedWork::None,
+        pb::SuspendedWorkVariant::Reconciliation(reconciliation) => SuspendedWork::Reconciliation {
+            plan: ReconciliationPlan::from_proto(
+                reconciliation
+                    .plan
+                    .ok_or(Error::InvalidEncoding("missing reconciliation plan"))?,
+            )?,
+            prepared: reconciliation.prepared,
+        },
+        pb::SuspendedWorkVariant::Rebase(rebase) => SuspendedWork::Rebase {
+            rebase_id: decode_uuid(&rebase.rebase_id)?,
+        },
+    })
 }
 
 impl ProtoValue for Target {
@@ -701,8 +955,12 @@ impl ProtoValue for Task {
                 range: Some(range.to_proto()?),
                 schema_id: *schema_id,
             }),
-            Self::Reconcile { plan } => pb::TaskVariant::Reconcile(pb::ReconcileTask {
+            Self::Reconcile {
+                plan,
+                has_deletion_vectors,
+            } => pb::TaskVariant::Reconcile(pb::ReconcileTask {
                 plan: Some(plan.to_proto()?),
+                has_deletion_vectors: *has_deletion_vectors,
             }),
             Self::DeleteTable => pb::TaskVariant::DeleteTable(pb::DeleteTableTask {}),
             Self::GarbageCollectWal { batches } => {
@@ -711,6 +969,12 @@ impl ProtoValue for Task {
                         .iter()
                         .map(ProtoValue::to_proto)
                         .collect::<Result<_>>()?,
+                })
+            }
+            Self::RebaseIndex { epoch, rebase_id } => {
+                pb::TaskVariant::RebaseIndex(pb::RebaseIndexTask {
+                    epoch: *epoch,
+                    rebase_id: rebase_id.as_bytes().to_vec(),
                 })
             }
         };
@@ -735,6 +999,7 @@ impl ProtoValue for Task {
                     task.plan
                         .ok_or(Error::InvalidEncoding("missing reconciliation plan"))?,
                 )?,
+                has_deletion_vectors: task.has_deletion_vectors,
             }),
             Some(pb::TaskVariant::DeleteTable(_)) => Ok(Self::DeleteTable),
             Some(pb::TaskVariant::GarbageCollectWal(task)) => Ok(Self::GarbageCollectWal {
@@ -744,7 +1009,139 @@ impl ProtoValue for Task {
                     .map(ProtoValue::from_proto)
                     .collect::<Result<_>>()?,
             }),
+            Some(pb::TaskVariant::RebaseIndex(task)) => Ok(Self::RebaseIndex {
+                epoch: task.epoch,
+                rebase_id: decode_uuid(&task.rebase_id)?,
+            }),
             None => Err(Error::InvalidEncoding("missing task variant")),
+        }
+    }
+}
+
+impl ProtoValue for ExternalDataFile {
+    type Proto = pb::ExternalDataFile;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::ExternalDataFile {
+            metadata: Some(self.metadata.to_proto()?),
+            schema_id: self.schema_id,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            metadata: DataFileMetadata::from_proto(
+                proto
+                    .metadata
+                    .ok_or(Error::InvalidEncoding("missing data file metadata"))?,
+            )?,
+            schema_id: proto.schema_id,
+        })
+    }
+}
+
+impl ProtoValue for PendingRebase {
+    type Proto = pb::PendingRebase;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::PendingRebase {
+            id: self.id.as_bytes().to_vec(),
+            base_revision: self.base_revision,
+            base_snapshot_id: self.base_snapshot_id,
+            target_snapshot_id: self.target_snapshot_id,
+            target_schema_id: self.target_schema_id,
+            removed_data_files: self.removed_data_files.clone(),
+            added_data_files: self
+                .added_data_files
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+            removed_delete_files: self
+                .removed_delete_files
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+            added_delete_files: self
+                .added_delete_files
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            id: decode_uuid(&proto.id)?,
+            base_revision: proto.base_revision,
+            base_snapshot_id: proto.base_snapshot_id,
+            target_snapshot_id: proto.target_snapshot_id,
+            target_schema_id: proto.target_schema_id,
+            removed_data_files: proto.removed_data_files,
+            added_data_files: proto
+                .added_data_files
+                .into_iter()
+                .map(ProtoValue::from_proto)
+                .collect::<Result<_>>()?,
+            removed_delete_files: proto
+                .removed_delete_files
+                .into_iter()
+                .map(ProtoValue::from_proto)
+                .collect::<Result<_>>()?,
+            added_delete_files: proto
+                .added_delete_files
+                .into_iter()
+                .map(ProtoValue::from_proto)
+                .collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl ProtoValue for IndexRebaseDelta {
+    type Proto = pb::IndexRebaseDelta;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::IndexRebaseDelta {
+            id: self.id.as_bytes().to_vec(),
+            seq: self.seq,
+            applied_through: self.applied_through,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            id: decode_uuid(&proto.id)?,
+            seq: proto.seq,
+            applied_through: proto.applied_through,
+        })
+    }
+}
+
+impl ProtoValue for AcceptedIndexDelta {
+    type Proto = pb::AcceptedIndexDelta;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        let variant = match self {
+            Self::Materialize(delta) => {
+                pb::AcceptedIndexDeltaVariant::Materialize(delta.to_proto()?)
+            }
+            Self::Rebase(delta) => pb::AcceptedIndexDeltaVariant::Rebase(delta.to_proto()?),
+        };
+
+        Ok(pb::AcceptedIndexDelta {
+            variant: Some(variant),
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        match proto.variant.ok_or(Error::InvalidEncoding(
+            "missing accepted index delta variant",
+        ))? {
+            pb::AcceptedIndexDeltaVariant::Materialize(delta) => {
+                Ok(Self::Materialize(IndexDelta::from_proto(delta)?))
+            }
+            pb::AcceptedIndexDeltaVariant::Rebase(delta) => {
+                Ok(Self::Rebase(IndexRebaseDelta::from_proto(delta)?))
+            }
         }
     }
 }
@@ -901,30 +1298,78 @@ mod tests {
     use super::*;
 
     #[test]
-    fn table_work_defaults_omitted_fields_and_preserves_explicit_zero() -> Result<()> {
-        let legacy = pb::TableWork {
+    fn table_state_roundtrips_explicit_states_and_preserves_explicit_zero() -> Result<()> {
+        let initial = pb::TableState {
             table_ident: Some(pb::TableIdent {
                 namespace: vec!["ns".into()],
                 name: "table".into(),
             }),
             materialized_next: 5,
+            lifecycle: Some(pb::LifecycleStateVariant::Active(
+                pb::ActiveLifecycleState {
+                    ingestion: Some(pb::IngestionStateVariant::Normal(
+                        pb::NormalIngestionState {
+                            materialization: None,
+                            reconciliation: Some(pb::ReconciliationState {
+                                variant: Some(pb::ReconciliationStateVariant::Idle(
+                                    pb::IdleReconciliationState {},
+                                )),
+                            }),
+                        },
+                    )),
+                    wal_cleanup: None,
+                },
+            )),
             ..Default::default()
         };
 
-        let decoded: TableWork = decode(&legacy.encode_to_vec())?;
-        assert!(!decoded.halted);
+        let decoded: TableState = decode(&initial.encode_to_vec())?;
+        assert!(!decoded.is_halted());
         assert_eq!(
             decoded.checkpoint_interval_sec,
             DEFAULT_CHECKPOINT_INTERVAL_SEC
         );
         assert_eq!(decoded.materialized_next, 5);
 
-        let zero_interval = TableWork {
+        let rebasing = TableState {
             checkpoint_interval_sec: 0,
+            index_rebase_seq: 3,
+            last_index_delta: Some(AcceptedIndexDelta::Rebase(IndexRebaseDelta {
+                id: Uuid::from_u128(77),
+                seq: 3,
+                applied_through: 15,
+            })),
+            lifecycle: LifecycleState::Active {
+                ingestion: IngestionState::Rebasing {
+                    rebase_id: Uuid::from_u128(99),
+                    task: ScheduledTask::Waiting {
+                        eligible_at: DateTime::UNIX_EPOCH,
+                    },
+                },
+                wal_cleanup: None,
+            },
             ..decoded
         };
-        let roundtripped: TableWork = decode(&encode(&zero_interval)?)?;
+        let roundtripped: TableState = decode(&encode(&rebasing)?)?;
+        assert_eq!(roundtripped, rebasing);
         assert_eq!(roundtripped.checkpoint_interval_sec, 0);
+        assert_eq!(roundtripped.pending_rebase(), Some(Uuid::from_u128(99)));
+        assert_eq!(roundtripped.index_rebase_seq, 3);
+
+        let materialized = TableState {
+            last_index_delta: Some(AcceptedIndexDelta::Materialize(IndexDelta {
+                id: Uuid::from_u128(66),
+                range: WalRange { start: 0, end: 5 },
+            })),
+            ..roundtripped
+        };
+        assert_eq!(decode::<TableState>(&encode(&materialized)?)?, materialized);
+
+        let task = Task::RebaseIndex {
+            epoch: 7,
+            rebase_id: Uuid::from_u128(88),
+        };
+        assert_eq!(decode::<Task>(&encode(&task)?)?, task);
 
         Ok(())
     }
@@ -1007,8 +1452,8 @@ mod tests {
         ));
 
         assert!(matches!(
-            decode::<TableWork>(
-                &pb::TableWork {
+            decode::<TableState>(
+                &pb::TableState {
                     table_ident: Some(pb::TableIdent {
                         namespace: vec![],
                         name: "table".into(),
@@ -1032,7 +1477,22 @@ mod tests {
         ));
 
         assert!(matches!(
-            decode::<TableWork>(&[0xff, 0xff]),
+            decode::<TableState>(
+                &pb::TableState {
+                    table_ident: Some(pb::TableIdent {
+                        namespace: vec!["ns".into()],
+                        name: "table".into(),
+                    }),
+                    lifecycle: None,
+                    ..Default::default()
+                }
+                .encode_to_vec()
+            ),
+            Err(Error::InvalidEncoding("missing table lifecycle state"))
+        ));
+
+        assert!(matches!(
+            decode::<TableState>(&[0xff, 0xff]),
             Err(Error::ProtobufDecode(_))
         ));
     }

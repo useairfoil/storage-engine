@@ -1,14 +1,14 @@
 #![allow(dead_code)]
 
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use iceberg::{TableIdent, spec::FormatVersion};
 use object_store::memory::InMemory;
 use se_common::clock::MockSystemClock;
 use se_iceberg::testing::{MockRestCatalog, test_table};
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, Error, MaterializationResult, Metadata,
-    RestCatalogConfig, Task, TaskAssignment,
+    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Error,
+    MaterializationResult, Metadata, RestCatalogConfig, TaskClaim, TaskCompletion,
     testing::{GoldenFixture, build_golden_fixture, decode_golden_fixture},
 };
 use se_secret_store::testing::MockSecretStore;
@@ -77,26 +77,26 @@ pub async fn resolve_with_properties(
 pub async fn claim_foreground(
     metadata: &Metadata,
     worker: Uuid,
-) -> Result<Option<TaskAssignment>, se_metadata::Error> {
+) -> Result<Option<TaskClaim>, se_metadata::Error> {
     loop {
-        let assignment = metadata.claim_task(worker).await?;
+        let claim = metadata.claim_task(worker).await?;
 
-        match assignment {
-            Some(assignment) if matches!(assignment.task, Task::GarbageCollectWal { .. }) => {
-                metadata.complete_wal_cleanup(&assignment.token).await?;
+        match claim {
+            Some(claim) if matches!(claim.task, ClaimedTask::GarbageCollectWal { .. }) => {
+                metadata
+                    .complete_task(&claim.token, TaskCompletion::GarbageCollectWal)
+                    .await?;
             }
-            assignment => return Ok(assignment),
+            claim => return Ok(claim),
         }
     }
 }
 
-/// Builds an empty materialization result matching the supplied assignment.
-pub fn empty_materialization_result(
-    assignment: &TaskAssignment,
-) -> Result<MaterializationResult, Error> {
-    let Task::Materialize {
+/// Builds an empty materialization result matching the supplied claim.
+pub fn empty_materialization_result(claim: &TaskClaim) -> Result<MaterializationResult, Error> {
+    let ClaimedTask::Materialize {
         range, schema_id, ..
-    } = assignment.task
+    } = claim.task
     else {
         return Err(Error::InvalidTaskResult);
     };
@@ -110,14 +110,14 @@ pub fn empty_materialization_result(
     })
 }
 
-/// Completes a materialization assignment with no data files or deletion vectors.
+/// Completes a materialization claim with no data files or deletion vectors.
 pub async fn complete_empty_materialization(
     metadata: &Metadata,
-    assignment: &TaskAssignment,
+    claim: &TaskClaim,
 ) -> Result<(), Error> {
-    let result = empty_materialization_result(assignment)?;
+    let result = empty_materialization_result(claim)?;
     metadata
-        .complete_materialization(&assignment.token, result)
+        .complete_task(&claim.token, TaskCompletion::Materialize(result))
         .await
 }
 
@@ -159,7 +159,7 @@ impl TestEnvironment {
     /// Creates an isolated test environment with its mock clock initialized to `timestamp_ms`.
     pub async fn with_time(timestamp_ms: i64) -> Result<Self, Box<dyn std::error::Error>> {
         let store = Arc::new(InMemory::new());
-        let db = Db::open("metadata", store.clone()).await?;
+        let db = open_test_db(store.clone()).await?;
         let secrets = Arc::new(MockSecretStore::new());
         let clock = Arc::new(MockSystemClock::with_time(timestamp_ms));
         let server = MockRestCatalog::start().await?;
@@ -197,11 +197,21 @@ impl TestEnvironment {
     /// Closes and reopens the metadata database against the same object store, secrets, and clock.
     pub async fn reopen(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.metadata.close().await?;
-        let db = Db::open("metadata", self.store.clone()).await?;
+        let db = open_test_db(self.store.clone()).await?;
         self.metadata =
             Metadata::from_db(db.clone(), self.secrets.clone(), self.clock.clone()).await?;
         self.db = db;
 
         Ok(())
     }
+}
+
+async fn open_test_db(store: Arc<InMemory>) -> Result<Db, slatedb::Error> {
+    Db::builder("metadata", store)
+        .with_settings(slatedb::config::Settings {
+            flush_interval: Some(Duration::from_millis(1)),
+            ..Default::default()
+        })
+        .build()
+        .await
 }

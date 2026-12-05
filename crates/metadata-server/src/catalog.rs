@@ -4,16 +4,10 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use se_metadata::{CatalogConfig, CatalogConfigUpdate, CatalogId, Metadata};
-use serde::{Deserialize, Serialize};
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct Catalog {
-    id: String,
-
-    #[serde(flatten)]
-    config: CatalogConfig,
-}
+use se_metadata::{
+    CatalogConfigUpdate, CatalogId, Metadata,
+    http::{CatalogPayload, ErrorBody},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
@@ -24,14 +18,9 @@ pub(crate) enum Error {
     Metadata(#[from] se_metadata::Error),
 }
 
-#[derive(Serialize)]
-struct ErrorBody {
-    error: String,
-}
-
 pub(crate) async fn create(
     State(metadata): State<Metadata>,
-    Json(request): Json<Catalog>,
+    Json(request): Json<CatalogPayload>,
 ) -> Result<impl IntoResponse, Error> {
     let id = CatalogId::new(request.id)?;
 
@@ -43,11 +32,11 @@ pub(crate) async fn create(
 pub(crate) async fn get(
     State(metadata): State<Metadata>,
     Path(id): Path<String>,
-) -> Result<Json<Catalog>, Error> {
+) -> Result<Json<CatalogPayload>, Error> {
     let id = CatalogId::new(id)?;
     let config = metadata.get_catalog(&id).await?.ok_or(Error::NotFound)?;
 
-    Ok(Json(Catalog {
+    Ok(Json(CatalogPayload {
         id: id.to_string(),
         config,
     }))

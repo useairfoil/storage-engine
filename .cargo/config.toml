@@ -1,6 +1,13 @@
 [target.'cfg(all())']
 rustflags = ["--cfg", "tracing_unstable"]
 
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.profiling]
 inherits = "release"
 debug = true

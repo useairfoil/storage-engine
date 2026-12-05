@@ -25,6 +25,16 @@ pub(super) struct WalStateValue {
     pub next_sequence: u64,
     #[prost(uint64, tag = "2")]
     pub materializer_epoch: u64,
+    #[prost(uint64, tag = "3")]
+    pub pending_batches: u64,
+    #[prost(uint64, tag = "4")]
+    pub pending_bytes: u64,
+    #[prost(uint64, tag = "5")]
+    pub pending_deletion_batches: u64,
+    #[prost(uint64, tag = "6")]
+    pub pending_deletion_bytes: u64,
+    #[prost(bytes = "vec", optional, tag = "7")]
+    pub last_worker_id: Option<Vec<u8>>,
 }
 
 #[derive(Message)]
@@ -56,31 +66,165 @@ pub(super) struct BatchMetadata {
 }
 
 #[derive(Message)]
-pub(super) struct TableWork {
+pub(super) struct TableState {
     #[prost(message, optional, tag = "1")]
     pub table_ident: Option<TableIdent>,
-    #[prost(bool, tag = "2")]
-    pub halted: bool,
-    #[prost(message, optional, tag = "3")]
-    pub deletion: Option<Scheduled>,
-    #[prost(uint64, optional, tag = "4")]
+    #[prost(uint64, optional, tag = "2")]
     pub checkpoint_interval_sec: Option<u64>,
-    #[prost(uint64, tag = "5")]
+    #[prost(uint64, tag = "3")]
     pub materialized_next: u64,
-    #[prost(uint64, tag = "6")]
+    #[prost(uint64, tag = "4")]
     pub desired_revision: u64,
-    #[prost(uint64, tag = "7")]
+    #[prost(uint64, tag = "5")]
     pub reconciled_revision: u64,
-    #[prost(sint64, optional, tag = "8")]
+    #[prost(sint64, optional, tag = "6")]
     pub reconciled_snapshot_id: Option<i64>,
-    #[prost(message, optional, tag = "9")]
-    pub materialization: Option<Scheduled>,
-    #[prost(message, optional, tag = "10")]
-    pub reconciliation: Option<Scheduled>,
+    #[prost(uint64, tag = "7")]
+    pub index_rebase_seq: u64,
+    #[prost(oneof = "LifecycleStateVariant", tags = "8, 9, 10")]
+    pub lifecycle: Option<LifecycleStateVariant>,
     #[prost(message, optional, tag = "11")]
-    pub reconciliation_plan: Option<ReconciliationPlan>,
-    #[prost(message, optional, tag = "12")]
-    pub wal_cleanup: Option<Scheduled>,
+    pub last_index_delta: Option<AcceptedIndexDelta>,
+}
+
+#[derive(Message)]
+pub(super) struct AcceptedIndexDelta {
+    #[prost(oneof = "AcceptedIndexDeltaVariant", tags = "1, 2")]
+    pub variant: Option<AcceptedIndexDeltaVariant>,
+}
+
+#[derive(Oneof)]
+pub(super) enum AcceptedIndexDeltaVariant {
+    #[prost(message, tag = "1")]
+    Materialize(IndexDelta),
+    #[prost(message, tag = "2")]
+    Rebase(IndexRebaseDelta),
+}
+
+#[derive(Oneof)]
+pub(super) enum LifecycleStateVariant {
+    #[prost(message, tag = "8")]
+    Active(ActiveLifecycleState),
+    #[prost(message, tag = "9")]
+    Halted(HaltedLifecycleState),
+    #[prost(message, tag = "10")]
+    Deleting(DeletingLifecycleState),
+}
+
+#[derive(Message)]
+pub(super) struct ActiveLifecycleState {
+    #[prost(oneof = "IngestionStateVariant", tags = "1, 2")]
+    pub ingestion: Option<IngestionStateVariant>,
+    #[prost(message, optional, tag = "3")]
+    pub wal_cleanup: Option<ScheduledTask>,
+}
+
+#[derive(Oneof)]
+pub(super) enum IngestionStateVariant {
+    #[prost(message, tag = "1")]
+    Normal(NormalIngestionState),
+    #[prost(message, tag = "2")]
+    Rebasing(RebasingIngestionState),
+}
+
+#[derive(Message)]
+pub(super) struct NormalIngestionState {
+    #[prost(message, optional, tag = "1")]
+    pub materialization: Option<ScheduledTask>,
+    #[prost(message, optional, tag = "2")]
+    pub reconciliation: Option<ReconciliationState>,
+}
+
+#[derive(Message)]
+pub(super) struct RebasingIngestionState {
+    #[prost(bytes = "vec", tag = "1")]
+    pub rebase_id: Vec<u8>,
+    #[prost(message, optional, tag = "2")]
+    pub task: Option<ScheduledTask>,
+}
+
+#[derive(Message)]
+pub(super) struct ReconciliationState {
+    #[prost(oneof = "ReconciliationStateVariant", tags = "1, 2, 3, 4")]
+    pub variant: Option<ReconciliationStateVariant>,
+}
+
+#[derive(Oneof)]
+pub(super) enum ReconciliationStateVariant {
+    #[prost(message, tag = "1")]
+    Idle(IdleReconciliationState),
+    #[prost(message, tag = "2")]
+    Waiting(WaitingReconciliationState),
+    #[prost(message, tag = "3")]
+    Planned(PlannedReconciliationState),
+    #[prost(message, tag = "4")]
+    Prepared(PreparedReconciliationState),
+}
+
+#[derive(Message)]
+pub(super) struct IdleReconciliationState {}
+
+#[derive(Message)]
+pub(super) struct WaitingReconciliationState {
+    #[prost(message, optional, tag = "1")]
+    pub eligible_at: Option<Timestamp>,
+}
+
+#[derive(Message)]
+pub(super) struct PlannedReconciliationState {
+    #[prost(message, optional, tag = "1")]
+    pub plan: Option<ReconciliationPlan>,
+    #[prost(message, optional, tag = "2")]
+    pub task: Option<ScheduledTask>,
+}
+
+#[derive(Message)]
+pub(super) struct PreparedReconciliationState {
+    #[prost(message, optional, tag = "1")]
+    pub plan: Option<ReconciliationPlan>,
+    #[prost(message, optional, tag = "2")]
+    pub task: Option<ScheduledTask>,
+}
+
+#[derive(Message)]
+pub(super) struct HaltedLifecycleState {
+    #[prost(oneof = "SuspendedWorkVariant", tags = "1, 2, 3")]
+    pub suspended: Option<SuspendedWorkVariant>,
+    #[prost(message, optional, tag = "4")]
+    pub wal_cleanup: Option<ScheduledTask>,
+}
+
+#[derive(Oneof)]
+pub(super) enum SuspendedWorkVariant {
+    #[prost(message, tag = "1")]
+    None(NoSuspendedWork),
+    #[prost(message, tag = "2")]
+    Reconciliation(SuspendedReconciliation),
+    #[prost(message, tag = "3")]
+    Rebase(SuspendedRebase),
+}
+
+#[derive(Message)]
+pub(super) struct NoSuspendedWork {}
+
+#[derive(Message)]
+pub(super) struct SuspendedReconciliation {
+    #[prost(message, optional, tag = "1")]
+    pub plan: Option<ReconciliationPlan>,
+    #[prost(bool, tag = "2")]
+    pub prepared: bool,
+}
+
+#[derive(Message)]
+pub(super) struct SuspendedRebase {
+    #[prost(bytes = "vec", tag = "1")]
+    pub rebase_id: Vec<u8>,
+}
+
+#[derive(Message)]
+pub(super) struct DeletingLifecycleState {
+    #[prost(message, optional, tag = "1")]
+    pub task: Option<ScheduledTask>,
 }
 
 #[derive(Message)]
@@ -94,10 +238,28 @@ pub(super) struct WalDeletion {
 }
 
 #[derive(Message)]
-pub(super) struct Scheduled {
+pub(super) struct ScheduledTask {
+    #[prost(oneof = "ScheduledTaskVariant", tags = "1, 2")]
+    pub variant: Option<ScheduledTaskVariant>,
+}
+
+#[derive(Oneof)]
+pub(super) enum ScheduledTaskVariant {
+    #[prost(message, tag = "1")]
+    Waiting(WaitingTask),
+    #[prost(message, tag = "2")]
+    Running(Box<RunningTask>),
+}
+
+#[derive(Message)]
+pub(super) struct WaitingTask {
     #[prost(message, optional, tag = "1")]
     pub eligible_at: Option<Timestamp>,
-    #[prost(message, optional, tag = "2")]
+}
+
+#[derive(Message)]
+pub(super) struct RunningTask {
+    #[prost(message, optional, tag = "1")]
     pub assignment: Option<TaskAssignment>,
 }
 
@@ -305,7 +467,7 @@ pub(super) struct PreparedCommit {
 
 #[derive(Message)]
 pub(super) struct Task {
-    #[prost(oneof = "TaskVariant", tags = "1, 2, 3, 4")]
+    #[prost(oneof = "TaskVariant", tags = "1, 2, 3, 4, 5")]
     pub variant: Option<TaskVariant>,
 }
 
@@ -319,6 +481,56 @@ pub(super) enum TaskVariant {
     DeleteTable(DeleteTableTask),
     #[prost(message, tag = "4")]
     GarbageCollectWal(GarbageCollectWalTask),
+    #[prost(message, tag = "5")]
+    RebaseIndex(RebaseIndexTask),
+}
+
+#[derive(Message)]
+pub(super) struct RebaseIndexTask {
+    #[prost(uint64, tag = "1")]
+    pub epoch: u64,
+    #[prost(bytes = "vec", tag = "2")]
+    pub rebase_id: Vec<u8>,
+}
+
+#[derive(Message)]
+pub(super) struct ExternalDataFile {
+    #[prost(message, optional, tag = "1")]
+    pub metadata: Option<DataFileMetadata>,
+    #[prost(sint32, tag = "2")]
+    pub schema_id: i32,
+}
+
+#[derive(Message)]
+pub(super) struct PendingRebase {
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub base_revision: u64,
+    #[prost(sint64, optional, tag = "3")]
+    pub base_snapshot_id: Option<i64>,
+    #[prost(sint64, tag = "4")]
+    pub target_snapshot_id: i64,
+    #[prost(sint32, tag = "5")]
+    pub target_schema_id: i32,
+    #[prost(string, repeated, tag = "6")]
+    pub removed_data_files: Vec<String>,
+    #[prost(message, repeated, tag = "7")]
+    pub added_data_files: Vec<ExternalDataFile>,
+    #[prost(message, repeated, tag = "8")]
+    pub removed_delete_files: Vec<DeletionVectorMetadata>,
+    #[prost(message, repeated, tag = "9")]
+    pub added_delete_files: Vec<DeletionVectorMetadata>,
+}
+
+#[derive(Message)]
+pub(super) struct IndexRebaseDelta {
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    pub seq: u64,
+    #[prost(uint64, tag = "3")]
+    pub applied_through: u64,
 }
 
 #[derive(Message)]
@@ -335,6 +547,22 @@ pub(super) struct MaterializeTask {
 pub(super) struct ReconcileTask {
     #[prost(message, optional, tag = "1")]
     pub plan: Option<ReconciliationPlan>,
+    #[prost(bool, tag = "2")]
+    pub has_deletion_vectors: bool,
+}
+
+#[derive(Message)]
+pub(super) struct DataFileRevision {
+    #[prost(string, tag = "1")]
+    pub path: String,
+}
+
+#[derive(Message)]
+pub(super) struct DeletionVectorRevision {
+    #[prost(string, tag = "1")]
+    pub target_file: String,
+    #[prost(uint64, tag = "2")]
+    pub added_revision: u64,
 }
 
 #[derive(Message)]

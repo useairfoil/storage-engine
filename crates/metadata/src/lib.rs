@@ -3,31 +3,42 @@
 mod catalog;
 mod encoding;
 mod files;
-mod reconciliation;
+pub mod http;
+mod index;
+mod state;
 mod status;
 mod table;
 mod tasks;
 mod wal;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
 
 pub use catalog::{
-    CatalogConfig, CatalogConfigUpdate, CatalogId, RestCatalogConfig, RestCatalogUpdate,
+    CatalogConfig, CatalogConfigUpdate, CatalogId, DEFAULT_CATALOG_CACHE_TTL, RestCatalogConfig,
+    RestCatalogUpdate,
 };
+use chrono::{DateTime, Utc};
 #[cfg(feature = "test-util")]
 pub use encoding::testing;
 use encoding::{FormatVersionKey, FormatVersionValue, decode, encode};
-pub use files::{VersionedDataFile, VersionedDeletionVector};
-use object_store::{ObjectStore, path::Path};
-pub use reconciliation::{
-    PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
-    ReconciliationPlan,
+pub use files::{
+    DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile,
+    VersionedDataFile, VersionedDeletionVector,
 };
+pub use index::{AcceptedIndexDelta, IndexDelta, IndexRebaseDelta};
+use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
 use se_secret_store::SecretStore;
 use slatedb::{
-    Db, IsolationLevel,
+    Db, DbTransaction, ErrorKind, IsolationLevel,
     config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings},
+};
+pub use state::{
+    CHECKPOINT_INTERVAL_PROPERTY, IngestionState, LifecycleState, ReconciliationState,
+    ScheduledTask, SuspendedWork, TableState,
 };
 pub use status::{
     TableHealth, TableIcebergStatus, TableIngestionStatus, TableLifecycle, TableMaintenanceStatus,
@@ -36,21 +47,29 @@ pub use status::{
 };
 pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
-    CHECKPOINT_INTERVAL_PROPERTY, DataFileMetadata, DeletionVectorMetadata,
-    DeletionVectorReplacement, IndexDelta, MaterializationInput, MaterializationResult, Scheduled,
-    TableWork, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode, TaskRequest,
-    TaskToken, WalDeletion, WalRange,
+    ClaimedTask, MaterializationResult, PendingRebase, PollClaimOutcome, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReadyWorkSchedule, RebaseRequest, RebaseResult,
+    ReconciliationInput, ReconciliationOutcome, ReconciliationPlan, Task, TaskAssignment,
+    TaskClaim, TaskClaimAttempt, TaskCompletion, TaskFailureCode, TaskToken, WorkNotification,
 };
 use tracing::instrument;
-pub use wal::{BatchDescriptor, BatchMetadata};
+use uuid::Uuid;
+pub use wal::{
+    BatchDescriptor, BatchMetadata, MAX_MATERIALIZATION_BATCHES, MAX_MATERIALIZATION_BYTES,
+    WalDeletion, WalRange,
+};
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
+
+type WorkListener = dyn Fn(WorkNotification) + Send + Sync;
 
 #[derive(Clone)]
 pub struct Metadata {
     db: Db,
     secret_store: Arc<dyn SecretStore>,
     clock: Arc<dyn SystemClock>,
+    catalogs: Arc<catalog::MetadataCatalogCache>,
+    work_listeners: Arc<Mutex<Vec<Weak<WorkListener>>>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -200,7 +219,74 @@ impl Metadata {
             db,
             secret_store,
             clock,
+            catalogs: Arc::new(catalog::MetadataCatalogCache::new(
+                DEFAULT_CATALOG_CACHE_TTL,
+            )),
+            work_listeners: Arc::new(Mutex::new(Vec::new())),
         })
+    }
+
+    /// Registers a weak callback invoked whenever committed state transitions schedule work.
+    pub fn subscribe_work_notifications(&self, listener: Weak<WorkListener>) {
+        // PANIC: work_listeners mutex is never poisoned because callbacks only signal atomics/locks.
+        let mut listeners = self.work_listeners.lock().expect("work_listeners lock");
+        listeners.retain(|existing| existing.strong_count() > 0);
+        listeners.push(listener);
+    }
+
+    pub(crate) fn notify_work_scheduled(
+        &self,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+    ) {
+        self.notify_work_scheduled_with_affinity(scheduled, now, None);
+    }
+
+    pub(crate) fn notify_work_scheduled_with_affinity(
+        &self,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+        sticky_worker: Option<Uuid>,
+    ) {
+        let mut ready_now = false;
+        let mut next_future_at: Option<DateTime<Utc>> = None;
+
+        for at in scheduled.into_iter().flatten() {
+            if at <= now {
+                ready_now = true;
+            } else {
+                next_future_at = Some(next_future_at.map_or(at, |current| current.min(at)));
+            }
+        }
+
+        if !ready_now && next_future_at.is_none() {
+            return;
+        }
+
+        let materialize_ready =
+            scheduled[state::TaskKind::Materialize.tag() as usize].is_some_and(|at| at <= now);
+        let notification = WorkNotification {
+            ready_now,
+            next_future_at,
+            preferred_worker: materialize_ready.then_some(sticky_worker).flatten(),
+        };
+        let active: Vec<Arc<WorkListener>> = {
+            // PANIC: work_listeners mutex is only held briefly to snapshot live Weak pointers.
+            let mut listeners = self.work_listeners.lock().expect("work_listeners lock");
+            let mut upgraded = Vec::with_capacity(listeners.len());
+            listeners.retain(|weak| match weak.upgrade() {
+                Some(listener) => {
+                    upgraded.push(listener);
+                    true
+                }
+                None => false,
+            });
+            upgraded
+        };
+
+        for listener in active {
+            listener(notification);
+        }
     }
 
     /// Returns the store used for secrets such as catalog configuration.
@@ -214,6 +300,20 @@ impl Metadata {
         self.db.close().await?;
 
         Ok(())
+    }
+}
+
+/// Commits a serializable transaction and awaits durability, returning `false` on conflict.
+pub(crate) async fn commit_tx(tx: DbTransaction) -> Result<bool> {
+    match tx.commit().await {
+        Ok(handle) => {
+            if let Some(handle) = handle {
+                handle.await_durable().await?;
+            }
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::Transaction => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 

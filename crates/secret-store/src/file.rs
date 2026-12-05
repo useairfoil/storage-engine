@@ -53,6 +53,17 @@ impl SecretStore for FileSecretStore {
         err
     )]
     async fn get(&self, name: &SecretName) -> Result<Secret> {
+        if let Some(entry) = self.secrets.get(name) {
+            return Ok(Secret::new(name.clone(), entry.value().clone()));
+        }
+
+        let mut version = self.version.lock().await;
+        if let Some(entry) = self.secrets.get(name) {
+            return Ok(Secret::new(name.clone(), entry.value().clone()));
+        }
+
+        *version = self.reload().await?;
+
         let value = self
             .secrets
             .get(name)
@@ -186,13 +197,14 @@ impl FileSecretStore {
     }
 
     async fn reload(&self) -> Result<Option<UpdateVersion>, FileSecretStoreError> {
-        self.secrets.clear();
-
         match self.store.get(&self.location).await {
             Ok(response) => {
                 let meta = response.meta.clone();
                 let bytes = response.bytes().await?;
                 let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+
+                self.secrets
+                    .retain(|name, _| snapshot.secrets.contains_key(name.as_str()));
 
                 for (name, value) in snapshot.secrets {
                     self.secrets.insert(SecretName::new_unchecked(name), value);
@@ -203,7 +215,10 @@ impl FileSecretStore {
                     version: meta.version,
                 }))
             }
-            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+            Err(ObjectStoreError::NotFound { .. }) => {
+                self.secrets.clear();
+                Ok(None)
+            }
             Err(e) => Err(e.into()),
         }
     }

@@ -2,7 +2,7 @@ mod common;
 
 use chrono::DateTime;
 use common::TestEnvironment;
-use se_metadata::{CatalogId, TaskFailureCode};
+use se_metadata::{CatalogId, TaskCompletion, TaskFailureCode};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -692,7 +692,9 @@ async fn table_status_tracks_wal_gc_failure_and_recovery() -> Result<(), Box<dyn
         .claim_task(Uuid::from_u128(2))
         .await?
         .ok_or("missing wal gc retry")?;
-    env.metadata.complete_wal_cleanup(&gc_retry.token).await?;
+    env.metadata
+        .complete_task(&gc_retry.token, TaskCompletion::GarbageCollectWal)
+        .await?;
 
     let recovered = env.metadata.table_status(&catalog, table).await?;
     insta::assert_yaml_snapshot!((&recovered.health, &recovered.maintenance.wal_gc), @r#"

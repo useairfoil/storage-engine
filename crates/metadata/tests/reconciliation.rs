@@ -8,15 +8,14 @@ use iceberg::{
     TableCommit, TableIdent, TableRequirement,
     spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Struct},
     table::Table,
-    transaction::Transaction,
 };
 use se_common::clock::SystemClock;
 use se_iceberg::testing::{CommitFault, test_table};
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, DataFileMetadata,
+    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, DataFileMetadata,
     DeletionVectorMetadata, DeletionVectorReplacement, MaterializationResult, PreparedCommit,
-    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, RestCatalogConfig, Task,
-    TaskAssignment,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationOutcome,
+    RestCatalogConfig, TaskClaim, TaskCompletion, TaskToken,
 };
 use uuid::Uuid;
 
@@ -40,12 +39,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
 
     // Publish two files in revision 1, then claim its reconciliation plan.
     fixture.materialize_files(&["first", "second"]).await?;
-    let first = fixture.claim_reconciliation(2).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&first.token)
-        .await?;
+    let (first, input) = fixture.claim_reconciliation(2).await?;
 
     insta::assert_compact_debug_snapshot!(
         (
@@ -57,7 +51,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
         @r#"(0, 1, None, ["memory://table/data/first.parquet", "memory://table/data/second.parquet"])"#
     );
 
-    // Same worker gets the same assignment; other workers are excluded.
+    // Same worker gets the same claim; other workers are excluded.
     assert_eq!(
         fixture
             .env
@@ -73,19 +67,13 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
 
     // Materializing revision 2 must not alter the pinned plan or its input.
     fixture.materialize_files(&["third"]).await?;
-    let fixed = fixture
-        .env
-        .metadata
-        .reconciliation_input(&first.token)
-        .await?;
+    let (_, fixed) = fixture.reclaim_reconciliation(&first.token).await?;
     assert_eq!(fixed.plan, input.plan);
     assert_eq!(fixed.files, input.files);
 
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(&first.token, prepared)
+        .commit_reconciliation(&first.token, prepared)
         .await?;
 
     insta::assert_compact_debug_snapshot!(
@@ -95,12 +83,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
 
     // The next plan starts from the confirmed snapshot and carries only revision 2.
-    let second = fixture.claim_reconciliation(4).await?;
-    let second_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&second.token)
-        .await?;
+    let (second, second_input) = fixture.claim_reconciliation(4).await?;
     let published = fixture.published_table();
 
     assert_eq!(
@@ -118,9 +101,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
 
     let second_prepared = prepare_append(&published, &second_input).await?;
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(&second.token, second_prepared)
+        .commit_reconciliation(&second.token, second_prepared)
         .await?;
 
     let debug = fixture.debug_table().await?;
@@ -128,8 +109,17 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
         fixture.revisions().await?,
         @"Revisions { reconciled: 2, desired: 2 }"
     );
-    assert!(debug.state.reconciliation.is_none());
-    assert!(debug.state.reconciliation_plan.is_none());
+    assert!(matches!(
+        debug.state.lifecycle,
+        se_metadata::LifecycleState::Active {
+            ingestion: se_metadata::IngestionState::Normal {
+                reconciliation: se_metadata::ReconciliationState::Idle,
+                ..
+            },
+            ..
+        }
+    ));
+    assert!(debug.state.reconciliation_plan().is_none());
     assert!(debug.prepared_commit.is_none());
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
 
@@ -154,24 +144,14 @@ async fn rejects_invalid_prepared_commits_and_external_branch_conflicts()
     let fixture = ReconciliationFixture::new().await?;
 
     fixture.materialize_files(&["first", "second"]).await?;
-    let task = fixture.claim_reconciliation(2).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&task.token)
-        .await?;
+    let (task, input) = fixture.claim_reconciliation(2).await?;
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
 
     // Prepared commits missing required Iceberg assertions are rejected before contacting catalog.
     let mut invalid = prepared.clone();
     invalid.requirements.clear();
     insta::assert_compact_debug_snapshot!(
-        fixture
-            .env
-            .metadata
-            .complete_reconciliation(&task.token, invalid)
-            .await
-            .err(),
+        fixture.commit_reconciliation(&task.token, invalid).await.err(),
         @"Some(InvalidPreparedCommit)"
     );
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"0");
@@ -190,9 +170,7 @@ async fn rejects_invalid_prepared_commits_and_external_branch_conflicts()
 
     insta::assert_compact_debug_snapshot!(
         fixture
-            .env
-            .metadata
-            .complete_reconciliation(&task.token, prepared)
+            .commit_reconciliation(&task.token, prepared)
             .await
             .err(),
         @"Some(ReconciliationConflict)"
@@ -215,12 +193,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
     let mut fixture = ReconciliationFixture::new().await?;
 
     fixture.materialize_files(&["first", "second"]).await?;
-    let first = fixture.claim_reconciliation(2).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&first.token)
-        .await?;
+    let (first, input) = fixture.claim_reconciliation(2).await?;
     fixture.materialize_files(&["third"]).await?;
 
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
@@ -231,9 +204,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
         .server
         .fail_next_commit(CommitFault::ApplyThenFail);
     let error = fixture
-        .env
-        .metadata
-        .complete_reconciliation(&first.token, prepared.clone())
+        .commit_reconciliation(&first.token, prepared.clone())
         .await
         .unwrap_err();
     assert!(matches!(error, se_metadata::Error::Iceberg(_)));
@@ -257,23 +228,19 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
         .await?
         .ok_or("missing recovered reconciliation")?;
 
-    assert_eq!(recovered.task, first.task);
+    let ClaimedTask::Reconcile(saved) = recovered.task else {
+        return Err("expected recovered reconciliation".into());
+    };
+    assert_eq!(saved.plan, input.plan);
+    assert_eq!(saved.files, input.files);
     assert_ne!(recovered.token.attempt_id, first.token.attempt_id);
     insta::assert_compact_debug_snapshot!(
         fixture
-            .env
-            .metadata
-            .complete_reconciliation(&first.token, prepared.clone())
+            .commit_reconciliation(&first.token, prepared.clone())
             .await
             .err(),
         @"Some(TaskFenced)"
     );
-
-    let saved = fixture
-        .env
-        .metadata
-        .reconciliation_input(&recovered.token)
-        .await?;
     assert_eq!(saved.prepared.as_ref(), Some(&prepared));
 
     // Retrying with a different prepared payload is rejected.
@@ -283,9 +250,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
         .push(TableRequirement::DefaultSpecIdMatch { default_spec_id: 0 });
     insta::assert_compact_debug_snapshot!(
         fixture
-            .env
-            .metadata
-            .complete_reconciliation(&recovered.token, different)
+            .commit_reconciliation(&recovered.token, different)
             .await
             .err(),
         @"Some(InvalidPreparedCommit)"
@@ -293,9 +258,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
 
     // Completing with the saved payload observes the marker without sending a duplicate commit.
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(
+        .commit_reconciliation(
             &recovered.token,
             saved.prepared.ok_or("missing prepared commit")?,
         )
@@ -308,12 +271,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
 
     // A failure before catalog mutation is retried with the exact saved payload.
-    let next = fixture.claim_reconciliation(5).await?;
-    let next_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&next.token)
-        .await?;
+    let (next, next_input) = fixture.claim_reconciliation(5).await?;
     let next_prepared = prepare_append(&fixture.published_table(), &next_input).await?;
 
     fixture
@@ -321,18 +279,14 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
         .server
         .fail_next_commit(CommitFault::FailBeforeApply);
     let error = fixture
-        .env
-        .metadata
-        .complete_reconciliation(&next.token, next_prepared.clone())
+        .commit_reconciliation(&next.token, next_prepared.clone())
         .await
         .unwrap_err();
     assert!(matches!(error, se_metadata::Error::Iceberg(_)));
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"1");
 
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(&next.token, next_prepared)
+        .commit_reconciliation(&next.token, next_prepared)
         .await?;
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
     insta::assert_compact_debug_snapshot!(
@@ -367,12 +321,7 @@ async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_over
         ])
         .await?;
 
-    let task = fixture.claim_reconciliation(6).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&task.token)
-        .await?;
+    let (task, input) = fixture.claim_reconciliation(6).await?;
 
     insta::assert_compact_debug_snapshot!(
         (
@@ -389,12 +338,7 @@ async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_over
     let published = fixture.published_table();
     let append = prepare_append(&published, &input).await?;
     insta::assert_compact_debug_snapshot!(
-        fixture
-            .env
-            .metadata
-            .complete_reconciliation(&task.token, append)
-            .await
-            .err(),
+        fixture.commit_reconciliation(&task.token, append).await.err(),
         @"Some(InvalidPreparedCommit)"
     );
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"1");
@@ -411,28 +355,21 @@ async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_over
         .server
         .fail_next_commit(CommitFault::ApplyThenFail);
     let error = fixture
-        .env
-        .metadata
-        .complete_reconciliation(&task.token, prepared.clone())
+        .commit_reconciliation(&task.token, prepared.clone())
         .await
         .unwrap_err();
     assert!(matches!(error, se_metadata::Error::Iceberg(_)));
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
     assert_eq!(
         fixture
-            .env
-            .metadata
-            .reconciliation_input(&task.token)
+            .reclaim_reconciliation(&task.token)
             .await?
+            .1
             .prepared,
         Some(prepared.clone())
     );
 
-    fixture
-        .env
-        .metadata
-        .complete_reconciliation(&task.token, prepared)
-        .await?;
+    fixture.commit_reconciliation(&task.token, prepared).await?;
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
     insta::assert_compact_debug_snapshot!(
         fixture.revisions().await?,
@@ -503,12 +440,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
         }])
         .await?;
 
-    let pinned = fixture.claim_reconciliation(7).await?;
-    let pinned_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&pinned.token)
-        .await?;
+    let (pinned, pinned_input) = fixture.claim_reconciliation(7).await?;
     insta::assert_debug_snapshot!(
         (
             pinned_input.plan.base_revision,
@@ -568,11 +500,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
     }
 
     // MVCC removed_revision advances to Some(4), but visibility at target revision 3 is unchanged.
-    let fixed = fixture
-        .env
-        .metadata
-        .reconciliation_input(&pinned.token)
-        .await?;
+    let (_, fixed) = fixture.reclaim_reconciliation(&pinned.token).await?;
     assert_eq!(fixed.plan, pinned_input.plan);
     assert_eq!(fixed.removed_vectors, pinned_input.removed_vectors);
     insta::assert_debug_snapshot!(fixed.added_vectors, @r#"
@@ -596,9 +524,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
 
     let prepared_pinned = prepare_vectors(&fixture.published_table(), &fixed).await?;
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(&pinned.token, prepared_pinned)
+        .commit_reconciliation(&pinned.token, prepared_pinned)
         .await?;
     insta::assert_compact_debug_snapshot!(
         fixture.revisions().await?,
@@ -629,12 +555,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
     "#);
 
     // Next plan batches revisions 4 and 5: skips unpublished first-v3 and untouched baseline.
-    let batched = fixture.claim_reconciliation(8).await?;
-    let batched_input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&batched.token)
-        .await?;
+    let (batched, batched_input) = fixture.claim_reconciliation(8).await?;
     insta::assert_debug_snapshot!(
         (
             batched_input.plan.base_revision,
@@ -684,9 +605,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
 
     let prepared_batched = prepare_vectors(&fixture.published_table(), &batched_input).await?;
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(&batched.token, prepared_batched)
+        .commit_reconciliation(&batched.token, prepared_batched)
         .await?;
 
     insta::assert_compact_debug_snapshot!(
@@ -729,7 +648,7 @@ async fn reconciliation_completion_clears_previous_failure()
     let fixture = ReconciliationFixture::new().await?;
     fixture.materialize_files(&["a.parquet"]).await?;
 
-    let first = fixture.claim_reconciliation(1).await?;
+    let (first, _) = fixture.claim_reconciliation(1).await?;
     fixture
         .env
         .metadata
@@ -753,17 +672,10 @@ async fn reconciliation_completion_clears_previous_failure()
         consecutive_failures: 1
     "#);
 
-    let second = fixture.claim_reconciliation(2).await?;
-    let input = fixture
-        .env
-        .metadata
-        .reconciliation_input(&second.token)
-        .await?;
+    let (second, input) = fixture.claim_reconciliation(2).await?;
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
     fixture
-        .env
-        .metadata
-        .complete_reconciliation(&second.token, prepared)
+        .commit_reconciliation(&second.token, prepared)
         .await?;
 
     let recovered = fixture
@@ -785,6 +697,219 @@ async fn reconciliation_completion_clears_previous_failure()
       lease_expires_at: ~
       failure: ~
     "#
+    );
+
+    fixture.close().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn halt_and_resume_preserves_prepared_reconciliation_and_allows_wal_gc()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ReconciliationFixture::new().await?;
+    let table_uuid = fixture.table.metadata().uuid();
+
+    fixture.materialize_files(&["first"]).await?;
+
+    let (first, input) = fixture.claim_reconciliation(1).await?;
+    let prepared = prepare_append(&fixture.published_table(), &input).await?;
+
+    // Persist PreparedCommit via a failed catalog commit, then halt on a non-transient error.
+    fixture
+        .env
+        .server
+        .fail_next_commit(CommitFault::FailBeforeApply);
+    assert!(
+        fixture
+            .commit_reconciliation(&first.token, prepared.clone())
+            .await
+            .is_err()
+    );
+    fixture
+        .env
+        .metadata
+        .fail_task(
+            &first.token,
+            se_metadata::TaskFailureCode::ReconciliationConflict,
+        )
+        .await?;
+
+    let halted = fixture.debug_table().await?;
+    assert!(matches!(
+        &halted.state.lifecycle,
+        se_metadata::LifecycleState::Halted {
+            suspended: se_metadata::SuspendedWork::Reconciliation {
+                plan,
+                prepared: true,
+            },
+            wal_cleanup: Some(_),
+        } if plan == &input.plan
+    ));
+    assert_eq!(halted.prepared_commit.as_ref(), Some(&prepared));
+
+    // WAL GC continues independently while the table is halted.
+    fixture.advance_clock(60_000);
+    let gc = fixture
+        .env
+        .metadata
+        .claim_task(Uuid::from_u128(2))
+        .await?
+        .ok_or("missing wal gc task while halted")?;
+    assert!(matches!(gc.task, ClaimedTask::GarbageCollectWal { .. }));
+    fixture
+        .env
+        .metadata
+        .complete_task(&gc.token, TaskCompletion::GarbageCollectWal)
+        .await?;
+    assert!(fixture.debug_table().await?.state.wal_cleanup().is_none());
+
+    // Resuming restores ReconciliationState::Prepared with the same pinned plan and commit.
+    fixture
+        .env
+        .metadata
+        .resume_table(&fixture.catalog, table_uuid)
+        .await?;
+    let resumed_debug = fixture.debug_table().await?;
+    assert!(matches!(
+        &resumed_debug.state.lifecycle,
+        se_metadata::LifecycleState::Active {
+            ingestion: se_metadata::IngestionState::Normal {
+                reconciliation: se_metadata::ReconciliationState::Prepared {
+                    plan,
+                    task: se_metadata::ScheduledTask::Waiting { .. },
+                },
+                ..
+            },
+            wal_cleanup: None,
+        } if plan == &input.plan
+    ));
+
+    let (resumed, resumed_input) = fixture.claim_reconciliation(3).await?;
+    assert_eq!(resumed_input.plan, input.plan);
+    assert_eq!(resumed_input.prepared, Some(prepared.clone()));
+
+    fixture
+        .commit_reconciliation(&resumed.token, prepared)
+        .await?;
+    assert_eq!(fixture.debug_table().await?.state.reconciled_revision, 1);
+
+    // Deleting a table in Prepared state clears PreparedCommit immediately.
+    fixture.materialize_files(&["second"]).await?;
+    let (second, second_input) = fixture.claim_reconciliation(4).await?;
+    let second_prepared = prepare_append(&fixture.published_table(), &second_input).await?;
+    fixture
+        .env
+        .server
+        .fail_next_commit(CommitFault::FailBeforeApply);
+    assert!(
+        fixture
+            .commit_reconciliation(&second.token, second_prepared)
+            .await
+            .is_err()
+    );
+    assert!(fixture.debug_table().await?.prepared_commit.is_some());
+
+    fixture
+        .env
+        .metadata
+        .delete_table(&fixture.catalog, table_uuid)
+        .await?;
+    let deleting = fixture.debug_table().await?;
+    assert!(deleting.state.is_deleting());
+    assert!(deleting.prepared_commit.is_none());
+
+    fixture.close().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn prunes_reconciled_revision_indexes_and_superseded_vectors_while_keeping_live_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = ReconciliationFixture::new().await?;
+    let table_uuid = fixture.table.metadata().uuid();
+
+    // Revision 1 publishes two data files; revision-index keys must be pruned on confirmation.
+    fixture.publish_data_files(&["first", "second"]).await?;
+
+    // Revision 2 publishes v1 DVs on both files; revision 3 supersedes first-v1 with first-v2.
+    let first_v1 = sample_vector("first", "first-v1", 1);
+    let second_v1 = sample_vector("second", "second-v1", 1);
+    fixture
+        .publish_vectors(vec![
+            DeletionVectorReplacement {
+                previous: None,
+                current: first_v1.clone(),
+            },
+            DeletionVectorReplacement {
+                previous: None,
+                current: second_v1.clone(),
+            },
+        ])
+        .await?;
+
+    let first_v2 = sample_vector("first", "first-v2", 2);
+    fixture
+        .publish_vectors(vec![DeletionVectorReplacement {
+            previous: Some(first_v1),
+            current: first_v2.clone(),
+        }])
+        .await?;
+
+    // Superseded first-v1 is pruned from metadata; live files and live DVs remain.
+    let debug = fixture.debug_table().await?;
+    let live_file_paths: Vec<&str> = debug
+        .files
+        .iter()
+        .map(|file| file.metadata.path.as_str())
+        .collect();
+    let retained_dvs: Vec<(&str, u64, Option<u64>)> = debug
+        .deletion_vectors
+        .iter()
+        .map(|dv| {
+            (
+                dv.metadata.puffin_path.as_str(),
+                dv.added_revision,
+                dv.removed_revision,
+            )
+        })
+        .collect();
+    insta::assert_yaml_snapshot!((live_file_paths, retained_dvs), @r#"
+    - - "memory://table/data/first.parquet"
+      - "memory://table/data/second.parquet"
+    - - - "memory://table/deletes/first-v2.puffin"
+        - 3
+        - ~
+      - - "memory://table/deletes/second-v1.puffin"
+        - 2
+        - ~
+    "#);
+
+    // Raw revision-index prefixes (0x10 and 0x11) must be completely empty once caught up.
+    for record_type in [0x10_u8, 0x11_u8] {
+        let prefix = [
+            b"\x01".as_slice(),
+            fixture.catalog.as_uuid().as_bytes(),
+            table_uuid.as_bytes(),
+            std::slice::from_ref(&record_type),
+        ]
+        .concat();
+        let mut scan = fixture.env.db.scan_prefix(&prefix, ..).await?;
+        assert!(scan.next().await?.is_none());
+    }
+
+    // Subsequent materialization can still validate and replace a DV on an old live file.
+    let second_v2 = sample_vector("second", "second-v2", 3);
+    fixture
+        .publish_vectors(vec![DeletionVectorReplacement {
+            previous: Some(second_v1),
+            current: second_v2,
+        }])
+        .await?;
+    insta::assert_compact_debug_snapshot!(
+        fixture.revisions().await?,
+        @"Revisions { reconciled: 4, desired: 4 }"
     );
 
     fixture.close().await?;
@@ -885,7 +1010,7 @@ impl ReconciliationFixture {
         let task = common::claim_foreground(&self.env.metadata, Uuid::from_u128(1))
             .await?
             .ok_or("missing materialization")?;
-        let Task::Materialize {
+        let ClaimedTask::Materialize {
             range, schema_id, ..
         } = task.task
         else {
@@ -893,15 +1018,15 @@ impl ReconciliationFixture {
         };
         self.env
             .metadata
-            .complete_materialization(
+            .complete_task(
                 &task.token,
-                MaterializationResult {
+                TaskCompletion::Materialize(MaterializationResult {
                     range,
                     schema_id,
                     index_delta: None,
                     data_files,
                     deletion_vectors,
-                },
+                }),
             )
             .await?;
 
@@ -911,25 +1036,54 @@ impl ReconciliationFixture {
     async fn claim_reconciliation(
         &self,
         worker: u128,
-    ) -> Result<TaskAssignment, Box<dyn std::error::Error>> {
+    ) -> Result<(TaskClaim, ReconciliationInput), Box<dyn std::error::Error>> {
         self.advance_clock(5_000);
         let task = common::claim_foreground(&self.env.metadata, Uuid::from_u128(worker))
             .await?
             .ok_or("missing reconciliation")?;
-        assert!(matches!(task.task, Task::Reconcile { .. }));
+        let ClaimedTask::Reconcile(input) = task.task.clone() else {
+            return Err(format!("expected reconciliation, got {:?}", task.task).into());
+        };
 
-        Ok(task)
+        Ok((task, input))
+    }
+
+    async fn reclaim_reconciliation(
+        &self,
+        token: &TaskToken,
+    ) -> Result<(TaskClaim, ReconciliationInput), Box<dyn std::error::Error>> {
+        let task = self
+            .env
+            .metadata
+            .claim_task(token.worker_id)
+            .await?
+            .ok_or("missing active reconciliation")?;
+        let ClaimedTask::Reconcile(input) = task.task.clone() else {
+            return Err(format!("expected reconciliation, got {:?}", task.task).into());
+        };
+
+        Ok((task, input))
+    }
+
+    async fn commit_reconciliation(
+        &self,
+        token: &TaskToken,
+        commit: PreparedCommit,
+    ) -> Result<(), se_metadata::Error> {
+        self.env
+            .metadata
+            .complete_task(
+                token,
+                TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
+            )
+            .await
     }
 
     async fn publish_data_files(&self, names: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
         self.materialize_files(names).await?;
-        let task = self.claim_reconciliation(100).await?;
-        let input = self.env.metadata.reconciliation_input(&task.token).await?;
+        let (task, input) = self.claim_reconciliation(100).await?;
         let prepared = prepare_append(&self.published_table(), &input).await?;
-        self.env
-            .metadata
-            .complete_reconciliation(&task.token, prepared)
-            .await?;
+        self.commit_reconciliation(&task.token, prepared).await?;
 
         Ok(())
     }
@@ -939,13 +1093,9 @@ impl ReconciliationFixture {
         vectors: Vec<DeletionVectorReplacement>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         self.materialize_vectors(vectors).await?;
-        let task = self.claim_reconciliation(101).await?;
-        let input = self.env.metadata.reconciliation_input(&task.token).await?;
+        let (task, input) = self.claim_reconciliation(101).await?;
         let prepared = prepare_vectors(&self.published_table(), &input).await?;
-        self.env
-            .metadata
-            .complete_reconciliation(&task.token, prepared)
-            .await?;
+        self.commit_reconciliation(&task.token, prepared).await?;
 
         Ok(())
     }
@@ -1028,28 +1178,23 @@ async fn prepare_append(
         );
     }
 
-    let mut action = Transaction::new(table)
-        .fast_append()
-        .set_commit_uuid(input.plan.id)
-        .set_snapshot_properties(HashMap::from([
+    let prepared = se_iceberg::snapshot::prepare_append(
+        table,
+        input.plan.id,
+        files,
+        HashMap::from([
             (RECONCILIATION_ID_PROPERTY.into(), input.plan.id.to_string()),
             (
                 REVISION_PROPERTY.into(),
                 input.plan.target_revision.to_string(),
             ),
-        ]))
-        .add_data_files(files)
-        .prepare(table)
-        .await?;
-
-    let mut requirements = action.take_requirements();
-    requirements.push(TableRequirement::CurrentSchemaIdMatch {
-        current_schema_id: table.metadata().current_schema_id(),
-    });
+        ]),
+    )
+    .await?;
 
     Ok(PreparedCommit {
-        updates: action.take_updates(),
-        requirements,
+        updates: prepared.updates,
+        requirements: prepared.requirements,
     })
 }
 
@@ -1057,7 +1202,7 @@ async fn prepare_vectors(
     table: &Table,
     input: &ReconciliationInput,
 ) -> Result<PreparedCommit, Box<dyn std::error::Error>> {
-    let prepared = se_iceberg::publication::prepare_upsert(
+    let prepared = se_iceberg::snapshot::prepare_upsert(
         table,
         input.plan.id,
         Vec::new(),
@@ -1083,57 +1228,34 @@ async fn prepare_vectors(
 
     Ok(PreparedCommit {
         updates: prepared.updates,
-        requirements: vec![
-            TableRequirement::UuidMatch {
-                uuid: table.metadata().uuid(),
-            },
-            TableRequirement::RefSnapshotIdMatch {
-                r#ref: "main".into(),
-                snapshot_id: input.plan.base_snapshot_id,
-            },
-            TableRequirement::CurrentSchemaIdMatch {
-                current_schema_id: table.metadata().current_schema_id(),
-            },
-        ],
+        requirements: prepared.requirements,
     })
 }
 
 async fn live_manifest_files(
     table: &Table,
 ) -> Result<(Vec<String>, Vec<DeletionVectorMetadata>), Box<dyn std::error::Error>> {
-    let snapshot = table
-        .metadata()
-        .current_snapshot()
-        .ok_or("missing snapshot")?;
-    let manifests = table.manifest_list_reader(snapshot).load().await?;
-    let mut data_files = Vec::new();
-    let mut vectors = Vec::new();
+    let (data, deletes) = se_iceberg::testing::live_manifest_files(table).await?;
+    let mut data_files: Vec<String> = data.into_iter().map(|f| f.file_path().to_owned()).collect();
+    let mut vectors = Vec::with_capacity(deletes.len());
 
-    for manifest in manifests.entries() {
-        let manifest = manifest.load_manifest(table.file_io()).await?;
-        for entry in manifest.entries().iter().filter(|entry| entry.is_alive()) {
-            let file = entry.data_file();
-            if file.content_type() == DataContentType::Data {
-                data_files.push(file.file_path().to_owned());
-            } else {
-                assert_eq!(file.content_type(), DataContentType::PositionDeletes);
-                assert_eq!(file.file_format(), DataFileFormat::Puffin);
-                vectors.push(DeletionVectorMetadata {
-                    puffin_path: file.file_path().to_owned(),
-                    target_file: file
-                        .referenced_data_file()
-                        .ok_or("missing target")?
-                        .to_owned(),
-                    cardinality: file.record_count(),
-                    file_size: file.file_size_in_bytes(),
-                    offset: file.content_offset().ok_or("missing offset")?.try_into()?,
-                    length: file
-                        .content_size_in_bytes()
-                        .ok_or("missing length")?
-                        .try_into()?,
-                });
-            }
-        }
+    for file in deletes {
+        assert_eq!(file.content_type(), DataContentType::PositionDeletes);
+        assert_eq!(file.file_format(), DataFileFormat::Puffin);
+        vectors.push(DeletionVectorMetadata {
+            puffin_path: file.file_path().to_owned(),
+            target_file: file
+                .referenced_data_file()
+                .ok_or("missing target")?
+                .to_owned(),
+            cardinality: file.record_count(),
+            file_size: file.file_size_in_bytes(),
+            offset: file.content_offset().ok_or("missing offset")?.try_into()?,
+            length: file
+                .content_size_in_bytes()
+                .ok_or("missing length")?
+                .try_into()?,
+        });
     }
 
     data_files.sort();
