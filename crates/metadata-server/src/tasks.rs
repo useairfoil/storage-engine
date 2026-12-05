@@ -2,11 +2,11 @@ use std::time::Duration;
 
 use axum::{Extension, Json, extract::State, http::StatusCode};
 use se_metadata::{
-    Metadata, TaskFailureCode, TaskToken,
+    Metadata, PollClaimOutcome, TaskFailureCode, TaskToken,
     http::{ClaimTaskRequest, ClaimTaskResponse, CompleteTaskRequest, FailTaskRequest},
 };
 
-use crate::{TaskPolling, catalog::Error};
+use crate::{STICKY_HANDOFF_GRACE, TaskPolling, catalog::Error};
 
 /// Claims eligible work for `worker_id`, long-polling briefly when no work is ready.
 pub(crate) async fn claim(
@@ -19,20 +19,33 @@ pub(crate) async fn claim(
     tokio::pin!(deadline);
 
     loop {
-        // Enable waiter registration before checking for work so a concurrent notify_one cannot be missed.
-        let notified = polling.worker_notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
+        // Register waiter before checking for work so a concurrent wakeup cannot be missed.
+        let mut waiter = polling.register_waiter(body.worker_id);
 
-        if let Some(attempt) = metadata.try_claim_task(body.worker_id).await? {
-            if attempt.has_more_ready {
-                polling.wake_one();
+        match metadata
+            .try_claim_task_with_grace(body.worker_id, STICKY_HANDOFF_GRACE)
+            .await?
+        {
+            PollClaimOutcome::Claimed(attempt) => {
+                waiter.mark_claimed();
+                if attempt.has_more_ready {
+                    if let Ok(schedule) = metadata.peek_ready_work().await {
+                        polling.dispatch_schedule(schedule);
+                    } else {
+                        polling.wake_one(None);
+                    }
+                }
+                return Ok(Json(Some(ClaimTaskResponse::from(attempt.claim))));
             }
-            return Ok(Json(Some(ClaimTaskResponse::from(attempt.claim))));
+            PollClaimOutcome::Idle { next_grace_at } => {
+                if let Some(grace_at) = next_grace_at {
+                    polling.schedule_wakeup(grace_at);
+                }
+            }
         }
 
         tokio::select! {
-            _ = notified => {}
+            _ = waiter.wait() => {}
             _ = &mut deadline => {
                 return Ok(Json(None));
             }

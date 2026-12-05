@@ -414,6 +414,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
                 pending_bytes: 73_728,
                 pending_deletion_batches: 1,
                 pending_deletion_bytes: 4_096,
+                last_worker_id: None,
             })?,
         ),
         (

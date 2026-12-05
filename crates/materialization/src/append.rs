@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use futures::StreamExt;
 use iceberg::table::Table;
 use object_store::ObjectStore;
 use se_iceberg::schema::{SchemaExt, TableMode};
@@ -7,7 +8,9 @@ use se_metadata::{MaterializationResult, WalRange};
 use se_metadata_client::Heartbeat;
 use se_wal::BatchRead;
 
-use crate::{Error, Result, read::read_batches, write::write_data_files};
+use crate::{
+    Error, Result, read::read_batch_stream, sort::plan_append_stream, write::DataFileStreamWriter,
+};
 
 /// Writes an assigned WAL range to data files without committing or acknowledging it.
 pub async fn run(
@@ -35,10 +38,27 @@ pub async fn run(
         return Err(Error::PartitionedTableUnsupported);
     }
 
-    let record_batches =
-        read_batches(table, wal, object_store, range, schema_id, &heartbeat).await?;
+    let wal_stream = read_batch_stream(
+        table,
+        wal,
+        object_store,
+        range,
+        schema_id,
+        heartbeat.clone(),
+    )?;
+    let (mut stream, error_slot) =
+        plan_append_stream(wal_stream, schema, table.metadata().default_sort_order())?;
 
-    let (data_files, _) = write_data_files(record_batches, schema, table, &heartbeat).await?;
+    let mut writer = DataFileStreamWriter::new(table, schema).await?;
+    while let Some(batch) = stream.next().await {
+        let batch = batch.map_err(|err| error_slot.unwrap_err(err))?;
+        if batch.num_rows() > 0 {
+            writer.write(batch).await?;
+            heartbeat.beat().await?;
+        }
+    }
+    let data_files = writer.close().await?;
+    heartbeat.beat().await?;
 
     Ok(MaterializationResult {
         range,

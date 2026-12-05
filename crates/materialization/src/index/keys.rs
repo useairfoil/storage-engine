@@ -20,6 +20,8 @@ pub(super) enum RecordType {
     PreparedDelta = 0x05,
     // Key: RecordType::PreparedRebaseDelta + attempt_id: UUID; value: PreparedRebaseDelta.
     PreparedRebaseDelta = 0x06,
+    // Key: RecordType::PreparedDeltaChunk + attempt_id: UUID + seq: u32; value: PreparedDeltaChunk.
+    PreparedDeltaChunk = 0x07,
 }
 
 /// Encodes the singleton format version key.
@@ -68,6 +70,15 @@ pub(super) fn prepared_rebase_delta_key(attempt_id: Uuid) -> Bytes {
     bytes.freeze()
 }
 
+/// Encodes a staged delta chunk key for an attempt UUID and chunk sequence.
+pub(super) fn prepared_delta_chunk_key(attempt_id: Uuid, seq: u32) -> Bytes {
+    let mut bytes = BytesMut::with_capacity(1 + 16 + 4);
+    bytes.put_u8(RecordType::PreparedDeltaChunk as u8);
+    bytes.extend_from_slice(attempt_id.as_bytes());
+    bytes.put_u32(seq);
+    bytes.freeze()
+}
+
 impl RecordType {
     fn prefix(self) -> BytesMut {
         BytesMut::from([self as u8].as_slice())
@@ -99,6 +110,10 @@ mod tests {
         insta::assert_snapshot!(
             hex::encode(prepared_rebase_delta_key(attempt_id)),
             @"0600000000000000000123456789abcdef"
+        );
+        insta::assert_snapshot!(
+            hex::encode(prepared_delta_chunk_key(attempt_id, 42)),
+            @"0700000000000000000123456789abcdef0000002a"
         );
     }
 
@@ -138,6 +153,14 @@ mod tests {
                 vec![
                     prepared_rebase_delta_key(attempt_a),
                     prepared_rebase_delta_key(attempt_b),
+                ],
+            ),
+            (
+                RecordType::PreparedDeltaChunk,
+                vec![
+                    prepared_delta_chunk_key(attempt_a, 0),
+                    prepared_delta_chunk_key(attempt_a, 1),
+                    prepared_delta_chunk_key(attempt_b, 0),
                 ],
             ),
         ];

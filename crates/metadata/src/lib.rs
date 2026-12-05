@@ -46,13 +46,17 @@ pub use status::{
 };
 pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
-    ClaimedTask, MaterializationResult, PendingRebase, PreparedCommit, RECONCILIATION_ID_PROPERTY,
-    REVISION_PROPERTY, ReadyWorkSchedule, RebaseRequest, RebaseResult, ReconciliationInput,
-    ReconciliationOutcome, ReconciliationPlan, Task, TaskAssignment, TaskClaim, TaskClaimAttempt,
-    TaskCompletion, TaskFailureCode, TaskToken, WorkNotification,
+    ClaimedTask, MaterializationResult, PendingRebase, PollClaimOutcome, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReadyWorkSchedule, RebaseRequest, RebaseResult,
+    ReconciliationInput, ReconciliationOutcome, ReconciliationPlan, Task, TaskAssignment,
+    TaskClaim, TaskClaimAttempt, TaskCompletion, TaskFailureCode, TaskToken, WorkNotification,
 };
 use tracing::instrument;
-pub use wal::{BatchDescriptor, BatchMetadata, WalDeletion, WalRange};
+use uuid::Uuid;
+pub use wal::{
+    BatchDescriptor, BatchMetadata, MAX_MATERIALIZATION_BATCHES, MAX_MATERIALIZATION_BYTES,
+    WalDeletion, WalRange,
+};
 
 pub const FORMAT_VERSION: u32 = 2;
 
@@ -230,6 +234,15 @@ impl Metadata {
         scheduled: [Option<DateTime<Utc>>; 4],
         now: DateTime<Utc>,
     ) {
+        self.notify_work_scheduled_with_affinity(scheduled, now, None);
+    }
+
+    pub(crate) fn notify_work_scheduled_with_affinity(
+        &self,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+        sticky_worker: Option<Uuid>,
+    ) {
         let mut ready_now = false;
         let mut next_future_at: Option<DateTime<Utc>> = None;
 
@@ -245,9 +258,12 @@ impl Metadata {
             return;
         }
 
+        let materialize_ready =
+            scheduled[state::TaskKind::Materialize.tag() as usize].is_some_and(|at| at <= now);
         let notification = WorkNotification {
             ready_now,
             next_future_at,
+            preferred_worker: materialize_ready.then_some(sticky_worker).flatten(),
         };
         let active: Vec<Arc<WorkListener>> = {
             // PANIC: work_listeners mutex is only held briefly to snapshot live Weak pointers.

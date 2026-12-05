@@ -104,7 +104,9 @@ impl Metadata {
             )?;
             let index_delta = result.index_delta.map(|id| IndexDelta { id, range });
 
-            let next_sequence = wal::retire_wal_range(&tx, &table, range, now).await?;
+            let sticky_worker = index_delta.as_ref().map(|_| token.worker_id);
+            let retired =
+                wal::retire_wal_range(&tx, &table, range, schema_id, sticky_worker, now).await?;
 
             let mut machine = TableStateMachine::from_state(table, work);
             machine.complete_materialization(
@@ -113,14 +115,15 @@ impl Metadata {
                     materialized_next: range.end,
                     desired_revision: revision,
                     index_delta,
-                    next_sequence,
+                    next_sequence: retired.next_sequence,
+                    capped: retired.capped,
                 },
                 now,
             )?;
             let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
+                self.notify_work_scheduled_with_affinity(scheduled, now, sticky_worker);
                 return Ok(());
             }
         }

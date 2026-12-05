@@ -11,7 +11,7 @@ use se_metadata::{
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::{PreparedDelta, PreparedRebaseDelta, RowLocation, VectorState, pb};
+use super::{PreparedDelta, PreparedDeltaChunk, PreparedRebaseDelta, RowLocation, VectorState, pb};
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,12 +382,7 @@ impl ProtoValue for PreparedDelta {
         Ok(pb::PreparedDelta {
             result: Some(self.result.to_proto()?),
             identifiers: to_identifier_fields(&self.identifiers),
-            rows: to_row_entries(&self.rows)?,
-            vectors: self
-                .vectors
-                .iter()
-                .map(ProtoValue::to_proto)
-                .collect::<Result<_>>()?,
+            chunk_count: self.chunk_count,
         })
     }
 
@@ -399,12 +394,7 @@ impl ProtoValue for PreparedDelta {
                     .ok_or(Error::InvalidEncoding("missing materialization result"))?,
             )?,
             identifiers: from_identifier_fields(proto.identifiers),
-            rows: from_row_entries(proto.rows)?,
-            vectors: proto
-                .vectors
-                .into_iter()
-                .map(ProtoValue::from_proto)
-                .collect::<Result<_>>()?,
+            chunk_count: proto.chunk_count,
         })
     }
 }
@@ -417,13 +407,8 @@ impl ProtoValue for PreparedRebaseDelta {
             result: Some(self.result.to_proto()?),
             applied_through: self.applied_through,
             expected_rebase_seq: self.expected_rebase_seq,
-            rows: to_row_entries(&self.rows)?,
             removed_vectors: self.removed_vectors.clone(),
-            vectors: self
-                .vectors
-                .iter()
-                .map(ProtoValue::to_proto)
-                .collect::<Result<_>>()?,
+            chunk_count: self.chunk_count,
         })
     }
 
@@ -436,8 +421,29 @@ impl ProtoValue for PreparedRebaseDelta {
             )?,
             applied_through: proto.applied_through,
             expected_rebase_seq: proto.expected_rebase_seq,
-            rows: from_row_entries(proto.rows)?,
             removed_vectors: proto.removed_vectors,
+            chunk_count: proto.chunk_count,
+        })
+    }
+}
+
+impl ProtoValue for PreparedDeltaChunk {
+    type Proto = pb::PreparedDeltaChunk;
+
+    fn to_proto(&self) -> Result<Self::Proto> {
+        Ok(pb::PreparedDeltaChunk {
+            rows: to_row_entries(&self.rows)?,
+            vectors: self
+                .vectors
+                .iter()
+                .map(ProtoValue::to_proto)
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn from_proto(proto: Self::Proto) -> Result<Self> {
+        Ok(Self {
+            rows: from_row_entries(proto.rows)?,
             vectors: proto
                 .vectors
                 .into_iter()
@@ -598,10 +604,15 @@ mod tests {
                 }],
             },
             identifiers: vec![(1, "long".into())],
-            rows: vec![(vec![0x00, 0x01], location.clone())],
-            vectors: vec![vector.clone()],
+            chunk_count: 3,
         };
         assert_eq!(decode::<PreparedDelta>(&encode(&prepared)?)?, prepared);
+
+        let chunk = PreparedDeltaChunk {
+            rows: vec![(vec![0x00, 0x01], location)],
+            vectors: vec![vector.clone()],
+        };
+        assert_eq!(decode::<PreparedDeltaChunk>(&encode(&chunk)?)?, chunk);
 
         let rebase = PreparedRebaseDelta {
             result: RebaseResult {
@@ -609,14 +620,13 @@ mod tests {
                 index_delta: Uuid::from_u128(11),
                 deletion_vectors: vec![DeletionVectorReplacement {
                     previous: None,
-                    current: vector.metadata.clone(),
+                    current: vector.metadata,
                 }],
             },
             applied_through: 25,
             expected_rebase_seq: 1,
-            rows: vec![(vec![0x00, 0x02], location)],
             removed_vectors: vec!["data/old.parquet".into()],
-            vectors: vec![vector],
+            chunk_count: 2,
         };
         assert_eq!(decode::<PreparedRebaseDelta>(&encode(&rebase)?)?, rebase);
 
@@ -716,17 +726,13 @@ mod tests {
         ));
 
         assert!(matches!(
-            decode::<PreparedDelta>(
-                &pb::PreparedDelta {
-                    result: Some(pb::MaterializationResult {
-                        range: Some(pb::WalRange { start: 0, end: 1 }),
-                        ..Default::default()
-                    }),
+            decode::<PreparedDeltaChunk>(
+                &pb::PreparedDeltaChunk {
                     rows: vec![pb::RowEntry {
                         key: vec![0x01],
                         location: None,
                     }],
-                    ..Default::default()
+                    vectors: Vec::new(),
                 }
                 .encode_to_vec()
             ),

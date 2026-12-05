@@ -37,7 +37,7 @@ use se_metadata_client::{HttpMetadataClient, MetadataClient, WalClient};
 use se_reconciliation::testing::reconcile_once;
 use se_secret_store::testing::MockSecretStore;
 use se_wal::{Producer, ProducerOptions};
-use se_worker::Worker;
+use se_worker::{Worker, WorkerOptions};
 use slatedb::Db;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -251,6 +251,7 @@ impl WorkerHarness {
                 self.metadata_client.clone(),
                 self.store.clone(),
                 self.storage_factory.clone(),
+                WorkerOptions::default(),
                 self.clock.clone(),
             );
             self.workers

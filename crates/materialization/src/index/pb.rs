@@ -165,10 +165,8 @@ pub(super) struct PreparedDelta {
     pub result: Option<MaterializationResult>,
     #[prost(message, repeated, tag = "2")]
     pub identifiers: Vec<IdentifierField>,
-    #[prost(message, repeated, tag = "3")]
-    pub rows: Vec<RowEntry>,
-    #[prost(message, repeated, tag = "4")]
-    pub vectors: Vec<VectorState>,
+    #[prost(uint32, tag = "3")]
+    pub chunk_count: u32,
 }
 
 #[derive(Message)]
@@ -179,11 +177,17 @@ pub(super) struct PreparedRebaseDelta {
     pub applied_through: u64,
     #[prost(uint64, tag = "3")]
     pub expected_rebase_seq: u64,
-    #[prost(message, repeated, tag = "4")]
-    pub rows: Vec<RowEntry>,
-    #[prost(string, repeated, tag = "5")]
+    #[prost(string, repeated, tag = "4")]
     pub removed_vectors: Vec<String>,
-    #[prost(message, repeated, tag = "6")]
+    #[prost(uint32, tag = "5")]
+    pub chunk_count: u32,
+}
+
+#[derive(Message)]
+pub(super) struct PreparedDeltaChunk {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: Vec<RowEntry>,
+    #[prost(message, repeated, tag = "2")]
     pub vectors: Vec<VectorState>,
 }
 

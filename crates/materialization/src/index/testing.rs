@@ -9,14 +9,19 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    PreparedDelta, PreparedRebaseDelta, RowLocation, VectorState,
+    PreparedDelta, PreparedDeltaChunk, PreparedRebaseDelta, RowLocation, VectorState,
     keys::{
-        epoch_key, format_version_key, prepared_delta_key, prepared_rebase_delta_key, row_key,
-        state_key, vector_key,
+        epoch_key, format_version_key, prepared_delta_chunk_key, prepared_delta_key,
+        prepared_rebase_delta_key, row_key, state_key, vector_key,
     },
     values::{EpochValue, FormatVersionValue, IndexStateValue, Value, decode, encode},
 };
-use crate::{Error, INDEX_FORMAT_VERSION, Result};
+use crate::{
+    Error, INDEX_FORMAT_VERSION, Result,
+    sort::{reset_test_spill_count, set_test_sort_memory_limit, test_spill_count},
+};
+
+pub struct SortSpillGuard;
 
 #[derive(Serialize, Deserialize)]
 pub struct GoldenFixture {
@@ -32,6 +37,7 @@ struct DecodedFixture {
     row_location: RowLocation,
     vector_state: VectorState,
     prepared_delta: PreparedDelta,
+    prepared_delta_chunk: PreparedDeltaChunk,
     prepared_rebase_delta: PreparedRebaseDelta,
 }
 
@@ -44,6 +50,7 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
         row_location: decode_hex(&fixture.values, "row_location")?,
         vector_state: decode_hex(&fixture.values, "vector_state")?,
         prepared_delta: decode_hex(&fixture.values, "prepared_delta")?,
+        prepared_delta_chunk: decode_hex(&fixture.values, "prepared_delta_chunk")?,
         prepared_rebase_delta: decode_hex(&fixture.values, "prepared_rebase_delta")?,
     };
 
@@ -69,6 +76,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         (
             "prepared_delta".into(),
             hex::encode(prepared_delta_key(attempt_id)),
+        ),
+        (
+            "prepared_delta_chunk".into(),
+            hex::encode(prepared_delta_chunk_key(attempt_id, 0)),
         ),
         (
             "prepared_rebase_delta".into(),
@@ -145,7 +156,11 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             }],
         },
         identifiers: vec![(1, "long".into()), (2, "string".into())],
-        rows: vec![(row_bytes.clone(), location.clone())],
+        chunk_count: 1,
+    };
+
+    let prepared_delta_chunk = PreparedDeltaChunk {
+        rows: vec![(row_bytes, location.clone())],
         vectors: vec![vector_state.clone()],
     };
 
@@ -160,9 +175,8 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         },
         applied_through: 25,
         expected_rebase_seq: 1,
-        rows: vec![(row_bytes, location.clone())],
         removed_vectors: vec!["data/part-0000.parquet".into()],
-        vectors: vec![vector_state.clone()],
+        chunk_count: 1,
     };
 
     let values = BTreeMap::from([
@@ -185,12 +199,34 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         ("vector_state".into(), encode_hex(&vector_state)?),
         ("prepared_delta".into(), encode_hex(&prepared_delta)?),
         (
+            "prepared_delta_chunk".into(),
+            encode_hex(&prepared_delta_chunk)?,
+        ),
+        (
             "prepared_rebase_delta".into(),
             encode_hex(&prepared_rebase_delta)?,
         ),
     ]);
 
     Ok(GoldenFixture { keys, values })
+}
+
+/// Overrides the DataFusion sort memory pool limit for spill tests until dropped.
+pub fn force_sort_memory_limit(bytes: usize) -> SortSpillGuard {
+    reset_test_spill_count();
+    set_test_sort_memory_limit(Some(bytes));
+    SortSpillGuard
+}
+
+/// Returns the cumulative number of DataFusion sort spill events since `force_sort_memory_limit`.
+pub fn observed_spill_count() -> usize {
+    test_spill_count()
+}
+
+impl Drop for SortSpillGuard {
+    fn drop(&mut self) {
+        set_test_sort_memory_limit(None);
+    }
 }
 
 fn decode_hex<T: Value>(values: &BTreeMap<String, String>, name: &str) -> Result<T> {

@@ -13,8 +13,9 @@ use object_store::{ObjectStore, ObjectStoreExt, memory::InMemory};
 use se_common::clock::SystemClock;
 use se_metadata::{
     AcceptedIndexDelta, CHECKPOINT_INTERVAL_PROPERTY, CatalogId, ClaimedTask, DataFileMetadata,
-    DeletionVectorMetadata, DeletionVectorReplacement, Error, IndexDelta, MaterializationResult,
-    Metadata, TaskClaim, TaskCompletion, WalRange,
+    DeletionVectorMetadata, DeletionVectorReplacement, Error, IndexDelta,
+    MAX_MATERIALIZATION_BATCHES, MAX_MATERIALIZATION_BYTES, MaterializationResult, Metadata,
+    TaskClaim, TaskCompletion, WalRange,
 };
 use slatedb::Db;
 use uuid::Uuid;
@@ -1512,6 +1513,225 @@ async fn retry_backoff_grows_exponentially_caps_at_five_minutes_and_resets_on_co
 
     env.metadata.close().await?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn caps_materialization_ranges_by_batch_count_and_bytes_and_drains_backlog_immediately()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = TestEnvironment::new().await?;
+    let catalog = CatalogId::from(Uuid::from_u128(1));
+    let table = Uuid::from_u128(42);
+    let worker = Uuid::from_u128(1);
+    let ident = env.resolve(&catalog, table).await?;
+
+    // 1. Append MAX_MATERIALIZATION_BATCHES + 10 small batches; first range caps at 256 batches.
+    for idx in 0..(MAX_MATERIALIZATION_BATCHES + 10) {
+        env.metadata
+            .wal_append(
+                &catalog,
+                table,
+                &ident,
+                1,
+                &format!("wal/{idx}"),
+                DateTime::UNIX_EPOCH,
+                64,
+            )
+            .await?;
+    }
+
+    env.clock.set(16_000);
+    let first = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing first capped claim")?;
+    let ClaimedTask::Materialize { range: r1, .. } = first.task else {
+        return Err("expected Materialize".into());
+    };
+    assert_eq!(
+        r1,
+        WalRange {
+            start: 0,
+            end: MAX_MATERIALIZATION_BATCHES,
+        }
+    );
+    common::complete_empty_materialization(&env.metadata, &first).await?;
+
+    // Because the range hit the batch cap, the remaining 10 batches are eligible immediately at 16_000.
+    let second = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing immediate follow-up claim for capped backlog")?;
+    let ClaimedTask::Materialize { range: r2, .. } = second.task else {
+        return Err("expected Materialize".into());
+    };
+    assert_eq!(
+        r2,
+        WalRange {
+            start: MAX_MATERIALIZATION_BATCHES,
+            end: MAX_MATERIALIZATION_BATCHES + 10,
+        }
+    );
+    common::complete_empty_materialization(&env.metadata, &second).await?;
+    insta::assert_debug_snapshot!(env.metadata.claim_task(worker).await?, @"None");
+
+    // 2. Append three 100 MiB batches and one oversized 300 MiB batch (> MAX_MATERIALIZATION_BYTES).
+    let base = MAX_MATERIALIZATION_BATCHES + 10;
+    let hundred_mib = 100 * 1024 * 1024;
+    let oversized = MAX_MATERIALIZATION_BYTES + 44 * 1024 * 1024;
+    for (offset, size) in [
+        (0, hundred_mib),
+        (1, hundred_mib),
+        (2, hundred_mib),
+        (3, oversized),
+    ] {
+        env.metadata
+            .wal_append(
+                &catalog,
+                table,
+                &ident,
+                1,
+                &format!("wal/bytes-{offset}"),
+                DateTime::UNIX_EPOCH,
+                size,
+            )
+            .await?;
+    }
+
+    // Hold reconciliation at 31_000 so worker claims materialization ranges cleanly.
+    env.clock.set(31_000);
+    let _reconcile = env
+        .metadata
+        .claim_task(Uuid::from_u128(99))
+        .await?
+        .ok_or("missing reconcile")?;
+
+    let byte_first = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing byte-capped claim")?;
+    let ClaimedTask::Materialize { range: br1, .. } = byte_first.task else {
+        return Err("expected Materialize".into());
+    };
+    assert_eq!(
+        br1,
+        WalRange {
+            start: base,
+            end: base + 2,
+        }
+    );
+    common::complete_empty_materialization(&env.metadata, &byte_first).await?;
+
+    // Byte-capped remainder is scheduled immediately at 31_000; 100 MiB + 300 MiB > cap so stops at 1 batch.
+    let byte_second = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing second byte-capped claim")?;
+    let ClaimedTask::Materialize { range: br2, .. } = byte_second.task else {
+        return Err("expected Materialize".into());
+    };
+    assert_eq!(
+        br2,
+        WalRange {
+            start: base + 2,
+            end: base + 3,
+        }
+    );
+    common::complete_empty_materialization(&env.metadata, &byte_second).await?;
+
+    // Single oversized batch (> MAX_MATERIALIZATION_BYTES) still claims a 1-batch range and never stalls.
+    let byte_third = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing oversized single-batch claim")?;
+    let ClaimedTask::Materialize { range: br3, .. } = byte_third.task else {
+        return Err("expected Materialize".into());
+    };
+    assert_eq!(
+        br3,
+        WalRange {
+            start: base + 3,
+            end: base + 4,
+        }
+    );
+    common::complete_empty_materialization(&env.metadata, &byte_third).await?;
+    insta::assert_debug_snapshot!(env.metadata.claim_task(worker).await?, @"None");
+
+    env.metadata.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn routes_upsert_materialization_to_sticky_workers_and_falls_back_when_idle()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = TestEnvironment::new().await?;
+    let catalog = CatalogId::from(Uuid::from_u128(1));
+    let table_a = Uuid::from_u128(10);
+    let table_b = Uuid::from_u128(20);
+    let worker_a = Uuid::from_u128(1);
+    let worker_b = Uuid::from_u128(2);
+    let worker_c = Uuid::from_u128(3);
+
+    for table in [table_a, table_b] {
+        env.resolve(&catalog, table).await?;
+        append_wal(&env.metadata, &catalog, table, 1, "wal/0").await?;
+    }
+
+    // Seed sticky affinity: worker_a completes upsert on table_a; worker_b completes upsert on table_b.
+    env.clock.set(16_000);
+    let seed_a = env
+        .metadata
+        .claim_task(worker_a)
+        .await?
+        .ok_or("missing seed_a")?;
+    assert_eq!(seed_a.token.table_uuid, table_a);
+    let seed_b = env
+        .metadata
+        .claim_task(worker_b)
+        .await?
+        .ok_or("missing seed_b")?;
+    assert_eq!(seed_b.token.table_uuid, table_b);
+
+    for seed in [seed_a, seed_b] {
+        let mut res = common::empty_materialization_result(&seed)?;
+        res.index_delta = Some(seed.token.attempt_id);
+        env.metadata
+            .complete_task(&seed.token, TaskCompletion::Materialize(res))
+            .await?;
+    }
+
+    // Drain both reconciliations and queue next checkpoint on both tables at the exact same timestamp.
+    env.clock.set(22_000);
+    let _rec1 = env.metadata.claim_task(Uuid::from_u128(90)).await?;
+    let _rec2 = env.metadata.claim_task(Uuid::from_u128(91)).await?;
+
+    for table in [table_a, table_b] {
+        append_wal(&env.metadata, &catalog, table, 1, "wal/1").await?;
+    }
+    env.clock.set(38_000);
+
+    // Even though table_a sorts before table_b in ReadyWorkKey, worker_b prefers its sticky table_b!
+    let next_b = env
+        .metadata
+        .claim_task(worker_b)
+        .await?
+        .ok_or("missing sticky claim for worker_b")?;
+    assert_eq!(next_b.token.table_uuid, table_b);
+
+    // If worker_a is offline, an unsticky worker_c still claims table_a immediately without starvation.
+    let fallback_a = env
+        .metadata
+        .claim_task(worker_c)
+        .await?
+        .ok_or("missing fallback claim for worker_c")?;
+    assert_eq!(fallback_a.token.table_uuid, table_a);
+
+    env.metadata.close().await?;
     Ok(())
 }
 

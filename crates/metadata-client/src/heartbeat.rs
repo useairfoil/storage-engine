@@ -1,9 +1,10 @@
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, sync::Arc};
 
 use crate::Result;
 
+#[derive(Clone)]
 pub struct Heartbeat {
-    beat: Box<dyn Fn() -> HeartbeatFuture + Send + Sync>,
+    beat: Arc<dyn Fn() -> HeartbeatFuture + Send + Sync>,
 }
 
 type HeartbeatFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
@@ -16,7 +17,7 @@ impl Heartbeat {
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
         Self {
-            beat: Box::new(move || Box::pin(beat())),
+            beat: Arc::new(move || Box::pin(beat())),
         }
     }
 

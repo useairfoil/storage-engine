@@ -25,7 +25,11 @@ use se_common::{
     id::IdGenerator,
     rand::SeRand,
 };
-use se_materialization::{TableIndex, append, rebase, upsert};
+use se_materialization::{
+    TableIndex, append, rebase,
+    testing::{force_sort_memory_limit, observed_spill_count},
+    upsert,
+};
 use se_metadata::{
     AcceptedIndexDelta, CatalogId, DataFileMetadata, ExternalDataFile, IndexDelta,
     IndexRebaseDelta, MaterializationResult, PendingRebase, TaskToken, WalRange,
@@ -607,6 +611,194 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
     let recovered = TableIndex::open("index", store, 3, clock).await?;
     assert_eq!(recovered.applied_through().await?, 1);
     recovered.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemory::new());
+    let wal = Arc::new(InMemoryWal::default());
+    let table = upsert_table(536_870_912)?;
+    let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+    let heartbeat = Heartbeat::new(|| async { Ok(()) });
+    let source = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+
+    let producer = Producer::new(
+        ProducerOptions::default(),
+        CatalogId::from(Uuid::from_u128(1)),
+        table.metadata().uuid(),
+        store.clone(),
+        wal.clone(),
+        source.clone(),
+        0,
+        Arc::new(SeRand::new(99)),
+        clock.clone(),
+    )?;
+
+    // Ingest >4,096 distinct keys (~6,000 keys) with overwrites and wide tenant strings (>3 MiB)
+    // across 12 batches so DataFusion spills under a 1.5 MiB memory pool AND TableIndex splits
+    // staged updates across multiple PreparedDeltaChunk records.
+    let mut expected = BTreeMap::<i64, (String, i64)>::new();
+    for wave in 0..12_i64 {
+        let keys: Vec<i64> = (0..650).map(|i| (wave * 500 + i) % 6_000).collect();
+        let tenants: Vec<String> = keys
+            .iter()
+            .map(|k| format!("tenant-{k:05}-{}", "x".repeat(220)))
+            .collect();
+        let values: Vec<i64> = keys
+            .iter()
+            .enumerate()
+            .map(|(idx, k)| 100_000 - (wave * 10_000 + idx as i64) + k)
+            .collect();
+        for ((&k, t), &v) in keys.iter().zip(&tenants).zip(&values) {
+            expected.insert(k, (t.clone(), v));
+        }
+
+        producer
+            .produce(RecordBatch::try_new(
+                source.clone(),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(tenants)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )?)
+            .await?;
+        producer.flush().await?;
+    }
+
+    // Follow-up overwrite wave targeting keys spread across the initial spilled checkpoint.
+    let overwrite_keys: Vec<i64> = (0..6_000).step_by(50).collect();
+    let overwrite_tenants: Vec<String> = overwrite_keys
+        .iter()
+        .map(|k| format!("tenant-{k:05}-{}", "x".repeat(220)))
+        .collect();
+    let overwrite_values: Vec<i64> = overwrite_keys.iter().map(|k| -k).collect();
+    for ((&k, t), &v) in overwrite_keys
+        .iter()
+        .zip(&overwrite_tenants)
+        .zip(&overwrite_values)
+    {
+        expected.insert(k, (t.clone(), v));
+    }
+    producer
+        .produce(RecordBatch::try_new(
+            source,
+            vec![
+                Arc::new(Int64Array::from(overwrite_keys.clone())),
+                Arc::new(StringArray::from(overwrite_tenants)),
+                Arc::new(Int64Array::from(overwrite_values)),
+            ],
+        )?)
+        .await?;
+    producer.flush().await?;
+    producer.close().await?;
+
+    let index = TableIndex::open("spilled-index", store.clone(), 1, clock.clone()).await?;
+    let first = {
+        let _guard = force_sort_memory_limit(2 * 1024 * 1024);
+        let res = upsert::run(
+            &table,
+            wal.clone(),
+            store.clone(),
+            &upsert_token(&table)?,
+            WalRange { start: 0, end: 12 },
+            0,
+            &index,
+            &heartbeat,
+        )
+        .await?;
+        assert!(
+            observed_spill_count() > 0,
+            "expected DataFusion external sort to spill under 2 MiB memory budget"
+        );
+        res
+    };
+
+    // Inspect raw SlateDB before apply: multiple 0x07 chunk records must exist for the 6,000 keys.
+    index.close().await?;
+    let raw_db = slatedb::Db::open("spilled-index", store.clone()).await?;
+    let mut chunk_scan = raw_db.scan(&[0x07_u8][..]..&[0x08_u8][..]).await?;
+    let mut chunk_records = 0_usize;
+    while chunk_scan.next().await?.is_some() {
+        chunk_records += 1;
+    }
+    assert!(
+        chunk_records >= 2,
+        "expected >= 2 staged delta chunks, got {chunk_records}"
+    );
+    raw_db.close().await?;
+
+    // Reopen, apply chunked delta, and verify rows match Iceberg sort order + LWW oracle.
+    let index = TableIndex::open("spilled-index", store.clone(), 2, clock.clone()).await?;
+    index.apply(&delta_ref(&first)?).await?;
+
+    let first_rows = physical_rows(&table, &first).await?;
+    for pair in first_rows.windows(2) {
+        assert!(pair[0].2 <= pair[1].2, "Iceberg sort order violated");
+    }
+
+    // Apply follow-up overwrites against the chunk-applied index and verify exact DV cardinality.
+    let second = upsert::run(
+        &table,
+        wal,
+        store.clone(),
+        &upsert_token(&table)?,
+        WalRange { start: 12, end: 13 },
+        0,
+        &index,
+        &heartbeat,
+    )
+    .await?;
+    insta::assert_yaml_snapshot!(
+        (
+            first_rows.len(),
+            second.deletion_vectors.len(),
+            second.deletion_vectors[0].current.cardinality,
+        ),
+        @"
+    - 6000
+    - 1
+    - 120
+    "
+    );
+    index.apply(&delta_ref(&second)?).await?;
+    index.close().await?;
+
+    // Verify apply cleaned up all staged delta headers (0x05..0x07) and chunks (0x07).
+    let raw_db = slatedb::Db::open("spilled-index", store).await?;
+    assert!(
+        raw_db
+            .scan(&[0x05_u8][..]..&[0x08_u8][..])
+            .await?
+            .next()
+            .await?
+            .is_none(),
+        "expected applied delta headers and chunks to be reclaimed"
+    );
+    raw_db.close().await?;
+
+    let deleted_positions: std::collections::HashSet<u64> =
+        vector_positions(&table, &second.deletion_vectors[0].current)
+            .await?
+            .into_iter()
+            .collect();
+    let mut actual = BTreeMap::new();
+    for (pos, (k, t, v)) in first_rows.into_iter().enumerate() {
+        if !deleted_positions.contains(&(pos as u64)) {
+            actual.insert(k, (t, v));
+        }
+    }
+    for (k, t, v) in physical_rows(&table, &second).await? {
+        actual.insert(k, (t, v));
+    }
+    assert_eq!(actual, expected);
+
     Ok(())
 }
 

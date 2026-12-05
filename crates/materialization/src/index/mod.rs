@@ -12,6 +12,7 @@ mod values;
 
 use std::{sync::Arc, time::Duration};
 
+use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
 use se_metadata::{
@@ -21,7 +22,7 @@ use se_metadata::{
 #[cfg(feature = "test-util")]
 use serde::Serialize;
 use slatedb::{
-    Db, DbTransaction, IsolationLevel,
+    Db, DbSnapshot, DbTransaction, IsolationLevel,
     config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings},
 };
 use tracing::{Span, instrument};
@@ -29,12 +30,16 @@ use uuid::Uuid;
 
 use self::{
     keys::{
-        epoch_key, format_version_key, prepared_delta_key, prepared_rebase_delta_key, row_key,
-        state_key, vector_key,
+        epoch_key, format_version_key, prepared_delta_chunk_key, prepared_delta_key,
+        prepared_rebase_delta_key, row_key, state_key, vector_key,
     },
     values::{EpochValue, FormatVersionValue, IndexStateValue, Value, decode, encode},
 };
 use crate::{Error, INDEX_FORMAT_VERSION, Result};
+
+const LOOKUP_CONCURRENCY: usize = 64;
+const DELTA_CHUNK_MAX_ROWS: usize = 4_096;
+const DELTA_CHUNK_MAX_BYTES: usize = 512 * 1024;
 
 pub struct TableIndex {
     db: Db,
@@ -42,7 +47,15 @@ pub struct TableIndex {
 }
 
 pub(crate) struct IndexReader {
-    tx: DbTransaction,
+    snapshot: Arc<DbSnapshot>,
+}
+
+pub(crate) struct DeltaStager<'a> {
+    index: &'a TableIndex,
+    attempt_id: Uuid,
+    chunk_count: u32,
+    buffered_bytes: usize,
+    chunk: PreparedDeltaChunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +77,7 @@ pub(crate) struct VectorState {
 pub(crate) struct PreparedDelta {
     pub(crate) result: MaterializationResult,
     pub(crate) identifiers: Vec<(i32, String)>,
-    pub(crate) rows: Vec<(Vec<u8>, RowLocation)>,
-    pub(crate) vectors: Vec<VectorState>,
+    pub(crate) chunk_count: u32,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,8 +86,14 @@ pub(crate) struct PreparedRebaseDelta {
     pub(crate) result: RebaseResult,
     pub(crate) applied_through: u64,
     pub(crate) expected_rebase_seq: u64,
-    pub(crate) rows: Vec<(Vec<u8>, RowLocation)>,
     pub(crate) removed_vectors: Vec<String>,
+    pub(crate) chunk_count: u32,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "test-util", derive(Serialize))]
+pub(crate) struct PreparedDeltaChunk {
+    pub(crate) rows: Vec<(Vec<u8>, RowLocation)>,
     pub(crate) vectors: Vec<VectorState>,
 }
 
@@ -123,6 +141,35 @@ impl TableIndex {
         Ok(index)
     }
 
+    /// Returns the writer fencing epoch currently owned by this index handle.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Advances a warm index handle to `epoch`, failing if fenced by another writer.
+    #[instrument(name = "TableIndex::acquire_epoch", skip_all, fields(epoch))]
+    pub async fn acquire_epoch(&mut self, epoch: u64) -> Result<()> {
+        if epoch < self.epoch {
+            return Err(Error::IndexFenced);
+        }
+
+        let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let key = epoch_key();
+        let previous = read_tx::<EpochValue>(&tx, &key)
+            .await?
+            .map_or(0, |value| value.epoch);
+        if epoch < previous {
+            return Err(Error::IndexFenced);
+        }
+
+        if epoch > previous {
+            tx.put(key, encode(&EpochValue { epoch })?)?;
+            commit(tx).await?;
+        }
+        self.epoch = epoch;
+        Ok(())
+    }
+
     /// Returns the exclusive WAL cursor durably reflected in the committed index.
     pub async fn applied_through(&self) -> Result<u64> {
         Ok(self.state().await?.applied_through)
@@ -149,7 +196,8 @@ impl TableIndex {
             return Ok(());
         }
 
-        let delta: PreparedDelta = read_tx(&tx, &prepared_delta_key(accepted.id))
+        let header_key = prepared_delta_key(accepted.id);
+        let delta: PreparedDelta = read_tx(&tx, &header_key)
             .await?
             .ok_or(Error::InvalidIndexState)?;
         if delta.result.index_delta != Some(accepted.id)
@@ -159,7 +207,8 @@ impl TableIndex {
             return Err(Error::InvalidIndexState);
         }
 
-        write_rows_and_vectors(&tx, &delta.rows, &delta.vectors)?;
+        apply_chunks(&tx, accepted.id, delta.chunk_count).await?;
+        tx.delete(header_key)?;
         state.identifiers = Some(delta.identifiers);
         state.applied_through = accepted.range.end;
         tx.put(state_key(), encode(&state)?)?;
@@ -174,7 +223,8 @@ impl TableIndex {
             return Ok(());
         }
 
-        let delta: PreparedRebaseDelta = read_tx(&tx, &prepared_rebase_delta_key(accepted.id))
+        let header_key = prepared_rebase_delta_key(accepted.id);
+        let delta: PreparedRebaseDelta = read_tx(&tx, &header_key)
             .await?
             .ok_or(Error::InvalidIndexState)?;
         if delta.result.index_delta != accepted.id
@@ -189,7 +239,8 @@ impl TableIndex {
         for target in &delta.removed_vectors {
             tx.delete(vector_key(target))?;
         }
-        write_rows_and_vectors(&tx, &delta.rows, &delta.vectors)?;
+        apply_chunks(&tx, accepted.id, delta.chunk_count).await?;
+        tx.delete(header_key)?;
         state.rebase_seq = accepted.seq;
         tx.put(state_key(), encode(&state)?)?;
         commit(tx).await
@@ -201,31 +252,53 @@ impl TableIndex {
         Ok(())
     }
 
-    pub(crate) async fn reader(&self) -> Result<IndexReader> {
-        Ok(IndexReader {
-            tx: self.transaction().await?,
-        })
-    }
-
-    pub(crate) async fn check_identifiers(&self, identifiers: &[(i32, String)]) -> Result<()> {
-        let state = self.state().await?;
-
-        if state
-            .identifiers
-            .is_some_and(|current| current != identifiers)
+    /// Fences any remote open index writer before table storage deletion.
+    pub async fn fence_for_delete(
+        path: impl Into<Path>,
+        store: Arc<dyn ObjectStore>,
+        clock: Arc<dyn SystemClock>,
+    ) {
+        let path = path.into();
+        let manifest_prefix = path.clone().join("manifest");
+        if store
+            .list(Some(&manifest_prefix))
+            .try_next()
+            .await
+            .ok()
+            .flatten()
+            .is_none()
         {
-            return Err(Error::IdentifierSchemaChanged);
+            return;
         }
 
-        Ok(())
+        if let Ok(db) = Db::builder(path, store)
+            .with_system_clock(clock)
+            .build()
+            .await
+        {
+            let _ = db.close().await;
+        }
     }
 
-    pub(crate) async fn location(&self, key: &[u8]) -> Result<Option<RowLocation>> {
-        self.read(&row_key(key)).await
+    pub(crate) async fn reader(&self) -> Result<IndexReader> {
+        let snapshot = self.db.snapshot().await?;
+        if read_snapshot::<EpochValue>(&snapshot, &epoch_key()).await?
+            != Some(EpochValue { epoch: self.epoch })
+        {
+            return Err(Error::IndexFenced);
+        }
+
+        Ok(IndexReader { snapshot })
     }
 
-    pub(crate) async fn vector(&self, target: &str) -> Result<Option<VectorState>> {
-        self.read(&vector_key(target)).await
+    pub(crate) fn stage_delta(&self, attempt_id: Uuid) -> DeltaStager<'_> {
+        DeltaStager {
+            index: self,
+            attempt_id,
+            chunk_count: 0,
+            buffered_bytes: 0,
+            chunk: PreparedDeltaChunk::default(),
+        }
     }
 
     pub(crate) async fn prepared(&self, id: Uuid) -> Result<Option<MaterializationResult>> {
@@ -237,29 +310,6 @@ impl TableIndex {
         Ok(delta.map(|delta| delta.result))
     }
 
-    pub(crate) async fn prepare(&self, delta: PreparedDelta) -> Result<MaterializationResult> {
-        let id = delta.result.index_delta.ok_or(Error::InvalidIndexState)?;
-        let tx = self.transaction().await?;
-        let state = read_state(&tx).await?;
-        if state.applied_through != delta.result.range.start {
-            return Err(Error::InvalidIndexState);
-        }
-
-        let key = prepared_delta_key(id);
-        if let Some(previous) = read_tx::<PreparedDelta>(&tx, &key).await? {
-            if previous != delta {
-                return Err(Error::InvalidIndexState);
-            }
-            self.db.flush().await?;
-            return Ok(previous.result);
-        }
-
-        tx.put(key, encode(&delta)?)?;
-        commit(tx).await?;
-        // TODO: Reclaim rejected deltas and orphan files once metadata proves they cannot commit.
-        Ok(delta.result)
-    }
-
     pub(crate) async fn prepared_rebase(&self, id: Uuid) -> Result<Option<RebaseResult>> {
         let delta: Option<PreparedRebaseDelta> = self.read(&prepared_rebase_delta_key(id)).await?;
         if delta.is_some() {
@@ -267,30 +317,6 @@ impl TableIndex {
         }
 
         Ok(delta.map(|delta| delta.result))
-    }
-
-    pub(crate) async fn prepare_rebase(&self, delta: PreparedRebaseDelta) -> Result<RebaseResult> {
-        let id = delta.result.index_delta;
-        let tx = self.transaction().await?;
-        let state = read_state(&tx).await?;
-        if state.applied_through != delta.applied_through
-            || state.rebase_seq != delta.expected_rebase_seq
-        {
-            return Err(Error::InvalidIndexState);
-        }
-
-        let key = prepared_rebase_delta_key(id);
-        if let Some(previous) = read_tx::<PreparedRebaseDelta>(&tx, &key).await? {
-            if previous != delta {
-                return Err(Error::InvalidIndexState);
-            }
-            self.db.flush().await?;
-            return Ok(previous.result);
-        }
-
-        tx.put(key, encode(&delta)?)?;
-        commit(tx).await?;
-        Ok(delta.result)
     }
 
     async fn initialize_and_acquire(&self) -> Result<()> {
@@ -341,24 +367,240 @@ impl TableIndex {
     }
 
     async fn state(&self) -> Result<IndexStateValue> {
-        let tx = self.transaction().await?;
-        read_state(&tx).await
+        let snapshot = self.reader().await?;
+        snapshot.state().await
     }
 
     async fn read<T: Value>(&self, key: &[u8]) -> Result<Option<T>> {
-        let tx = self.transaction().await?;
-        read_tx(&tx, key).await
+        let reader = self.reader().await?;
+        read_snapshot(&reader.snapshot, key).await
     }
 }
 
 impl IndexReader {
-    pub(crate) async fn location(&self, key: &[u8]) -> Result<Option<RowLocation>> {
-        read_tx(&self.tx, &row_key(key)).await
+    pub(crate) async fn applied_through(&self) -> Result<u64> {
+        Ok(self.state().await?.applied_through)
+    }
+
+    pub(crate) async fn rebase_seq(&self) -> Result<u64> {
+        Ok(self.state().await?.rebase_seq)
+    }
+
+    pub(crate) async fn check_identifiers(&self, identifiers: &[(i32, String)]) -> Result<()> {
+        let state = self.state().await?;
+
+        if state
+            .identifiers
+            .is_some_and(|current| current != identifiers)
+        {
+            return Err(Error::IdentifierSchemaChanged);
+        }
+
+        Ok(())
+    }
+
+    /// Looks up previous row locations in sorted SST key order with bounded concurrency.
+    pub(crate) async fn locations<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+    ) -> Result<Vec<Option<RowLocation>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].as_ref().cmp(keys[b].as_ref()));
+
+        let mut unique_keys: Vec<bytes::Bytes> = Vec::with_capacity(keys.len());
+        let mut prev_slice: Option<&[u8]> = None;
+        let mut key_to_unique = vec![0_usize; keys.len()];
+        for &orig_idx in &order {
+            let key_bytes = keys[orig_idx].as_ref();
+            let unique_idx = match prev_slice {
+                Some(prev) if prev == key_bytes => unique_keys.len() - 1,
+                _ => {
+                    prev_slice = Some(key_bytes);
+                    let idx = unique_keys.len();
+                    unique_keys.push(row_key(key_bytes));
+                    idx
+                }
+            };
+            key_to_unique[orig_idx] = unique_idx;
+        }
+
+        let unique_locations: Vec<Option<RowLocation>> = stream::iter(unique_keys)
+            .map(|encoded_key| async move { read_snapshot(&self.snapshot, &encoded_key).await })
+            .buffered(LOOKUP_CONCURRENCY)
+            .try_collect()
+            .await?;
+
+        Ok(key_to_unique
+            .into_iter()
+            .map(|unique_idx| unique_locations[unique_idx].clone())
+            .collect())
     }
 
     pub(crate) async fn vector(&self, target: &str) -> Result<Option<VectorState>> {
-        read_tx(&self.tx, &vector_key(target)).await
+        read_snapshot(&self.snapshot, &vector_key(target)).await
     }
+
+    async fn state(&self) -> Result<IndexStateValue> {
+        Ok(read_snapshot(&self.snapshot, &state_key())
+            .await?
+            .unwrap_or_default())
+    }
+}
+
+impl DeltaStager<'_> {
+    pub(crate) async fn push_row(&mut self, key: Vec<u8>, location: RowLocation) -> Result<()> {
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_add(key.len())
+            .saturating_add(location.file.len())
+            .saturating_add(16);
+        self.chunk.rows.push((key, location));
+
+        if self.chunk.rows.len() >= DELTA_CHUNK_MAX_ROWS
+            || self.buffered_bytes >= DELTA_CHUNK_MAX_BYTES
+        {
+            self.flush_chunk().await?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn push_vector(&mut self, vector: VectorState) -> Result<()> {
+        self.buffered_bytes = self
+            .buffered_bytes
+            .saturating_add(vector.bitmap.len())
+            .saturating_add(vector.metadata.target_file.len())
+            .saturating_add(vector.metadata.puffin_path.len())
+            .saturating_add(48);
+        self.chunk.vectors.push(vector);
+
+        if self.buffered_bytes >= DELTA_CHUNK_MAX_BYTES {
+            self.flush_chunk().await?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) async fn finish_materialize(
+        mut self,
+        result: MaterializationResult,
+        identifiers: Vec<(i32, String)>,
+    ) -> Result<MaterializationResult> {
+        let id = result.index_delta.ok_or(Error::InvalidIndexState)?;
+        if id != self.attempt_id {
+            return Err(Error::InvalidIndexState);
+        }
+
+        self.flush_chunk().await?;
+
+        let tx = self.index.transaction().await?;
+        let state = read_state(&tx).await?;
+        if state.applied_through != result.range.start {
+            return Err(Error::InvalidIndexState);
+        }
+
+        let header = PreparedDelta {
+            result,
+            identifiers,
+            chunk_count: self.chunk_count,
+        };
+        let key = prepared_delta_key(id);
+        if let Some(previous) = read_tx::<PreparedDelta>(&tx, &key).await? {
+            if previous.result != header.result || previous.identifiers != header.identifiers {
+                return Err(Error::InvalidIndexState);
+            }
+            self.index.db.flush().await?;
+            return Ok(previous.result);
+        }
+
+        tx.put(key, encode(&header)?)?;
+        commit(tx).await?;
+        // TODO: Reclaim rejected deltas and orphan files once metadata proves they cannot commit.
+        Ok(header.result)
+    }
+
+    pub(crate) async fn finish_rebase(
+        mut self,
+        result: RebaseResult,
+        applied_through: u64,
+        expected_rebase_seq: u64,
+        removed_vectors: Vec<String>,
+    ) -> Result<RebaseResult> {
+        let id = result.index_delta;
+        if id != self.attempt_id {
+            return Err(Error::InvalidIndexState);
+        }
+
+        self.flush_chunk().await?;
+
+        let tx = self.index.transaction().await?;
+        let state = read_state(&tx).await?;
+        if state.applied_through != applied_through || state.rebase_seq != expected_rebase_seq {
+            return Err(Error::InvalidIndexState);
+        }
+
+        let header = PreparedRebaseDelta {
+            result,
+            applied_through,
+            expected_rebase_seq,
+            removed_vectors,
+            chunk_count: self.chunk_count,
+        };
+        let key = prepared_rebase_delta_key(id);
+        if let Some(previous) = read_tx::<PreparedRebaseDelta>(&tx, &key).await? {
+            if previous.result != header.result
+                || previous.applied_through != header.applied_through
+                || previous.expected_rebase_seq != header.expected_rebase_seq
+                || previous.removed_vectors != header.removed_vectors
+            {
+                return Err(Error::InvalidIndexState);
+            }
+            self.index.db.flush().await?;
+            return Ok(previous.result);
+        }
+
+        tx.put(key, encode(&header)?)?;
+        commit(tx).await?;
+        Ok(header.result)
+    }
+
+    async fn flush_chunk(&mut self) -> Result<()> {
+        if self.chunk.rows.is_empty() && self.chunk.vectors.is_empty() {
+            return Ok(());
+        }
+
+        let seq = self.chunk_count;
+        self.chunk_count = self
+            .chunk_count
+            .checked_add(1)
+            .ok_or(Error::InvalidIndexState)?;
+        let chunk = std::mem::take(&mut self.chunk);
+        self.buffered_bytes = 0;
+
+        let tx = self.index.transaction().await?;
+        tx.put(
+            prepared_delta_chunk_key(self.attempt_id, seq),
+            encode(&chunk)?,
+        )?;
+        // Durability is awaited once when finish_materialize / finish_rebase commits the header.
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn apply_chunks(tx: &DbTransaction, attempt_id: Uuid, chunk_count: u32) -> Result<()> {
+    for seq in 0..chunk_count {
+        let key = prepared_delta_chunk_key(attempt_id, seq);
+        let chunk: PreparedDeltaChunk = read_tx(tx, &key).await?.ok_or(Error::InvalidIndexState)?;
+        write_rows_and_vectors(tx, &chunk.rows, &chunk.vectors)?;
+        tx.delete(key)?;
+    }
+
+    Ok(())
 }
 
 fn write_rows_and_vectors(
@@ -383,6 +625,14 @@ async fn read_state(tx: &DbTransaction) -> Result<IndexStateValue> {
 
 async fn read_tx<T: Value>(tx: &DbTransaction, key: &[u8]) -> Result<Option<T>> {
     tx.get(key).await?.map(|value| decode(&value)).transpose()
+}
+
+async fn read_snapshot<T: Value>(snapshot: &DbSnapshot, key: &[u8]) -> Result<Option<T>> {
+    snapshot
+        .get(key)
+        .await?
+        .map(|value| decode(&value))
+        .transpose()
 }
 
 async fn commit(tx: DbTransaction) -> Result<()> {

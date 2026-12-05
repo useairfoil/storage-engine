@@ -39,6 +39,8 @@ pub(crate) struct WalStateValue {
     pub pending_bytes: u64,
     pub pending_deletion_batches: u64,
     pub pending_deletion_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_worker_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,6 +137,7 @@ impl ProtoValue for WalStateValue {
             pending_bytes: self.pending_bytes,
             pending_deletion_batches: self.pending_deletion_batches,
             pending_deletion_bytes: self.pending_deletion_bytes,
+            last_worker_id: self.last_worker_id.map(|id| id.as_bytes().to_vec()),
         })
     }
 
@@ -146,6 +149,11 @@ impl ProtoValue for WalStateValue {
             pending_bytes: proto.pending_bytes,
             pending_deletion_batches: proto.pending_deletion_batches,
             pending_deletion_bytes: proto.pending_deletion_bytes,
+            last_worker_id: proto
+                .last_worker_id
+                .as_deref()
+                .map(decode_uuid)
+                .transpose()?,
         })
     }
 }

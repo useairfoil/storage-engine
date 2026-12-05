@@ -29,7 +29,7 @@ use tracing::instrument;
 use crate::{
     Error, Result, TableIndex,
     iceberg::SchemaExt as _,
-    index::{IndexReader, PreparedRebaseDelta, RowLocation, VectorState},
+    index::{DeltaStager, IndexReader, RowLocation, VectorState},
     upsert::{row_keys_from_columns, write_vector},
 };
 
@@ -43,10 +43,8 @@ struct ExternalVector<'a> {
     bitmap: RoaringTreemap,
 }
 
-#[derive(Default)]
-struct RebaseChanges {
-    rows: Vec<(Vec<u8>, RowLocation)>,
-    vectors: Vec<VectorState>,
+struct RebaseStaging<'a> {
+    stager: DeltaStager<'a>,
     deletion_vectors: Vec<DeletionVectorReplacement>,
 }
 
@@ -72,7 +70,8 @@ pub async fn run(
     index: &TableIndex,
     heartbeat: &Heartbeat,
 ) -> Result<RebaseResult> {
-    let (schema, ids) = validate_rebase_table(table, rebase, applied_through, index).await?;
+    let reader = index.reader().await?;
+    let (schema, ids) = validate_rebase_table(table, rebase, applied_through, &reader).await?;
 
     // Recover an already-prepared rebase payload on exact attempt retry.
     if let Some(result) = index.prepared_rebase(token.attempt_id).await? {
@@ -84,7 +83,7 @@ pub async fn run(
         return Ok(result);
     }
 
-    let expected_rebase_seq = index.rebase_seq().await?;
+    let expected_rebase_seq = reader.rebase_seq().await?;
     heartbeat.beat().await?;
 
     let external_dvs = load_external_vectors(table, &rebase.added_delete_files, heartbeat).await?;
@@ -100,15 +99,16 @@ pub async fn run(
         .map(|file| file.metadata.path.as_str())
         .collect();
 
-    // Hold one verified index snapshot for consistent, low-overhead lookups across all rows.
-    let reader = index.reader().await?;
     let ctx = CompactionContext {
         ids: &ids,
         expected_types: &expected_types,
         removed_files: &removed_files,
         reader: &reader,
     };
-    let mut changes = RebaseChanges::default();
+    let mut staging = RebaseStaging {
+        stager: index.stage_delta(token.attempt_id),
+        deletion_vectors: Vec::new(),
+    };
 
     for added in &rebase.added_data_files {
         remap_compacted_file(
@@ -116,7 +116,7 @@ pub async fn run(
             added,
             &ctx,
             external_dvs.get(added.metadata.path.as_str()),
-            &mut changes,
+            &mut staging,
             heartbeat,
         )
         .await?;
@@ -127,33 +127,32 @@ pub async fn run(
         &external_dvs,
         &added_files,
         &reader,
-        &mut changes,
+        &mut staging,
         heartbeat,
     )
     .await?;
 
     drop(reader);
 
-    let result = index
-        .prepare_rebase(PreparedRebaseDelta {
-            result: RebaseResult {
+    let result = staging
+        .stager
+        .finish_rebase(
+            RebaseResult {
                 rebase_id: rebase.id,
                 index_delta: token.attempt_id,
-                deletion_vectors: changes.deletion_vectors,
+                deletion_vectors: staging.deletion_vectors,
             },
             applied_through,
             expected_rebase_seq,
-            rows: changes.rows,
-            removed_vectors: rebase.removed_data_files.clone(),
-            vectors: changes.vectors,
-        })
+            rebase.removed_data_files.clone(),
+        )
         .await?;
 
     heartbeat.beat().await?;
     Ok(result)
 }
 
-impl RebaseChanges {
+impl RebaseStaging<'_> {
     async fn write_replacement_vector(
         &mut self,
         table: &Table,
@@ -166,19 +165,20 @@ impl RebaseChanges {
             previous,
             current: current.clone(),
         });
-        self.record_vector(current, bitmap)
+        self.record_vector(current, bitmap).await
     }
 
-    fn record_vector(
+    async fn record_vector(
         &mut self,
         metadata: DeletionVectorMetadata,
         bitmap: &RoaringTreemap,
     ) -> Result<()> {
-        self.vectors.push(VectorState {
-            metadata,
-            bitmap: serialize_bitmap(bitmap)?,
-        });
-        Ok(())
+        self.stager
+            .push_vector(VectorState {
+                metadata,
+                bitmap: serialize_bitmap(bitmap)?,
+            })
+            .await
     }
 }
 
@@ -224,14 +224,15 @@ async fn validate_rebase_table<'a>(
     table: &'a Table,
     rebase: &PendingRebase,
     applied_through: u64,
-    index: &TableIndex,
+    reader: &IndexReader,
 ) -> Result<(&'a Schema, Vec<i32>)> {
     let schema = table
         .metadata()
         .schema_by_id(rebase.target_schema_id)
         .ok_or(Error::SchemaMissing(rebase.target_schema_id))?;
 
-    if schema.table_mode() != TableMode::Upsert || index.applied_through().await? != applied_through
+    if schema.table_mode() != TableMode::Upsert
+        || reader.applied_through().await? != applied_through
     {
         return Err(Error::InvalidIndexState);
     }
@@ -245,7 +246,7 @@ async fn validate_rebase_table<'a>(
     }
 
     let identifiers = schema.stable_identifiers()?;
-    index.check_identifiers(&identifiers).await?;
+    reader.check_identifiers(&identifiers).await?;
 
     let ids = identifiers.iter().map(|(id, _)| *id).collect();
     Ok((schema, ids))
@@ -275,7 +276,7 @@ async fn remap_compacted_file(
     added: &ExternalDataFile,
     ctx: &CompactionContext<'_>,
     ext_dv: Option<&ExternalVector<'_>>,
-    changes: &mut RebaseChanges,
+    staging: &mut RebaseStaging<'_>,
     heartbeat: &Heartbeat,
 ) -> Result<()> {
     let path = added.metadata.path.as_str();
@@ -286,23 +287,33 @@ async fn remap_compacted_file(
     let mut row_idx = 0_u64;
 
     for columns in batches {
-        for key in row_keys_from_columns(&columns)? {
+        let keys = row_keys_from_columns(&columns)?;
+        let mut live_rows = Vec::with_capacity(keys.len());
+        for key in keys {
             let pos = row_idx;
             row_idx += 1;
 
-            if ext_dv.is_some_and(|dv| dv.bitmap.contains(pos)) {
-                continue;
+            if !ext_dv.is_some_and(|dv| dv.bitmap.contains(pos)) {
+                live_rows.push((pos, key));
             }
+        }
 
-            match ctx.reader.location(&key).await? {
+        let lookup_keys: Vec<&[u8]> = live_rows.iter().map(|(_, key)| key.as_slice()).collect();
+        let locations = ctx.reader.locations(&lookup_keys).await?;
+
+        for ((pos, key), location) in live_rows.into_iter().zip(locations) {
+            match location {
                 Some(previous) if ctx.removed_files.contains(previous.file.as_str()) => {
-                    changes.rows.push((
-                        key,
-                        RowLocation {
-                            file: added.metadata.path.clone(),
-                            row: pos,
-                        },
-                    ));
+                    staging
+                        .stager
+                        .push_row(
+                            key,
+                            RowLocation {
+                                file: added.metadata.path.clone(),
+                                row: pos,
+                            },
+                        )
+                        .await?;
                 }
                 _ => {
                     // Overwritten or deleted by unreconciled revisions after base_snapshot_id.
@@ -323,11 +334,13 @@ async fn remap_compacted_file(
             new_deleted |= &dv.bitmap;
             dv.metadata.clone()
         });
-        changes
+        staging
             .write_replacement_vector(table, path, previous, &new_deleted)
             .await?;
     } else if let Some(dv) = ext_dv {
-        changes.record_vector(dv.metadata.clone(), &dv.bitmap)?;
+        staging
+            .record_vector(dv.metadata.clone(), &dv.bitmap)
+            .await?;
     }
 
     Ok(())
@@ -338,7 +351,7 @@ async fn reconcile_untouched_vectors(
     external_dvs: &HashMap<&str, ExternalVector<'_>>,
     added_files: &HashSet<&str>,
     reader: &IndexReader,
-    changes: &mut RebaseChanges,
+    staging: &mut RebaseStaging<'_>,
     heartbeat: &Heartbeat,
 ) -> Result<()> {
     for (&target, ext) in external_dvs {
@@ -350,7 +363,7 @@ async fn reconcile_untouched_vectors(
             let local_bitmap = RoaringTreemap::deserialize_from(local.bitmap.as_slice())?;
             if local_bitmap != ext.bitmap {
                 let merged = &ext.bitmap | &local_bitmap;
-                changes
+                staging
                     .write_replacement_vector(table, target, Some(ext.metadata.clone()), &merged)
                     .await?;
                 heartbeat.beat().await?;
@@ -358,7 +371,9 @@ async fn reconcile_untouched_vectors(
             }
         }
 
-        changes.record_vector(ext.metadata.clone(), &ext.bitmap)?;
+        staging
+            .record_vector(ext.metadata.clone(), &ext.bitmap)
+            .await?;
         heartbeat.beat().await?;
     }
 

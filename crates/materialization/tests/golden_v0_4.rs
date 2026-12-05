@@ -9,6 +9,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
     format_version:
       version: 1
     prepared_delta:
+      chunk_count: 1
       identifiers:
         - - 1
           - long
@@ -107,6 +108,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
           end: 25
           start: 10
         schema_id: -7
+    prepared_delta_chunk:
       rows:
         - - - 1
             - 0
@@ -138,6 +140,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             target_file: data/part-0001.parquet
     prepared_rebase_delta:
       applied_through: 25
+      chunk_count: 1
       expected_rebase_seq: 1
       removed_vectors:
         - data/part-0000.parquet
@@ -153,35 +156,6 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             previous: ~
         index_delta: 00000000-0000-0000-0000-000000000007
         rebase_id: 00000000-0000-0000-0000-000000000005
-      rows:
-        - - - 1
-            - 0
-            - 0
-            - 0
-            - 0
-            - 0
-            - 0
-            - 0
-            - 42
-          - file: data/part-0001.parquet
-            row: 42
-      vectors:
-        - bitmap:
-            - 58
-            - 48
-            - 0
-            - 0
-            - 1
-            - 0
-            - 0
-            - 0
-          metadata:
-            cardinality: 3
-            file_size: 256
-            length: 64
-            offset: 16
-            puffin_path: dv/0001.puffin
-            target_file: data/part-0001.parquet
     row_location:
       file: data/part-0001.parquet
       row: 42

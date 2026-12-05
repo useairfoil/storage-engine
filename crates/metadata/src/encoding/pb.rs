@@ -33,6 +33,8 @@ pub(super) struct WalStateValue {
     pub pending_deletion_batches: u64,
     #[prost(uint64, tag = "6")]
     pub pending_deletion_bytes: u64,
+    #[prost(bytes = "vec", optional, tag = "7")]
+    pub last_worker_id: Option<Vec<u8>>,
 }
 
 #[derive(Message)]

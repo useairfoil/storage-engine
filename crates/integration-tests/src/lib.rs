@@ -237,6 +237,7 @@ impl TestEnvironment {
             client.clone(),
             object_store.clone(),
             Arc::new(ObjectStoreStorageFactory),
+            se_worker::WorkerOptions::default(),
             clock.clone(),
         );
         let worker_cancel = CancellationToken::new();

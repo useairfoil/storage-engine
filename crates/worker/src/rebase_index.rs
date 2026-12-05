@@ -3,7 +3,7 @@ use se_metadata_client::{
 };
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{Error, Result, Worker, close_index};
+use crate::{Error, Result, Worker};
 
 impl Worker {
     #[instrument(name = "worker.rebase_index", skip_all)]
@@ -66,14 +66,15 @@ impl Worker {
 
         let completion = self
             .metadata
-            .complete_task(token, TaskCompletion::RebaseIndex(result))
+            .complete_task(token.clone(), TaskCompletion::RebaseIndex(result))
             .await;
         let applied = if completion.is_ok() {
             index.apply_rebase(&delta).await
         } else {
             Ok(())
         };
-        close_index(index, applied).await;
+        self.release_index(&token, index, completion.is_ok(), applied)
+            .await;
 
         completion.map_err(Into::into)
     }

@@ -149,6 +149,7 @@ pub(crate) struct MaterializationCompletion {
     pub(crate) desired_revision: u64,
     pub(crate) index_delta: Option<IndexDelta>,
     pub(crate) next_sequence: u64,
+    pub(crate) capped: bool,
 }
 
 pub(crate) struct RebaseCompletion {
@@ -1004,11 +1005,13 @@ impl<'a> TableStateMachine<'a> {
             self.state.last_index_delta = Some(AcceptedIndexDelta::Materialize(delta));
         }
 
-        *materialization = (completion.materialized_next < completion.next_sequence).then_some(
-            ScheduledTask::Waiting {
-                eligible_at: next_checkpoint,
-            },
-        );
+        let eligible_at = if completion.capped {
+            now
+        } else {
+            next_checkpoint
+        };
+        *materialization = (completion.materialized_next < completion.next_sequence)
+            .then_some(ScheduledTask::Waiting { eligible_at });
 
         if matches!(reconciliation, ReconciliationState::Idle)
             && self.state.desired_revision > self.state.reconciled_revision

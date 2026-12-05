@@ -43,6 +43,7 @@ const MAX_RETRY_DELAY_SECS: u64 = 300;
 const WAL_CLEANUP_BATCH_SIZE: usize = 128;
 const RECEIPT_RETENTION: TimeDelta = TimeDelta::hours(24);
 const RECEIPT_PRUNE_BATCH_SIZE: usize = 128;
+const READY_CLAIM_LOOKAHEAD: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskToken {
@@ -124,16 +125,27 @@ pub struct TaskClaimAttempt {
     pub has_more_ready: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum PollClaimOutcome {
+    Claimed(Box<TaskClaimAttempt>),
+    Idle {
+        next_grace_at: Option<DateTime<Utc>>,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkNotification {
     pub ready_now: bool,
     pub next_future_at: Option<DateTime<Utc>>,
+    pub preferred_worker: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadyWorkSchedule {
     pub has_ready_now: bool,
+    pub first_ready_at: Option<DateTime<Utc>>,
     pub next_eligible_at: Option<DateTime<Utc>>,
+    pub preferred_worker: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -162,6 +174,16 @@ pub enum TaskFailureCode {
     InternalError,
 }
 
+enum SelectedTarget {
+    Chosen {
+        target: Target,
+        has_more_ready: bool,
+    },
+    None {
+        next_grace_at: Option<DateTime<Utc>>,
+    },
+}
+
 impl Metadata {
     /// Claims eligible work with its task input, returning any existing live claim on repeated calls.
     pub async fn claim_task(&self, worker_id: Uuid) -> Result<Option<TaskClaim>> {
@@ -173,17 +195,32 @@ impl Metadata {
 
     /// Claims eligible work up to `now` and reports whether additional ready entries remain queued.
     pub async fn try_claim_task(&self, worker_id: Uuid) -> Result<Option<TaskClaimAttempt>> {
+        match self
+            .try_claim_task_with_grace(worker_id, TimeDelta::zero())
+            .await?
+        {
+            PollClaimOutcome::Claimed(attempt) => Ok(Some(*attempt)),
+            PollClaimOutcome::Idle { .. } => Ok(None),
+        }
+    }
+
+    /// Claims eligible work while giving sticky materializer workers `sticky_grace` before stealing.
+    pub async fn try_claim_task_with_grace(
+        &self,
+        worker_id: Uuid,
+        sticky_grace: TimeDelta,
+    ) -> Result<PollClaimOutcome> {
         info!(worker.id = %worker_id, "claiming metadata task");
 
         loop {
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
             let now = self.clock.now();
-            let scan = ReadyWorkKey::scan_through(now);
             let worker_key = WorkerAssignmentKey { worker_id }.encode();
             if let Some(bytes) = tx.get(&worker_key).await? {
                 let assignment: TaskAssignment = decode(&bytes)?;
                 if assignment.expires_at > now {
                     let claim = hydrate_claim(&tx, assignment).await?;
+                    let scan = ReadyWorkKey::scan_through(now);
                     let has_more_ready = tx
                         .scan_prefix(scan.prefix, scan.suffix)
                         .await?
@@ -205,19 +242,23 @@ impl Metadata {
                     ) {
                         self.db.flush().await?;
                     }
-                    return Ok(Some(TaskClaimAttempt {
+                    return Ok(PollClaimOutcome::Claimed(Box::new(TaskClaimAttempt {
                         claim,
                         has_more_ready,
-                    }));
+                    })));
                 }
             }
 
-            let mut ready = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-            let Some(entry) = ready.next().await? else {
-                return Ok(None);
-            };
-            let has_more_ready = ready.next().await?.is_some();
-            let target: Target = decode(&entry.value)?;
+            let (target, has_more_ready) =
+                match select_ready_target(&tx, now, worker_id, sticky_grace).await? {
+                    SelectedTarget::Chosen {
+                        target,
+                        has_more_ready,
+                    } => (target, has_more_ready),
+                    SelectedTarget::None { next_grace_at } => {
+                        return Ok(PollClaimOutcome::Idle { next_grace_at });
+                    }
+                };
             let table = TableKey {
                 catalog_id: &target.catalog_id,
                 table_uuid: target.table_uuid,
@@ -228,7 +269,9 @@ impl Metadata {
             let Some(inspection) =
                 machine.inspect_claim(target.kind, now, || rand::rng().gen_uuid())?
             else {
-                return Ok(None);
+                return Ok(PollClaimOutcome::Idle {
+                    next_grace_at: None,
+                });
             };
             let ClaimInspection {
                 lane,
@@ -322,7 +365,8 @@ impl Metadata {
                     }
                 }
                 ClaimedLane::RebaseIndex { rebase_id } => {
-                    let epoch = wal::next_materializer_epoch(&tx, &table).await?;
+                    let epoch =
+                        wal::next_materializer_epoch(&tx, &table, expired_at.is_some()).await?;
                     let rebase = rebase::load_pending_rebase(&tx, &table, rebase_id).await?;
                     let applied_through = machine.state().materialized_next;
                     let last_index_delta = machine.state().last_index_delta.clone();
@@ -337,7 +381,8 @@ impl Metadata {
                     )
                 }
                 ClaimedLane::Materialize => {
-                    let epoch = wal::next_materializer_epoch(&tx, &table).await?;
+                    let epoch =
+                        wal::next_materializer_epoch(&tx, &table, expired_at.is_some()).await?;
                     let start = machine.state().materialized_next;
                     let last_index_delta = machine.state().last_index_delta.clone();
                     let (range, schema_id) =
@@ -378,7 +423,7 @@ impl Metadata {
 
             if commit_tx(tx).await? {
                 self.notify_work_scheduled(scheduled, now);
-                return Ok(Some(TaskClaimAttempt {
+                return Ok(PollClaimOutcome::Claimed(Box::new(TaskClaimAttempt {
                     claim: TaskClaim {
                         token,
                         eligible_at: Some(eligible_at),
@@ -386,7 +431,7 @@ impl Metadata {
                         task: claimed_task,
                     },
                     has_more_ready,
-                }));
+                })));
             }
         }
     }
@@ -400,7 +445,9 @@ impl Metadata {
         let Some(first) = entries.next().await? else {
             return Ok(ReadyWorkSchedule {
                 has_ready_now: false,
+                first_ready_at: None,
                 next_eligible_at: None,
+                preferred_worker: None,
             });
         };
 
@@ -408,9 +455,27 @@ impl Metadata {
         if first_at > now {
             return Ok(ReadyWorkSchedule {
                 has_ready_now: false,
+                first_ready_at: None,
                 next_eligible_at: Some(first_at),
+                preferred_worker: None,
             });
         }
+
+        let first_target: Target = decode(&first.value)?;
+        let preferred_worker = if first_target.kind == TaskKind::Materialize {
+            let table = TableKey {
+                catalog_id: &first_target.catalog_id,
+                table_uuid: first_target.table_uuid,
+            };
+            snapshot
+                .get(&table.record(TableRecordType::WalState))
+                .await?
+                .map(|bytes| decode::<crate::encoding::WalStateValue>(&bytes))
+                .transpose()?
+                .and_then(|state| state.last_worker_id)
+        } else {
+            None
+        };
 
         let after_scan = ReadyWorkKey::scan_after(now);
         let mut future_entries = snapshot
@@ -424,7 +489,9 @@ impl Metadata {
 
         Ok(ReadyWorkSchedule {
             has_ready_now: true,
+            first_ready_at: Some(first_at),
             next_eligible_at,
+            preferred_worker,
         })
     }
 
@@ -672,6 +739,82 @@ impl Task {
 
 pub(super) fn receipt_expired(completed_at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - completed_at >= RECEIPT_RETENTION
+}
+
+async fn select_ready_target(
+    tx: &DbTransaction,
+    now: DateTime<Utc>,
+    worker_id: Uuid,
+    sticky_grace: TimeDelta,
+) -> Result<SelectedTarget> {
+    let scan = ReadyWorkKey::scan_through(now);
+    let mut ready = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    let mut candidates = Vec::with_capacity(READY_CLAIM_LOOKAHEAD);
+
+    while candidates.len() < READY_CLAIM_LOOKAHEAD {
+        let Some(entry) = ready.next().await? else {
+            break;
+        };
+        let ready_at = ReadyWorkKey::decode_timestamp(&entry.key)?;
+        let target: Target = decode(&entry.value)?;
+        candidates.push((ready_at, target));
+    }
+
+    if candidates.is_empty() {
+        return Ok(SelectedTarget::None {
+            next_grace_at: None,
+        });
+    }
+
+    let more_beyond_window =
+        candidates.len() == READY_CLAIM_LOOKAHEAD && ready.next().await?.is_some();
+    let total_candidates = candidates.len();
+    let mut best_idx = None;
+    let mut best_rank = u8::MAX;
+    let mut next_grace_at: Option<DateTime<Utc>> = None;
+
+    for (idx, (ready_at, candidate)) in candidates.iter().enumerate() {
+        let rank = target_affinity_rank(tx, candidate, worker_id).await?;
+        if rank == 2 && sticky_grace > TimeDelta::zero() {
+            let grace_until = *ready_at + sticky_grace;
+            if now < grace_until {
+                next_grace_at = Some(next_grace_at.map_or(grace_until, |cur| cur.min(grace_until)));
+                continue;
+            }
+        }
+        if rank < best_rank {
+            best_rank = rank;
+            best_idx = Some(idx);
+            if best_rank == 0 {
+                break;
+            }
+        }
+    }
+
+    let Some(idx) = best_idx else {
+        return Ok(SelectedTarget::None { next_grace_at });
+    };
+
+    Ok(SelectedTarget::Chosen {
+        target: candidates.swap_remove(idx).1,
+        has_more_ready: total_candidates > 1 || more_beyond_window,
+    })
+}
+
+async fn target_affinity_rank(tx: &DbTransaction, target: &Target, worker_id: Uuid) -> Result<u8> {
+    if target.kind != TaskKind::Materialize {
+        return Ok(1);
+    }
+
+    let table = TableKey {
+        catalog_id: &target.catalog_id,
+        table_uuid: target.table_uuid,
+    };
+    Ok(match wal::last_materializer_worker(tx, &table).await? {
+        Some(sticky) if sticky == worker_id => 0,
+        None => 1,
+        Some(_) => 2,
+    })
 }
 
 async fn hydrate_claim(tx: &DbTransaction, assignment: TaskAssignment) -> Result<TaskClaim> {

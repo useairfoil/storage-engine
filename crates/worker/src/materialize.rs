@@ -6,7 +6,7 @@ use se_metadata_client::{
 };
 use tracing::{Instrument, info_span, instrument};
 
-use crate::{Error, Result, Worker, close_index};
+use crate::{Error, Result, Worker};
 
 impl Worker {
     #[instrument(name = "worker.materialize", skip_all)]
@@ -95,7 +95,7 @@ impl Worker {
         });
         let completion = self
             .metadata
-            .complete_task(token, TaskCompletion::Materialize(result))
+            .complete_task(token.clone(), TaskCompletion::Materialize(result))
             .await;
 
         if let Some(index) = index {
@@ -103,7 +103,8 @@ impl Worker {
                 (Ok(()), Some(delta)) => index.apply(&delta).await,
                 _ => Ok(()),
             };
-            close_index(index, applied).await;
+            self.release_index(&token, index, completion.is_ok(), applied)
+                .await;
         }
 
         completion.map_err(Into::into)

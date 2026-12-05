@@ -434,6 +434,92 @@ async fn worker_halts_on_table_uuid_mismatch() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+#[tokio::test]
+async fn sticky_worker_reuses_warm_index_without_fencing_and_deletes_live_cached_table()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = WorkerHarness::start().await?;
+    let ident = TableIdent::from_strs(["test", "warm_upsert"])?;
+    let table_uuid = Uuid::from_u128(0x2009);
+    harness
+        .create_table(
+            ident.clone(),
+            table_uuid,
+            v0_schema(true)?,
+            SortOrder::unsorted_order(),
+            HashMap::new(),
+        )
+        .await?;
+
+    harness.start_workers(2);
+
+    let mut oracle = BTreeMap::new();
+    let wave1 = vec![event(1, Some("v1"), None), event(2, Some("v1"), None)];
+    record_upsert(&mut oracle, &wave1);
+    harness
+        .ingest_batch(table_uuid, &ident, v0_batch(&wave1, false)?)
+        .await?;
+    let mut rev = harness.wait_for_reconciled(table_uuid, 1).await?;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+
+    let wal_dir = harness.index_path(table_uuid).join("wal");
+    let fence_wals_after_open = count_zero_byte_objects(&harness, &wal_dir).await?;
+
+    // Run 3 additional upsert waves on the live 2-worker pool without stopping workers;
+    // sticky routing + warm TableIndex cache must reuse the same SlateDB writer without fencing.
+    for round in 2..=4 {
+        let wave = vec![
+            event(1, Some(&format!("v{round}")), None),
+            event(round, Some(&format!("new-{round}")), None),
+        ];
+        record_upsert(&mut oracle, &wave);
+        harness
+            .ingest_batch(table_uuid, &ident, v0_batch(&wave, false)?)
+            .await?;
+        rev = harness.wait_for_reconciled(table_uuid, rev + 1).await?;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert_upsert_oracle(&harness.catalog, &ident, &oracle).await?;
+
+    let fence_wals_after_reuse = count_zero_byte_objects(&harness, &wal_dir).await?;
+    assert_eq!(
+        fence_wals_after_reuse, fence_wals_after_open,
+        "warm TableIndex reuse must not emit cold-open SlateDB fence WALs"
+    );
+
+    // Delete the table while workers still hold the warm TableIndex in memory.
+    harness
+        .metadata
+        .delete_table(&harness.catalog_id, table_uuid)
+        .await?;
+    harness.wait_for_deleted(table_uuid).await?;
+    assert!(
+        harness
+            .list_objects(&harness.table_prefix(table_uuid))
+            .await?
+            .is_empty(),
+        "live deletion must close/fence cached TableIndex and leave zero objects"
+    );
+
+    tokio::time::pause();
+    harness.shutdown().await?;
+    Ok(())
+}
+
+async fn count_zero_byte_objects(
+    harness: &WorkerHarness,
+    prefix: &object_store::path::Path,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    use futures::TryStreamExt;
+    use object_store::ObjectStore;
+
+    let metas: Vec<_> = harness.store.list(Some(prefix)).try_collect().await?;
+    Ok(metas.into_iter().filter(|m| m.size == 0).count())
+}
+
 fn event(id: i64, value: Option<&str>, region: Option<&str>) -> EventRow {
     EventRow {
         id,

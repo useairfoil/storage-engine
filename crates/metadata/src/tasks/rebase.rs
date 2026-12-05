@@ -106,9 +106,14 @@ impl Metadata {
                 .await?;
             }
 
+            let sticky_worker = if request.requires_index_rebase {
+                wal::last_materializer_worker(&tx, &table).await?
+            } else {
+                None
+            };
             let scheduled = machine.save(&tx).await?;
             if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
+                self.notify_work_scheduled_with_affinity(scheduled, now, sticky_worker);
                 return Ok(());
             }
         }
@@ -192,6 +197,7 @@ impl Metadata {
                 applied_through: work.materialized_next,
             };
 
+            wal::set_last_materializer_worker(&tx, &table, Some(token.worker_id)).await?;
             let next_sequence = wal::read_next_sequence(&tx, &table).await?;
 
             let mut machine = TableStateMachine::from_state(table, work);
@@ -209,7 +215,7 @@ impl Metadata {
             let scheduled = machine.save(&tx).await?;
 
             if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
+                self.notify_work_scheduled_with_affinity(scheduled, now, Some(token.worker_id));
                 return Ok(());
             }
         }

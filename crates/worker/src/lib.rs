@@ -6,18 +6,31 @@ mod materialize;
 mod rebase_index;
 mod reconcile;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use iceberg::{io::StorageFactory, table::Table};
 use object_store::{ObjectStore, path::Path};
 use se_common::clock::SystemClock;
 use se_materialization::TableIndex;
-use se_metadata_client::{ClaimedTask, MetadataClient, TaskClaim, TaskFailureCode, TaskToken};
+use se_metadata_client::{
+    CatalogId, ClaimedTask, MetadataClient, TaskClaim, TaskFailureCode, TaskToken,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{Span, info, instrument, warn};
 use uuid::Uuid;
 
+pub const DEFAULT_INDEX_CACHE_SIZE: usize = 64;
+
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerOptions {
+    pub index_cache_size: usize,
+}
 
 pub struct Worker {
     worker_id: Uuid,
@@ -25,6 +38,7 @@ pub struct Worker {
     clock: Arc<dyn SystemClock>,
     object_store: Arc<dyn ObjectStore>,
     storage_factory: Arc<dyn StorageFactory>,
+    index_cache: Mutex<IndexCache<TableIndex>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,12 +70,27 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+struct IndexCache<V> {
+    capacity: usize,
+    entries: VecDeque<((CatalogId, Uuid), V)>,
+}
+
+impl Default for WorkerOptions {
+    fn default() -> Self {
+        Self {
+            index_cache_size: DEFAULT_INDEX_CACHE_SIZE,
+        }
+    }
+}
+
 impl Worker {
+    /// Creates a new worker bound to the given metadata client and storage backends.
     pub fn new(
         worker_id: Uuid,
         metadata: Arc<dyn MetadataClient>,
         object_store: Arc<dyn ObjectStore>,
         storage_factory: Arc<dyn StorageFactory>,
+        options: WorkerOptions,
         clock: Arc<dyn SystemClock>,
     ) -> Self {
         Self {
@@ -70,11 +99,18 @@ impl Worker {
             clock,
             object_store,
             storage_factory,
+            index_cache: Mutex::new(IndexCache::new(options.index_cache_size)),
         }
     }
 
     /// Executes and supervises one task at a time, finishing the current task before cancellation.
     pub async fn run(self, ct: CancellationToken) -> Result<()> {
+        let outcome = self.run_loop(ct).await;
+        self.close_cached_indexes().await;
+        outcome
+    }
+
+    async fn run_loop(&self, ct: CancellationToken) -> Result<()> {
         loop {
             let Some(assignment) = ct
                 .run_until_cancelled(self.metadata.claim_task(self.worker_id))
@@ -217,14 +253,89 @@ impl Worker {
         Ok(table)
     }
 
-    async fn open_index(&self, token: &TaskToken, epoch: u64) -> Result<TableIndex> {
-        let path = Path::from("catalogs")
+    pub(crate) fn index_path(token: &TaskToken) -> Path {
+        Path::from("catalogs")
             .join(token.catalog_id.to_string())
             .join("tables")
             .join(token.table_uuid.to_string())
-            .join("pk-index");
+            .join("pk-index")
+    }
 
-        Ok(TableIndex::open(path, self.object_store.clone(), epoch, self.clock.clone()).await?)
+    async fn open_index(&self, token: &TaskToken, epoch: u64) -> Result<TableIndex> {
+        let key = (token.catalog_id.clone(), token.table_uuid);
+        let cached = self.take_cached_index(&key);
+
+        if let Some(mut index) = cached {
+            if epoch < index.epoch() {
+                if let Some(evicted) = self.put_cached_index(key, index) {
+                    let _ = evicted.close().await;
+                }
+                return Err(se_materialization::Error::IndexFenced.into());
+            }
+
+            match index.acquire_epoch(epoch).await {
+                Ok(()) => return Ok(index),
+                Err(_) => {
+                    let _ = index.close().await;
+                }
+            }
+        }
+
+        Ok(TableIndex::open(
+            Self::index_path(token),
+            self.object_store.clone(),
+            epoch,
+            self.clock.clone(),
+        )
+        .await?)
+    }
+
+    pub(crate) async fn release_index(
+        &self,
+        token: &TaskToken,
+        index: TableIndex,
+        completed: bool,
+        applied: se_materialization::Result<()>,
+    ) {
+        if completed && applied.is_ok() {
+            let key = (token.catalog_id.clone(), token.table_uuid);
+            if let Some(evicted) = self.put_cached_index(key, index) {
+                close_index(evicted, Ok(())).await;
+            }
+        } else {
+            close_index(index, applied).await;
+        }
+    }
+
+    pub(crate) async fn evict_index(&self, token: &TaskToken) -> bool {
+        let key = (token.catalog_id.clone(), token.table_uuid);
+        if let Some(index) = self.take_cached_index(&key) {
+            close_index(index, Ok(())).await;
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn close_cached_indexes(&self) {
+        // PANIC: index_cache mutex only guards in-memory VecDeque operations and is never poisoned.
+        let indexes = self.index_cache.lock().expect("index_cache lock").drain();
+        for index in indexes {
+            close_index(index, Ok(())).await;
+        }
+    }
+
+    fn take_cached_index(&self, key: &(CatalogId, Uuid)) -> Option<TableIndex> {
+        // PANIC: index_cache mutex only guards in-memory VecDeque operations and is never poisoned.
+        self.index_cache.lock().expect("index_cache lock").take(key)
+    }
+
+    fn put_cached_index(&self, key: (CatalogId, Uuid), index: TableIndex) -> Option<TableIndex> {
+        // PANIC: index_cache mutex only guards in-memory VecDeque operations and is never poisoned.
+        self.index_cache
+            .lock()
+            .expect("index_cache lock")
+            .insert(key, index)
     }
 }
 
@@ -288,6 +399,37 @@ impl Error {
             },
             Self::Heartbeat(_) => TaskFailureCode::InternalError,
         }
+    }
+}
+
+impl<V> IndexCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    fn take(&mut self, key: &(CatalogId, Uuid)) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        self.entries.remove(pos).map(|(_, index)| index)
+    }
+
+    fn insert(&mut self, key: (CatalogId, Uuid), index: V) -> Option<V> {
+        if self.capacity == 0 {
+            return Some(index);
+        }
+
+        let mut evicted = self.take(&key);
+        if evicted.is_none() && self.entries.len() >= self.capacity {
+            evicted = self.entries.pop_front().map(|(_, old)| old);
+        }
+        self.entries.push_back((key, index));
+        evicted
+    }
+
+    fn drain(&mut self) -> Vec<V> {
+        self.entries.drain(..).map(|(_, index)| index).collect()
     }
 }
 
@@ -426,5 +568,43 @@ mod tests {
         - - reconciliation_iceberg_table_not_found
           - table_not_found
         ");
+    }
+
+    #[test]
+    fn index_cache_respects_capacity_and_lru_order() {
+        let key = |id: u128| (CatalogId::from(Uuid::from_u128(1)), Uuid::from_u128(id));
+
+        let mut disabled = IndexCache::new(0);
+        let evicted_when_disabled = disabled.insert(key(1), "idx-1");
+
+        let mut lru = IndexCache::new(2);
+        let first_evicted = lru.insert(key(1), "idx-1");
+        let second_evicted = lru.insert(key(2), "idx-2");
+        let hit_one = lru.take(&key(1));
+        let reinsert_one = lru.insert(key(1), "idx-1b");
+        let third_evicted = lru.insert(key(3), "idx-3");
+        let remaining = lru.drain();
+
+        insta::assert_yaml_snapshot!(
+            (
+                evicted_when_disabled,
+                first_evicted,
+                second_evicted,
+                hit_one,
+                reinsert_one,
+                third_evicted,
+                remaining,
+            ),
+            @r"
+        - idx-1
+        - ~
+        - ~
+        - idx-1
+        - ~
+        - idx-2
+        - - idx-1b
+          - idx-3
+        "
+        );
     }
 }
