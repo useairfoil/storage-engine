@@ -26,7 +26,7 @@ pub(crate) use crate::sort::row_keys_from_columns;
 use crate::{
     Error, Result, TableIndex,
     iceberg::SchemaExt as _,
-    index::{DeltaStager, IndexReader, RowLocation, VectorState},
+    index::{DeltaStager, IndexReader, VectorState},
     read::read_batch_stream,
     sort::plan_upsert_stream,
     write::DataFileStreamWriter,
@@ -156,6 +156,7 @@ pub async fn run(
 
         for (offset, (&key, previous)) in key_slices.iter().zip(previous_locations).enumerate() {
             if let Some(previous) = previous {
+                stager.record_removed_row(previous.file_id);
                 deleted
                     .entry(previous.file)
                     .or_default()
@@ -163,10 +164,8 @@ pub async fn run(
             }
             ct.run_until_cancelled(stager.push_row(
                 key.to_vec(),
-                RowLocation {
-                    file: file_path.clone(),
-                    row: start_row + offset as u64,
-                },
+                file_path.clone(),
+                start_row + offset as u64,
             ))
             .await
             .ok_or(Error::Cancelled)??;

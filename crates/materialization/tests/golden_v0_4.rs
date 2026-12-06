@@ -12,15 +12,27 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
     insta::assert_yaml_snapshot!(decoded, @r#"
     epoch:
       epoch: 9
+    file_entry:
+      live_rows: 997
+      path: data/part-0001.parquet
+    file_id:
+      file_id: 1
     format_version:
       version: 1
+    next_file_id:
+      next_file_id: 3
     prepared_delta:
       chunk_count: 1
+      file_deltas:
+        - delta: 1000
+          file_id: 1
       identifiers:
         - - 1
           - long
         - - 2
           - string
+      pinned_file_ids:
+        - 1
       result:
         data_files:
           - column_sizes: {}
@@ -125,7 +137,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             - 0
             - 0
             - 42
-          - file: data/part-0001.parquet
+          - file_id: 1
             row: 42
       vectors:
         - bitmap:
@@ -148,6 +160,16 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       applied_through: 25
       chunk_count: 1
       expected_rebase_seq: 1
+      file_deltas:
+        - delta: -5
+          file_id: 1
+        - delta: 5
+          file_id: 2
+      pinned_file_ids:
+        - 1
+        - 2
+      removed_file_ids:
+        - 1
       removed_vectors:
         - data/part-0000.parquet
       result:
@@ -163,7 +185,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
         index_delta: 00000000-0000-0000-0000-000000000007
         rebase_id: 00000000-0000-0000-0000-000000000005
     row_location:
-      file: data/part-0001.parquet
+      file_id: 1
       row: 42
     state:
       applied_through: 25

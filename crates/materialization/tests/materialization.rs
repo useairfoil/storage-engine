@@ -763,6 +763,402 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
     Ok(())
 }
 
+#[tokio::test]
+async fn file_dictionary_tracks_live_rows_and_reclaims_dead_and_abandoned_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemory::new());
+    let wal = Arc::new(InMemoryWal::default());
+    let table = upsert_table(536_870_912)?;
+    let rng = Arc::new(SeRand::new(11));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+    let heartbeat = Heartbeat::new(|| async { Ok(()) });
+    let source = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+
+    let producer = Producer::new(
+        ProducerOptions::default(),
+        CatalogId::from(Uuid::from_u128(1)),
+        table.metadata().uuid(),
+        store.clone(),
+        wal.clone(),
+        source.clone(),
+        0,
+        rng.clone(),
+        clock.clone(),
+    )?;
+
+    for (keys, values) in [
+        (vec![1_i64, 2], vec![10_i64, 20]),
+        (vec![1, 2], vec![100, 200]),
+        (vec![1], vec![1000]),
+        (vec![2], vec![2000]),
+    ] {
+        let tenants = vec!["a"; keys.len()];
+        producer
+            .produce(RecordBatch::try_new(
+                source.clone(),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(tenants)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )?)
+            .await?;
+        producer.flush().await?;
+    }
+    producer.close().await?;
+
+    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
+
+    let token0 = upsert_token(&table, &rng)?;
+    let batch0 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token0,
+        WalRange { start: 0, end: 1 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f0 = batch0.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch0)?).await?;
+
+    let counts_after_0 = index.file_live_rows().await?;
+    assert_eq!(counts_after_0.get(&f0), Some(&2));
+    assert_eq!(counts_after_0.len(), 1);
+
+    // Stage an abandoned attempt that overwrites f0, then let a winning attempt supersede it.
+    let abandoned_token = upsert_token(&table, &rng)?;
+    let abandoned = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &abandoned_token,
+        WalRange { start: 1, end: 2 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f_abandoned = abandoned.data_files[0].path.clone();
+    assert!(index.file_live_rows().await?.contains_key(&f_abandoned));
+
+    let winning_token = upsert_token(&table, &rng)?;
+    let batch1 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &winning_token,
+        WalRange { start: 1, end: 2 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f1 = batch1.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch1)?).await?;
+
+    let counts_after_1 = index.file_live_rows().await?;
+    assert!(!counts_after_1.contains_key(&f0));
+    assert!(!counts_after_1.contains_key(&f_abandoned));
+    assert_eq!(counts_after_1.get(&f1), Some(&2));
+    assert_eq!(counts_after_1.len(), 1);
+
+    // Reopen at a newer epoch and partially, then fully, overwrite f1.
+    index.close().await?;
+    let index = TableIndex::open("pk-index", store.clone(), 2, rng.clone(), clock.clone()).await?;
+
+    let token2 = upsert_token(&table, &rng)?;
+    let batch2 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token2,
+        WalRange { start: 2, end: 3 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f2 = batch2.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch2)?).await?;
+
+    let counts_after_2 = index.file_live_rows().await?;
+    assert_eq!(counts_after_2.get(&f1), Some(&1));
+    assert_eq!(counts_after_2.get(&f2), Some(&1));
+    assert_eq!(counts_after_2.len(), 2);
+
+    let token3 = upsert_token(&table, &rng)?;
+    let batch3 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token3,
+        WalRange { start: 3, end: 4 },
+        0,
+        &index,
+        &heartbeat,
+        rng,
+        ct,
+    )
+    .await?;
+    let f3 = batch3.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch3)?).await?;
+
+    let counts_after_3 = index.file_live_rows().await?;
+    assert!(!counts_after_3.contains_key(&f1));
+    assert_eq!(counts_after_3.get(&f2), Some(&1));
+    assert_eq!(counts_after_3.get(&f3), Some(&1));
+    assert_eq!(counts_after_3.len(), 2);
+
+    index.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebase_rejects_external_rewrite_that_drops_or_duplicates_live_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemory::new());
+    let wal = Arc::new(InMemoryWal::default());
+    let table = upsert_table(536_870_912)?;
+    let rng = Arc::new(SeRand::new(13));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+    let heartbeat = Heartbeat::new(|| async { Ok(()) });
+    let source = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+
+    let producer = Producer::new(
+        ProducerOptions::default(),
+        CatalogId::from(Uuid::from_u128(1)),
+        table.metadata().uuid(),
+        store.clone(),
+        wal.clone(),
+        source.clone(),
+        0,
+        rng.clone(),
+        clock.clone(),
+    )?;
+    producer
+        .produce(RecordBatch::try_new(
+            source.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "a", "a"])),
+                Arc::new(Int64Array::from(vec![10_i64, 20, 30])),
+            ],
+        )?)
+        .await?;
+    producer.flush().await?;
+    producer.close().await?;
+
+    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
+    let token0 = upsert_token(&table, &rng)?;
+    let batch0 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token0,
+        WalRange { start: 0, end: 1 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f1_path = batch0.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch0)?).await?;
+
+    let compacted_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "1".into(),
+        )])),
+        Field::new("tenant", DataType::Utf8, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "2".into(),
+        )])),
+        Field::new("value", DataType::Int64, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "3".into(),
+        )])),
+    ]));
+
+    let write_external = |path: String, keys: Vec<i64>, values: Vec<i64>| {
+        let table = table.clone();
+        let schema = compacted_schema.clone();
+        async move {
+            let num_rows = keys.len() as u64;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(vec!["a"; num_rows as usize])),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )?;
+            let mut buf = Vec::new();
+            {
+                let mut writer = ArrowWriter::try_new(&mut buf, schema, None)?;
+                writer.write(&batch)?;
+                writer.close()?;
+            }
+            let size = buf.len() as u64;
+            table.file_io().new_output(&path)?.write(buf.into()).await?;
+            Ok::<_, Box<dyn std::error::Error>>(ExternalDataFile {
+                metadata: DataFileMetadata {
+                    path,
+                    format: DataFileFormat::Parquet,
+                    size,
+                    num_rows,
+                    partition_spec_id: 0,
+                    partition: BTreeMap::new(),
+                    sort_order_id: None,
+                    column_sizes: BTreeMap::new(),
+                    value_counts: BTreeMap::new(),
+                    null_value_counts: BTreeMap::new(),
+                    nan_value_counts: BTreeMap::new(),
+                    lower_bounds: BTreeMap::new(),
+                    upper_bounds: BTreeMap::new(),
+                },
+                schema_id: 0,
+            })
+        }
+    };
+
+    // Case 1: external rewrite silently drops live key 2.
+    let dropped_file = write_external(
+        "memory://upsert/data/compacted-dropped.parquet".into(),
+        vec![1, 3],
+        vec![10, 30],
+    )
+    .await?;
+    let dropped_rebase = PendingRebase {
+        id: Uuid::from_u128(1001),
+        base_revision: 1,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path.clone()],
+        added_data_files: vec![dropped_file],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+    let dropped_token = upsert_token(&table, &rng)?;
+    let dropped_err = rebase::run(
+        &table,
+        &dropped_token,
+        &dropped_rebase,
+        1,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await
+    .unwrap_err();
+    insta::assert_snapshot!(
+        dropped_err,
+        @"table index does not match the accepted materialization history"
+    );
+
+    // Case 2: external rewrite duplicates key 1 and drops key 2 (same total row count).
+    let duplicate_file = write_external(
+        "memory://upsert/data/compacted-duplicate.parquet".into(),
+        vec![1, 1, 3],
+        vec![10, 10, 30],
+    )
+    .await?;
+    let duplicate_rebase = PendingRebase {
+        id: Uuid::from_u128(1002),
+        base_revision: 1,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path.clone()],
+        added_data_files: vec![duplicate_file],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+    let duplicate_token = upsert_token(&table, &rng)?;
+    let duplicate_err = rebase::run(
+        &table,
+        &duplicate_token,
+        &duplicate_rebase,
+        1,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await
+    .unwrap_err();
+    insta::assert_snapshot!(
+        duplicate_err,
+        @"table index does not match the accepted materialization history"
+    );
+
+    // Case 3: valid rewrite remaps every live row and reclaims f1 from the dictionary.
+    let valid_path = "memory://upsert/data/compacted-valid.parquet".to_owned();
+    let valid_file = write_external(valid_path.clone(), vec![1, 2, 3], vec![10, 20, 30]).await?;
+    let valid_rebase = PendingRebase {
+        id: Uuid::from_u128(1003),
+        base_revision: 1,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path.clone()],
+        added_data_files: vec![valid_file],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+    let valid_token = upsert_token(&table, &rng)?;
+    let valid_res = rebase::run(
+        &table,
+        &valid_token,
+        &valid_rebase,
+        1,
+        &index,
+        &heartbeat,
+        rng,
+        ct,
+    )
+    .await?;
+    index
+        .apply_rebase(&IndexRebaseDelta {
+            id: valid_res.index_delta,
+            seq: 1,
+            applied_through: 1,
+        })
+        .await?;
+
+    let counts = index.file_live_rows().await?;
+    assert!(!counts.contains_key(&f1_path));
+    assert_eq!(counts.get(&valid_path), Some(&3));
+    assert_eq!(counts.len(), 1);
+
+    index.close().await?;
+    Ok(())
+}
+
 fn upsert_token(table: &Table, rng: &SeRand) -> Result<TaskToken, Box<dyn std::error::Error>> {
     let worker_id = rng.rng().gen_uuid();
     let attempt_id = rng.rng().gen_uuid();

@@ -38,10 +38,38 @@ pub struct IndexState {
 
 #[derive(Message)]
 pub struct RowLocation {
-    #[prost(string, tag = "1")]
-    pub file: String,
+    #[prost(uint64, tag = "1")]
+    pub file_id: u64,
     #[prost(uint64, tag = "2")]
     pub row: u64,
+}
+
+#[derive(Message)]
+pub struct NextFileId {
+    #[prost(uint64, optional, tag = "1")]
+    pub next_file_id: Option<u64>,
+}
+
+#[derive(Message)]
+pub struct FileId {
+    #[prost(uint64, optional, tag = "1")]
+    pub file_id: Option<u64>,
+}
+
+#[derive(Message)]
+pub struct FileEntry {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(uint64, tag = "2")]
+    pub live_rows: u64,
+}
+
+#[derive(Message)]
+pub struct FileRowDelta {
+    #[prost(uint64, tag = "1")]
+    pub file_id: u64,
+    #[prost(sint64, tag = "2")]
+    pub delta: i64,
 }
 
 #[derive(Message)]
@@ -68,6 +96,10 @@ pub struct PreparedDelta {
     pub identifiers: Vec<IdentifierField>,
     #[prost(uint32, tag = "3")]
     pub chunk_count: u32,
+    #[prost(message, repeated, tag = "4")]
+    pub file_deltas: Vec<FileRowDelta>,
+    #[prost(uint64, repeated, tag = "5")]
+    pub pinned_file_ids: Vec<u64>,
 }
 
 #[derive(Message)]
@@ -82,6 +114,12 @@ pub struct PreparedRebaseDelta {
     pub removed_vectors: Vec<String>,
     #[prost(uint32, tag = "5")]
     pub chunk_count: u32,
+    #[prost(message, repeated, tag = "6")]
+    pub file_deltas: Vec<FileRowDelta>,
+    #[prost(uint64, repeated, tag = "7")]
+    pub pinned_file_ids: Vec<u64>,
+    #[prost(uint64, repeated, tag = "8")]
+    pub removed_file_ids: Vec<u64>,
 }
 
 #[derive(Message)]

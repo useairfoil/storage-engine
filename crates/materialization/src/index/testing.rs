@@ -10,12 +10,17 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
-    PreparedDelta, PreparedDeltaChunk, PreparedRebaseDelta, RowLocation, VectorState,
+    FileEntry, FileRowDelta, PreparedDelta, PreparedDeltaChunk, PreparedRebaseDelta,
+    StoredRowLocation, VectorState,
     keys::{
-        epoch_key, format_version_key, prepared_delta_chunk_key, prepared_delta_key,
-        prepared_rebase_delta_key, row_key, state_key, vector_key,
+        epoch_key, file_entry_key, file_id_key, file_release_key, format_version_key,
+        next_file_id_key, prepared_delta_chunk_key, prepared_delta_key, prepared_rebase_delta_key,
+        row_key, state_key, vector_key,
     },
-    values::{EpochValue, FormatVersionValue, IndexStateValue, ProtoValue, decode, encode},
+    values::{
+        EpochValue, FileIdValue, FormatVersionValue, IndexStateValue, NextFileIdValue, ProtoValue,
+        decode, encode,
+    },
 };
 use crate::{Error, INDEX_FORMAT_VERSION, Result};
 
@@ -24,7 +29,10 @@ struct DecodedFixture {
     format_version: FormatVersionValue,
     epoch: EpochValue,
     state: IndexStateValue,
-    row_location: RowLocation,
+    next_file_id: NextFileIdValue,
+    file_id: FileIdValue,
+    file_entry: FileEntry,
+    row_location: StoredRowLocation,
     vector_state: VectorState,
     prepared_delta: PreparedDelta,
     prepared_delta_chunk: PreparedDeltaChunk,
@@ -37,6 +45,9 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
         format_version: decode_hex(&fixture.values, "format_version")?,
         epoch: decode_hex(&fixture.values, "epoch")?,
         state: decode_hex(&fixture.values, "state")?,
+        next_file_id: decode_hex(&fixture.values, "next_file_id")?,
+        file_id: decode_hex(&fixture.values, "file_id")?,
+        file_entry: decode_hex(&fixture.values, "file_entry")?,
         row_location: decode_hex(&fixture.values, "row_location")?,
         vector_state: decode_hex(&fixture.values, "vector_state")?,
         prepared_delta: decode_hex(&fixture.values, "prepared_delta")?,
@@ -56,11 +67,22 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
     let rebase_delta_id = Uuid::from_u128(7);
     let row_bytes = vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a];
     let target_file = "data/part-0001.parquet";
+    let target_file_id = 1;
 
     let keys = BTreeMap::from([
         ("format_version".into(), hex::encode(format_version_key())),
         ("epoch".into(), hex::encode(epoch_key())),
         ("state".into(), hex::encode(state_key())),
+        ("next_file_id".into(), hex::encode(next_file_id_key())),
+        ("file_id".into(), hex::encode(file_id_key(target_file))),
+        (
+            "file_entry".into(),
+            hex::encode(file_entry_key(target_file_id)),
+        ),
+        (
+            "file_release".into(),
+            hex::encode(file_release_key(target_file_id)),
+        ),
         ("row".into(), hex::encode(row_key(&row_bytes))),
         ("vector".into(), hex::encode(vector_key(target_file))),
         (
@@ -77,8 +99,8 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         ),
     ]);
 
-    let location = RowLocation {
-        file: target_file.into(),
+    let location = StoredRowLocation {
+        file_id: target_file_id,
         row: 42,
     };
     let deletion_vector = DeletionVectorMetadata {
@@ -147,10 +169,15 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         },
         identifiers: vec![(1, "long".into()), (2, "string".into())],
         chunk_count: 1,
+        file_deltas: vec![FileRowDelta {
+            file_id: target_file_id,
+            delta: 1_000,
+        }],
+        pinned_file_ids: vec![target_file_id],
     };
 
     let prepared_delta_chunk = PreparedDeltaChunk {
-        rows: vec![(row_bytes, location.clone())],
+        rows: vec![(row_bytes, location)],
         vectors: vec![vector_state.clone()],
     };
 
@@ -167,6 +194,18 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         expected_rebase_seq: 1,
         removed_vectors: vec!["data/part-0000.parquet".into()],
         chunk_count: 1,
+        file_deltas: vec![
+            FileRowDelta {
+                file_id: target_file_id,
+                delta: -5,
+            },
+            FileRowDelta {
+                file_id: 2,
+                delta: 5,
+            },
+        ],
+        pinned_file_ids: vec![target_file_id, 2],
+        removed_file_ids: vec![target_file_id],
     };
 
     let values = BTreeMap::from([
@@ -183,6 +222,23 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
                 applied_through: 25,
                 rebase_seq: 2,
                 identifiers: Some(vec![(1, "long".into()), (2, "string".into())]),
+            }),
+        ),
+        (
+            "next_file_id".into(),
+            encode_hex(&NextFileIdValue { next_file_id: 3 }),
+        ),
+        (
+            "file_id".into(),
+            encode_hex(&FileIdValue {
+                file_id: target_file_id,
+            }),
+        ),
+        (
+            "file_entry".into(),
+            encode_hex(&FileEntry {
+                path: target_file.into(),
+                live_rows: 997,
             }),
         ),
         ("row_location".into(), encode_hex(&location)),

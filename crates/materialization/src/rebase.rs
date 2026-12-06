@@ -31,7 +31,7 @@ use tracing::instrument;
 use crate::{
     Error, Result, TableIndex,
     iceberg::SchemaExt as _,
-    index::{DeltaStager, IndexReader, RowLocation, VectorState},
+    index::{DeltaStager, IndexReader, VectorState},
     upsert::{row_keys_from_columns, write_vectors},
 };
 
@@ -53,6 +53,7 @@ struct PendingReplacement {
 struct RebaseStaging<'a> {
     stager: DeltaStager<'a>,
     pending_replacements: BTreeMap<String, PendingReplacement>,
+    remapped_positions: HashMap<u64, RoaringTreemap>,
 }
 
 struct CompactionContext<'a> {
@@ -125,6 +126,19 @@ pub async fn run(
         .map(|file| file.metadata.path.as_str())
         .collect();
 
+    let mut expected_removed = HashMap::new();
+    let mut removed_file_ids = Vec::new();
+    for path in &rebase.removed_data_files {
+        if let Some((file_id, entry)) = ct
+            .run_until_cancelled(reader.file_entry(path))
+            .await
+            .ok_or(Error::Cancelled)??
+        {
+            expected_removed.insert(file_id, entry.live_rows);
+            removed_file_ids.push(file_id);
+        }
+    }
+
     let ctx = CompactionContext {
         ids: &ids,
         expected_types: &expected_types,
@@ -134,6 +148,7 @@ pub async fn run(
     let mut staging = RebaseStaging {
         stager: index.stage_delta(token.attempt_id),
         pending_replacements: BTreeMap::new(),
+        remapped_positions: HashMap::new(),
     };
 
     for added in &rebase.added_data_files {
@@ -147,6 +162,16 @@ pub async fn run(
             &ct,
         )
         .await?;
+    }
+
+    for (file_id, expected_live_rows) in expected_removed {
+        let remapped = staging
+            .remapped_positions
+            .get(&file_id)
+            .map_or(0, RoaringTreemap::len);
+        if remapped != expected_live_rows {
+            return Err(Error::InvalidIndexState);
+        }
     }
 
     reconcile_untouched_vectors(
@@ -175,6 +200,7 @@ pub async fn run(
             applied_through,
             expected_rebase_seq,
             rebase.removed_data_files.clone(),
+            removed_file_ids,
         ))
         .await
         .ok_or(Error::Cancelled)??;
@@ -400,12 +426,19 @@ async fn remap_compacted_file(
         for ((pos, key), location) in live_rows.into_iter().zip(locations) {
             match location {
                 Some(previous) if ctx.removed_files.contains(previous.file.as_str()) => {
+                    if !staging
+                        .remapped_positions
+                        .entry(previous.file_id)
+                        .or_default()
+                        .insert(previous.row)
+                    {
+                        return Err(Error::InvalidIndexState);
+                    }
+                    staging.stager.record_removed_row(previous.file_id);
                     ct.run_until_cancelled(staging.stager.push_row(
                         key,
-                        RowLocation {
-                            file: added.metadata.path.clone(),
-                            row: pos,
-                        },
+                        added.metadata.path.clone(),
+                        pos,
                     ))
                     .await
                     .ok_or(Error::Cancelled)??;
