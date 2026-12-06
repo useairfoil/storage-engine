@@ -1,16 +1,15 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use slatedb::IsolationLevel;
+use serde::Serialize;
 
 use super::receipt_expired;
 use crate::{
-    Error, Metadata, Result, Task, TaskToken, commit_tx,
+    Error, Metadata, Result, Task, TaskToken, TxOutcome,
     encoding::{TableKey, decode, encode},
     state::TableStateMachine,
     wal,
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub(crate) struct WalCleanupReceipt {
     pub(crate) token: TaskToken,
     pub(crate) completed_at: DateTime<Utc>,
@@ -20,11 +19,10 @@ impl Metadata {
     /// Removes deleted WAL candidates after the assigned batch succeeds, allowing exact retries.
     pub(super) async fn complete_wal_cleanup(&self, token: &TaskToken) -> Result<()> {
         let table = TableKey::for_token(token);
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let receipt_key = table.wal_cleanup_receipt(token.attempt_id);
@@ -37,7 +35,7 @@ impl Metadata {
                     return Err(Error::TaskFenced);
                 }
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let (work, assignment) = self.active_assignment(&tx, token).await?;
@@ -55,14 +53,12 @@ impl Metadata {
                 encode(&WalCleanupReceipt {
                     token: token.clone(),
                     completed_at: now,
-                })?,
+                }),
             )?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 }

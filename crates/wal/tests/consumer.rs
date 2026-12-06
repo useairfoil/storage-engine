@@ -10,8 +10,8 @@ use common::{TestContext, object_count, options, read_batches, record_batch};
 use object_store::{ObjectStoreExt, path::Path};
 use se_common::clock::SystemClock;
 use se_wal::{
-    BatchDescriptor, BatchRead, CompressionType, Consumer, Error, InMemoryWal, ProducerOptions,
-    Result,
+    BatchAck, BatchDescriptor, BatchRead, CompressionType, Consumer, Error, InMemoryWal,
+    ProducerOptions, ReadOnlyConsumer, Result,
 };
 use tokio::sync::Notify;
 
@@ -39,7 +39,7 @@ async fn should_inspect_without_fencing_or_acknowledging_the_active_consumer() {
     let mut active = Consumer::new(ctx.wal.clone(), ctx.store.clone(), None)
         .await
         .unwrap();
-    let mut observer = Consumer::new_read_only(ctx.wal.clone(), ctx.store.clone(), None);
+    let mut observer = ReadOnlyConsumer::new(ctx.wal.clone(), ctx.store.clone(), None);
     let descriptors = observer.next_descriptors(1).await.unwrap();
     let batch = observer
         .fetch_handle()
@@ -49,17 +49,13 @@ async fn should_inspect_without_fencing_or_acknowledging_the_active_consumer() {
 
     assert_eq!(batch.batches, vec![record_batch(&["retained"])]);
     insta::assert_debug_snapshot!(observer.next_descriptors(1).await.unwrap(), @"[]");
-    insta::assert_compact_debug_snapshot!(observer.ack_through(0).await.unwrap_err(), @r#"InvalidInput("read-only consumer cannot acknowledge batches")"#);
-    assert_eq!(ctx.wal.batches().await, descriptors);
-
-    observer.close().await.unwrap();
     assert_eq!(ctx.wal.batches().await, descriptors);
     active.ack_through(0).await.unwrap();
     insta::assert_debug_snapshot!(ctx.wal.batches().await, @"[]");
 
     ctx.producer.produce(record_batch(&["new"])).await.unwrap();
     ctx.producer.flush().await.unwrap();
-    let mut resumed = Consumer::new_read_only(ctx.wal.clone(), ctx.store.clone(), Some(0));
+    let mut resumed = ReadOnlyConsumer::new(ctx.wal.clone(), ctx.store.clone(), Some(0));
     assert_eq!(resumed.next_descriptors(1).await.unwrap()[0].sequence, 1);
     active.ack_through(1).await.unwrap();
     ctx.producer.close().await.unwrap();
@@ -587,14 +583,6 @@ async fn should_allow_in_flight_reads_but_fence_acks_after_takeover() {
 
 #[async_trait]
 impl BatchRead for ControlledRead {
-    async fn claim_reader(&self) -> Result<u64> {
-        if self.fail_claim.swap(false, Ordering::SeqCst) {
-            return Err(Error::Commit("claim failed".to_string()));
-        }
-
-        self.wal.claim_reader().await
-    }
-
     async fn read_after(&self, sequence: Option<u64>, max: usize) -> Result<Vec<BatchDescriptor>> {
         if self.fail_read.swap(false, Ordering::SeqCst) {
             return Err(Error::Commit("read failed".to_string()));
@@ -605,6 +593,17 @@ impl BatchRead for ControlledRead {
         }
 
         self.wal.read_after(sequence, max).await
+    }
+}
+
+#[async_trait]
+impl BatchAck for ControlledRead {
+    async fn claim_reader(&self) -> Result<u64> {
+        if self.fail_claim.swap(false, Ordering::SeqCst) {
+            return Err(Error::Commit("claim failed".to_string()));
+        }
+
+        self.wal.claim_reader().await
     }
 
     async fn ack_through(&self, epoch: u64, sequence: u64) -> Result<()> {

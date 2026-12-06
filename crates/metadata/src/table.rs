@@ -1,12 +1,12 @@
 use iceberg::{TableIdent, spec::TableMetadata};
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, IsolationLevel};
+use slatedb::DbTransaction;
 use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
     BatchDescriptor, CatalogId, Error, Metadata, PendingRebase, PreparedCommit, Result, TableState,
-    VersionedDataFile, VersionedDeletionVector, WalDeletion, commit_tx,
+    TxOutcome, VersionedDataFile, VersionedDeletionVector, WalDeletion,
     encoding::{TableKey, TableRecordType, WalStateValue, decode},
     state::{
         CHECKPOINT_INTERVAL_PROPERTY, DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure,
@@ -50,21 +50,21 @@ impl Metadata {
 
         let metadata = self.load_catalog_table(catalog_id, table).await?;
         let checkpoint_interval_sec = parse_checkpoint_interval(&metadata)?;
+        let table_uuid = metadata.uuid();
         let table_key = TableKey {
             catalog_id,
-            table_uuid: metadata.uuid(),
+            table_uuid,
         };
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let mut machine = TableStateMachine::load_or_init(&tx, table_key, table).await?;
             if machine.state().is_deleting() {
-                return Err(Error::TableDeleting(metadata.uuid()));
+                return Err(Error::TableDeleting(table_uuid));
             }
             if machine.state().is_halted() {
                 if !can_unhalt_on_lookup(&tx, &table_key).await? {
-                    return Err(Error::TableHalted(metadata.uuid()));
+                    return Err(Error::TableHalted(table_uuid));
                 }
 
                 let next_sequence = wal::read_next_sequence(&tx, &table_key).await?;
@@ -73,11 +73,11 @@ impl Metadata {
             machine.rebind_and_configure(table, checkpoint_interval_sec, now)?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(metadata);
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await?;
+
+        Ok(metadata)
     }
 
     /// Updates a tracked table's Airfoil metadata binding after verifying it against the catalog.
@@ -101,17 +101,17 @@ impl Metadata {
         }
 
         let checkpoint_interval_sec = parse_checkpoint_interval(&metadata)?;
+        let table_ident = &patch.table_ident;
         let table_key = TableKey {
             catalog_id,
             table_uuid,
         };
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let mut machine = TableStateMachine::load(&tx, table_key).await?;
 
-            machine.rebind_and_configure(&patch.table_ident, checkpoint_interval_sec, now)?;
+            machine.rebind_and_configure(table_ident, checkpoint_interval_sec, now)?;
 
             if machine.state().is_halted() && can_unhalt_on_lookup(&tx, &table_key).await? {
                 let next_sequence = wal::read_next_sequence(&tx, &table_key).await?;
@@ -119,12 +119,9 @@ impl Metadata {
             }
 
             let scheduled = machine.save(&tx).await?;
-
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Resumes a halted table, clearing ingestion task failures and re-enqueuing pending work.
@@ -136,24 +133,20 @@ impl Metadata {
             table_uuid,
         };
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let mut machine = TableStateMachine::load(&tx, table).await?;
             let next_sequence = wal::read_next_sequence(&tx, &table).await?;
 
             if !machine.resume(&tx, next_sequence, now)? {
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let scheduled = machine.save(&tx).await?;
-
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Marks a table for deletion and replaces its scheduled work with a deletion job.
@@ -165,23 +158,19 @@ impl Metadata {
             table_uuid,
         };
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let mut machine = TableStateMachine::load(&tx, table).await?;
 
             if !machine.begin_delete(&tx, now)? {
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let scheduled = machine.save(&tx).await?;
-
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Dumps a consistent snapshot of a resolved table's persisted metadata without changing it.

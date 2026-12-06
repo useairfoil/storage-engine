@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::RwLock;
 
-use crate::{BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, Error, Result};
+use crate::{BatchAck, BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, Error, Result};
 
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryWal {
@@ -42,13 +42,6 @@ impl BatchCommit for InMemoryWal {
 
 #[async_trait]
 impl BatchRead for InMemoryWal {
-    async fn claim_reader(&self) -> Result<u64> {
-        let mut state = self.state.write().await;
-        state.epoch += 1;
-
-        Ok(state.epoch)
-    }
-
     async fn read_after(&self, sequence: Option<u64>, max: usize) -> Result<Vec<BatchDescriptor>> {
         let state = self.state.read().await;
 
@@ -59,6 +52,16 @@ impl BatchRead for InMemoryWal {
             .take(max)
             .cloned()
             .collect())
+    }
+}
+
+#[async_trait]
+impl BatchAck for InMemoryWal {
+    async fn claim_reader(&self) -> Result<u64> {
+        let mut state = self.state.write().await;
+        state.epoch += 1;
+
+        Ok(state.epoch)
     }
 
     async fn ack_through(&self, epoch: u64, sequence: u64) -> Result<()> {

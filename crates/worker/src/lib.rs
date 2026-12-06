@@ -417,6 +417,8 @@ impl Error {
                 _ => TaskFailureCode::InternalError,
             },
             Self::Metadata(error) => match error {
+                se_metadata_client::Error::CatalogNotFound => TaskFailureCode::CatalogNotFound,
+                se_metadata_client::Error::TableUuidMismatch => TaskFailureCode::TableUuidMismatch,
                 se_metadata_client::Error::ReconciliationConflict => {
                     TaskFailureCode::ReconciliationConflict
                 }
@@ -545,6 +547,14 @@ mod tests {
                     .failure_code(),
             ),
             (
+                "metadata_catalog_not_found",
+                Error::Metadata(se_metadata_client::Error::CatalogNotFound).failure_code(),
+            ),
+            (
+                "metadata_table_uuid_mismatch",
+                Error::Metadata(se_metadata_client::Error::TableUuidMismatch).failure_code(),
+            ),
+            (
                 "metadata_not_found",
                 Error::Metadata(se_metadata_client::Error::NotFound).failure_code(),
             ),
@@ -589,6 +599,10 @@ mod tests {
           - reconciliation_conflict
         - - unsupported_reconciliation
           - unsupported_reconciliation
+        - - metadata_catalog_not_found
+          - catalog_not_found
+        - - metadata_table_uuid_mismatch
+          - table_uuid_mismatch
         - - metadata_not_found
           - table_not_found
         - - invalid_reconciliation

@@ -7,7 +7,9 @@ pub mod producer;
 pub mod test_util;
 
 pub use commit::BatchCommit;
-pub use consumer::{BatchRead, ConsumedBatch, Consumer, ConsumerFetchHandle};
+pub use consumer::{
+    BatchAck, BatchRead, ConsumedBatch, Consumer, ConsumerFetchHandle, ReadOnlyConsumer,
+};
 pub use memory::InMemoryWal;
 pub use producer::{CompressionType, DurabilityWatcher, Producer, ProducerOptions, WriteHandle};
 pub use se_metadata::{BatchDescriptor, BatchMetadata};

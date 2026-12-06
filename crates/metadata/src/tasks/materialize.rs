@@ -2,14 +2,13 @@ use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use slatedb::IsolationLevel;
 use tracing::info;
 use uuid::Uuid;
 
 use super::receipt_expired;
 use crate::{
     DataFileMetadata, DeletionVectorReplacement, Error, IndexDelta, Metadata, Result, Task,
-    TaskToken, WalRange, commit_tx,
+    TaskToken, TxOutcome, WalRange,
     encoding::{TableKey, decode, encode},
     files,
     state::{MaterializationCompletion, TableStateMachine},
@@ -20,14 +19,13 @@ use crate::{
 pub struct MaterializationResult {
     pub range: WalRange,
     pub schema_id: i32,
-    #[serde(default)]
     pub index_delta: Option<Uuid>,
     pub data_files: Vec<DataFileMetadata>,
     /// Each current vector includes all earlier deletions for its target file.
     pub deletion_vectors: Vec<DeletionVectorReplacement>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub(crate) struct MaterializationReceipt {
     pub(crate) token: TaskToken,
     pub(crate) result: MaterializationResult,
@@ -44,19 +42,19 @@ impl Metadata {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "completing materialization");
 
         let table = TableKey::for_token(token);
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let result = &result;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
-            validate_materialization_result(token, &result)?;
+            validate_materialization_result(token, result)?;
 
             let receipt_key = table.materialization_receipt(token.attempt_id);
             if let Some(bytes) = tx.get(&receipt_key).await? {
                 let receipt: MaterializationReceipt = decode(&bytes)?;
-                if receipt.token != *token || receipt.result != result {
+                if receipt.token != *token || &receipt.result != result {
                     return Err(Error::InvalidTaskResult);
                 }
                 if receipt_expired(receipt.completed_at, now) {
@@ -64,7 +62,7 @@ impl Metadata {
                 }
                 // Reading an in-memory receipt must not authorize index application early.
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let (work, assignment) = self.active_assignment(&tx, token).await?;
@@ -100,7 +98,7 @@ impl Metadata {
                     token: token.clone(),
                     result: result.clone(),
                     completed_at: now,
-                })?,
+                }),
             )?;
             let index_delta = result.index_delta.map(|id| IndexDelta { id, range });
 
@@ -122,11 +120,15 @@ impl Metadata {
             )?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled_with_affinity(scheduled, now, sticky_worker);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled_sticky(
+                tx,
+                (),
+                scheduled,
+                now,
+                sticky_worker,
+            ))
+        })
+        .await
     }
 }
 

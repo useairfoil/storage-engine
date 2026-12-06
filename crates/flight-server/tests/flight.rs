@@ -32,7 +32,7 @@ use se_iceberg::testing::{
 use se_metadata::{CatalogConfig, CatalogId, Metadata, RestCatalogConfig};
 use se_metadata_client::{HttpMetadataClient, MetadataClient, WalClient};
 use se_secret_store::testing::MockSecretStore;
-use se_wal::Consumer;
+use se_wal::ReadOnlyConsumer;
 use serde::Deserialize;
 use tokio::sync::mpsc;
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
@@ -635,7 +635,7 @@ async fn flight_ingestion_adapts_when_table_schema_evolves() {
         table_uuid,
         ident,
     ));
-    let mut consumer = Consumer::new_read_only(wal, stack.object_store.clone(), None);
+    let mut consumer = ReadOnlyConsumer::new(wal, stack.object_store.clone(), None);
     let descriptors = consumer.next_descriptors(10).await.unwrap();
     let fetcher = consumer.fetch_handle();
 

@@ -1,429 +1,29 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use iceberg::TableIdent;
-use serde::{Deserialize, Serialize};
 use slatedb::DbTransaction;
 use uuid::Uuid;
 
+use super::{
+    lanes::{IndexSnapshot, LaneMut},
+    types::{
+        ClaimInspection, IngestionState, LifecycleState, MaterializationCompletion,
+        PersistedTaskFailure, PrepareCommitOutcome, RECONCILIATION_DELAY, RebaseCompletion,
+        ReconciliationState, ScheduledTask, SuspendedWork, TableState, Target, TaskKind,
+        WAL_CLEANUP_DELAY,
+    },
+};
 use crate::{
-    AcceptedIndexDelta, CatalogId, Error, IndexDelta, IndexRebaseDelta, PendingRebase,
-    PreparedCommit, ReconciliationPlan, Result, Task, TaskAssignment, TaskFailureCode, TaskToken,
+    AcceptedIndexDelta, Error, PendingRebase, PreparedCommit, ReconciliationPlan, Result,
+    TaskAssignment, TaskFailureCode, TaskToken,
     encoding::{ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, decode, encode},
     files,
 };
-
-pub const CHECKPOINT_INTERVAL_PROPERTY: &str = "airfoil.checkpoint.interval-sec";
-
-pub(crate) const DEFAULT_CHECKPOINT_INTERVAL_SEC: u64 = 60;
-
-const RECONCILIATION_DELAY: TimeDelta = TimeDelta::seconds(5);
-const WAL_CLEANUP_DELAY: TimeDelta = TimeDelta::seconds(60);
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableState {
-    pub table_ident: TableIdent,
-    pub checkpoint_interval_sec: u64,
-    pub materialized_next: u64,
-    pub desired_revision: u64,
-    pub reconciled_revision: u64,
-    pub reconciled_snapshot_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub index_rebase_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_index_delta: Option<AcceptedIndexDelta>,
-    pub lifecycle: LifecycleState,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum LifecycleState {
-    Active {
-        ingestion: IngestionState,
-        wal_cleanup: Option<ScheduledTask>,
-    },
-    Halted {
-        suspended: SuspendedWork,
-        wal_cleanup: Option<ScheduledTask>,
-    },
-    Deleting {
-        task: ScheduledTask,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum IngestionState {
-    Normal {
-        materialization: Option<ScheduledTask>,
-        reconciliation: ReconciliationState,
-    },
-    Rebasing {
-        rebase_id: Uuid,
-        task: ScheduledTask,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ReconciliationState {
-    Idle,
-    Waiting {
-        eligible_at: DateTime<Utc>,
-    },
-    Planned {
-        plan: ReconciliationPlan,
-        task: ScheduledTask,
-    },
-    Prepared {
-        plan: ReconciliationPlan,
-        task: ScheduledTask,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SuspendedWork {
-    None,
-    Reconciliation {
-        plan: ReconciliationPlan,
-        prepared: bool,
-    },
-    Rebase {
-        rebase_id: Uuid,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum ScheduledTask {
-    Waiting { eligible_at: DateTime<Utc> },
-    Running { assignment: Box<TaskAssignment> },
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct Target {
-    pub(crate) catalog_id: CatalogId,
-    pub(crate) table_uuid: Uuid,
-    #[serde(default)]
-    pub(crate) kind: TaskKind,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum TaskKind {
-    #[default]
-    Materialize,
-    Reconcile,
-    DeleteTable,
-    GarbageCollectWal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PersistedTaskFailure {
-    pub(crate) code: TaskFailureCode,
-    pub(crate) failed_at: DateTime<Utc>,
-    pub(crate) consecutive_failures: u32,
-}
 
 pub(crate) struct TableStateMachine<'a> {
     table: TableKey<'a>,
     state: TableState,
     snapshot: IndexSnapshot,
     dirty: bool,
-}
-
-pub(crate) struct ClaimInspection {
-    pub(crate) lane: ClaimedLane,
-    pub(crate) eligible_at: DateTime<Utc>,
-    pub(crate) expired_at: Option<DateTime<Utc>>,
-}
-
-pub(crate) enum ClaimedLane {
-    Materialize,
-    RebaseIndex { rebase_id: Uuid },
-    Reconcile { plan: ReconciliationPlan },
-    GarbageCollectWal,
-    DeleteTable,
-}
-
-pub(crate) struct MaterializationCompletion {
-    pub(crate) materialized_next: u64,
-    pub(crate) desired_revision: u64,
-    pub(crate) index_delta: Option<IndexDelta>,
-    pub(crate) next_sequence: u64,
-    pub(crate) capped: bool,
-}
-
-pub(crate) struct RebaseCompletion {
-    pub(crate) rebase_id: Uuid,
-    pub(crate) target_snapshot_id: i64,
-    pub(crate) desired_revision: u64,
-    pub(crate) rebase_delta: IndexRebaseDelta,
-    pub(crate) next_sequence: u64,
-}
-
-pub(crate) enum PrepareCommitOutcome {
-    NewlyPrepared,
-    AlreadyPrepared,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct LaneIndex {
-    ready_at: Option<DateTime<Utc>>,
-    worker: Option<(Uuid, Uuid)>,
-}
-
-#[derive(Clone, Copy)]
-struct IndexSnapshot {
-    lanes: [LaneIndex; 4],
-}
-
-impl TableState {
-    /// Creates initial active state for a newly resolved table.
-    pub(crate) fn new(table_ident: TableIdent) -> Self {
-        Self {
-            table_ident,
-            checkpoint_interval_sec: DEFAULT_CHECKPOINT_INTERVAL_SEC,
-            materialized_next: 0,
-            desired_revision: 0,
-            reconciled_revision: 0,
-            reconciled_snapshot_id: None,
-            index_rebase_seq: 0,
-            last_index_delta: None,
-            lifecycle: LifecycleState::Active {
-                ingestion: IngestionState::Normal {
-                    materialization: None,
-                    reconciliation: ReconciliationState::Idle,
-                },
-                wal_cleanup: None,
-            },
-        }
-    }
-
-    /// Returns whether the table is currently halted.
-    pub fn is_halted(&self) -> bool {
-        matches!(self.lifecycle, LifecycleState::Halted { .. })
-    }
-
-    /// Returns whether the table is marked for deletion.
-    pub fn is_deleting(&self) -> bool {
-        matches!(self.lifecycle, LifecycleState::Deleting { .. })
-    }
-
-    /// Returns the active or suspended rebase identifier, if any.
-    pub fn pending_rebase(&self) -> Option<Uuid> {
-        match &self.lifecycle {
-            LifecycleState::Active {
-                ingestion: IngestionState::Rebasing { rebase_id, .. },
-                ..
-            }
-            | LifecycleState::Halted {
-                suspended: SuspendedWork::Rebase { rebase_id },
-                ..
-            } => Some(*rebase_id),
-            _ => None,
-        }
-    }
-
-    /// Returns the pinned active or suspended reconciliation plan, if any.
-    pub fn reconciliation_plan(&self) -> Option<&ReconciliationPlan> {
-        match &self.lifecycle {
-            LifecycleState::Active {
-                ingestion:
-                    IngestionState::Normal {
-                        reconciliation:
-                            ReconciliationState::Planned { plan, .. }
-                            | ReconciliationState::Prepared { plan, .. },
-                        ..
-                    },
-                ..
-            }
-            | LifecycleState::Halted {
-                suspended: SuspendedWork::Reconciliation { plan, .. },
-                ..
-            } => Some(plan),
-            _ => None,
-        }
-    }
-
-    /// Returns the scheduled WAL cleanup task when present.
-    pub fn wal_cleanup(&self) -> Option<&ScheduledTask> {
-        match &self.lifecycle {
-            LifecycleState::Active { wal_cleanup, .. }
-            | LifecycleState::Halted { wal_cleanup, .. } => wal_cleanup.as_ref(),
-            LifecycleState::Deleting { .. } => None,
-        }
-    }
-
-    /// Computes the next checkpoint eligibility timestamp from the configured interval.
-    pub(crate) fn checkpoint_eligible_at(&self, now: DateTime<Utc>) -> Result<DateTime<Utc>> {
-        i64::try_from(self.checkpoint_interval_sec)
-            .ok()
-            .and_then(TimeDelta::try_seconds)
-            .and_then(|interval| now.checked_add_signed(interval))
-            .ok_or_else(|| {
-                Error::InvalidCheckpointInterval(self.checkpoint_interval_sec.to_string())
-            })
-    }
-
-    /// Returns the ReadyWorkKey timestamp for the given task lane, if scheduled or running.
-    pub(crate) fn lane_ready_at(&self, kind: TaskKind) -> Option<DateTime<Utc>> {
-        match (kind, &self.lifecycle) {
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion:
-                        IngestionState::Normal {
-                            materialization, ..
-                        },
-                    ..
-                },
-            ) => materialization.as_ref().map(ScheduledTask::ready_at),
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Rebasing { task, .. },
-                    ..
-                },
-            ) => Some(task.ready_at()),
-            (
-                TaskKind::Reconcile,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Normal { reconciliation, .. },
-                    ..
-                },
-            ) => reconciliation.ready_at(),
-            (
-                TaskKind::GarbageCollectWal,
-                LifecycleState::Active { wal_cleanup, .. }
-                | LifecycleState::Halted { wal_cleanup, .. },
-            ) => wal_cleanup.as_ref().map(ScheduledTask::ready_at),
-            (TaskKind::DeleteTable, LifecycleState::Deleting { task }) => Some(task.ready_at()),
-            _ => None,
-        }
-    }
-
-    /// Returns the currently running assignment on the given task lane, if any.
-    pub(crate) fn lane_assignment(&self, kind: TaskKind) -> Option<&TaskAssignment> {
-        match (kind, &self.lifecycle) {
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion:
-                        IngestionState::Normal {
-                            materialization, ..
-                        },
-                    ..
-                },
-            ) => materialization.as_ref().and_then(ScheduledTask::assignment),
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Rebasing { task, .. },
-                    ..
-                },
-            ) => task.assignment(),
-            (
-                TaskKind::Reconcile,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Normal { reconciliation, .. },
-                    ..
-                },
-            ) => reconciliation.assignment(),
-            (
-                TaskKind::GarbageCollectWal,
-                LifecycleState::Active { wal_cleanup, .. }
-                | LifecycleState::Halted { wal_cleanup, .. },
-            ) => wal_cleanup.as_ref().and_then(ScheduledTask::assignment),
-            (TaskKind::DeleteTable, LifecycleState::Deleting { task }) => task.assignment(),
-            _ => None,
-        }
-    }
-
-    fn lane_task_mut(&mut self, kind: TaskKind) -> Option<&mut ScheduledTask> {
-        match (kind, &mut self.lifecycle) {
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion:
-                        IngestionState::Normal {
-                            materialization, ..
-                        },
-                    ..
-                },
-            ) => materialization.as_mut(),
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Rebasing { task, .. },
-                    ..
-                },
-            ) => Some(task),
-            (
-                TaskKind::Reconcile,
-                LifecycleState::Active {
-                    ingestion:
-                        IngestionState::Normal {
-                            reconciliation:
-                                ReconciliationState::Planned { task, .. }
-                                | ReconciliationState::Prepared { task, .. },
-                            ..
-                        },
-                    ..
-                },
-            ) => Some(task),
-            (
-                TaskKind::GarbageCollectWal,
-                LifecycleState::Active { wal_cleanup, .. }
-                | LifecycleState::Halted { wal_cleanup, .. },
-            ) => wal_cleanup.as_mut(),
-            (TaskKind::DeleteTable, LifecycleState::Deleting { task }) => Some(task),
-            _ => None,
-        }
-    }
-}
-
-impl ReconciliationState {
-    /// Returns the ReadyWorkKey timestamp when reconciliation is scheduled or running.
-    pub fn ready_at(&self) -> Option<DateTime<Utc>> {
-        match self {
-            Self::Idle => None,
-            Self::Waiting { eligible_at } => Some(*eligible_at),
-            Self::Planned { task, .. } | Self::Prepared { task, .. } => Some(task.ready_at()),
-        }
-    }
-
-    /// Returns the active worker assignment when reconciliation is running.
-    pub fn assignment(&self) -> Option<&TaskAssignment> {
-        match self {
-            Self::Idle | Self::Waiting { .. } => None,
-            Self::Planned { task, .. } | Self::Prepared { task, .. } => task.assignment(),
-        }
-    }
-
-    /// Returns the pinned reconciliation plan when planned or prepared.
-    pub fn plan(&self) -> Option<&ReconciliationPlan> {
-        match self {
-            Self::Idle | Self::Waiting { .. } => None,
-            Self::Planned { plan, .. } | Self::Prepared { plan, .. } => Some(plan),
-        }
-    }
-}
-
-impl ScheduledTask {
-    /// Returns the timestamp at which this task is eligible in the ready-work index.
-    pub fn ready_at(&self) -> DateTime<Utc> {
-        match self {
-            Self::Waiting { eligible_at } => *eligible_at,
-            Self::Running { assignment } => assignment.expires_at,
-        }
-    }
-
-    /// Returns the active worker assignment when running.
-    pub fn assignment(&self) -> Option<&TaskAssignment> {
-        match self {
-            Self::Waiting { .. } => None,
-            Self::Running { assignment } => Some(assignment.as_ref()),
-        }
-    }
 }
 
 /// Increments consecutive failures for a task lane and persists the updated failure record.
@@ -449,22 +49,10 @@ pub(crate) async fn record_task_failure(
             code,
             failed_at,
             consecutive_failures,
-        })?,
+        }),
     )?;
 
     Ok(consecutive_failures)
-}
-
-impl TaskKind {
-    /// Returns the persisted key tag for this task kind (append-only; never renumber or reuse).
-    pub(crate) fn tag(self) -> u8 {
-        match self {
-            Self::Materialize => 0,
-            Self::Reconcile => 1,
-            Self::DeleteTable => 2,
-            Self::GarbageCollectWal => 3,
-        }
-    }
 }
 
 impl<'a> TableStateMachine<'a> {
@@ -541,36 +129,16 @@ impl<'a> TableStateMachine<'a> {
         }
 
         if self.state.table_ident != *new_ident {
-            if let LifecycleState::Active { ingestion, .. } = &mut self.state.lifecycle {
-                match ingestion {
-                    IngestionState::Normal {
-                        materialization,
-                        reconciliation,
-                    } => {
-                        if let Some(task) = materialization
-                            && task
-                                .assignment()
-                                .is_some_and(|a| a.token.table_ident != *new_ident)
-                        {
-                            *task = ScheduledTask::Waiting { eligible_at: now };
-                        }
-                        if let ReconciliationState::Planned { task, .. }
-                        | ReconciliationState::Prepared { task, .. } = reconciliation
-                            && task
-                                .assignment()
-                                .is_some_and(|a| a.token.table_ident != *new_ident)
-                        {
-                            *task = ScheduledTask::Waiting { eligible_at: now };
-                        }
-                    }
-                    IngestionState::Rebasing { task, .. } => {
-                        if task
-                            .assignment()
-                            .is_some_and(|a| a.token.table_ident != *new_ident)
-                        {
-                            *task = ScheduledTask::Waiting { eligible_at: now };
-                        }
-                    }
+            for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
+                if let Some(task) = self
+                    .state
+                    .lane_mut(kind)
+                    .and_then(LaneMut::scheduled_task_mut)
+                    && task
+                        .assignment()
+                        .is_some_and(|a| a.token.table_ident != *new_ident)
+                {
+                    *task = ScheduledTask::Waiting { eligible_at: now };
                 }
             }
             self.state.table_ident = new_ident.clone();
@@ -723,27 +291,13 @@ impl<'a> TableStateMachine<'a> {
             });
         }
 
-        let needs_schedule = matches!(
-            self.state.lifecycle,
-            LifecycleState::Active {
-                ingestion: IngestionState::Normal {
-                    materialization: None,
-                    ..
-                },
-                ..
-            }
-        );
-        if needs_schedule {
+        if matches!(
+            self.state.lane(TaskKind::Materialize),
+            Some(super::lanes::LaneView::Materialize(None))
+        ) {
             let eligible_at = self.state.checkpoint_eligible_at(now)?;
-            if let LifecycleState::Active {
-                ingestion:
-                    IngestionState::Normal {
-                        materialization, ..
-                    },
-                ..
-            } = &mut self.state.lifecycle
-            {
-                *materialization = Some(ScheduledTask::Waiting { eligible_at });
+            if let Some(LaneMut::Materialize(slot)) = self.state.lane_mut(TaskKind::Materialize) {
+                *slot = Some(ScheduledTask::Waiting { eligible_at });
                 self.dirty = true;
             }
         }
@@ -758,74 +312,16 @@ impl<'a> TableStateMachine<'a> {
         now: DateTime<Utc>,
         plan_id: impl FnOnce() -> Uuid,
     ) -> Result<Option<ClaimInspection>> {
-        let eligible_at = self
-            .state
-            .lane_ready_at(kind)
-            .ok_or(Error::InvalidTaskState)?;
+        let lane_view = self.state.lane(kind).ok_or(Error::InvalidTaskState)?;
+        let eligible_at = lane_view.ready_at().ok_or(Error::InvalidTaskState)?;
         if eligible_at > now {
             return Ok(None);
         }
 
-        let expired_at = self
-            .state
-            .lane_assignment(kind)
+        let expired_at = lane_view
+            .assignment()
             .map(|assignment| assignment.expires_at);
-
-        let lane = match (kind, &self.state.lifecycle) {
-            (TaskKind::DeleteTable, LifecycleState::Deleting { .. }) => ClaimedLane::DeleteTable,
-            (
-                TaskKind::GarbageCollectWal,
-                LifecycleState::Active {
-                    wal_cleanup: Some(_),
-                    ..
-                }
-                | LifecycleState::Halted {
-                    wal_cleanup: Some(_),
-                    ..
-                },
-            ) => ClaimedLane::GarbageCollectWal,
-            (
-                TaskKind::Reconcile,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Normal { reconciliation, .. },
-                    ..
-                },
-            ) => {
-                let plan = match reconciliation {
-                    ReconciliationState::Waiting { .. } => ReconciliationPlan {
-                        id: plan_id(),
-                        base_revision: self.state.reconciled_revision,
-                        target_revision: self.state.desired_revision,
-                        base_snapshot_id: self.state.reconciled_snapshot_id,
-                    },
-                    ReconciliationState::Planned { plan, .. }
-                    | ReconciliationState::Prepared { plan, .. } => plan.clone(),
-                    ReconciliationState::Idle => return Err(Error::InvalidTaskState),
-                };
-                ClaimedLane::Reconcile { plan }
-            }
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Rebasing { rebase_id, .. },
-                    ..
-                },
-            ) => ClaimedLane::RebaseIndex {
-                rebase_id: *rebase_id,
-            },
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion:
-                        IngestionState::Normal {
-                            materialization: Some(_),
-                            ..
-                        },
-                    ..
-                },
-            ) => ClaimedLane::Materialize,
-            _ => return Err(Error::InvalidTaskState),
-        };
+        let lane = lane_view.claimed_lane(&self.state, plan_id)?;
 
         Ok(Some(ClaimInspection {
             lane,
@@ -836,71 +332,10 @@ impl<'a> TableStateMachine<'a> {
 
     /// Transitions a claimed lane into `Running` with the supplied assignment.
     pub(crate) fn assign(&mut self, kind: TaskKind, assignment: TaskAssignment) -> Result<()> {
-        let running = ScheduledTask::Running {
-            assignment: Box::new(assignment),
-        };
-        match (kind, &mut self.state.lifecycle) {
-            (TaskKind::DeleteTable, LifecycleState::Deleting { task }) => {
-                *task = running;
-            }
-            (
-                TaskKind::GarbageCollectWal,
-                LifecycleState::Active { wal_cleanup, .. }
-                | LifecycleState::Halted { wal_cleanup, .. },
-            ) => {
-                *wal_cleanup = Some(running);
-            }
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion:
-                        IngestionState::Normal {
-                            materialization, ..
-                        },
-                    ..
-                },
-            ) => {
-                *materialization = Some(running);
-            }
-            (
-                TaskKind::Materialize,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Rebasing { task, .. },
-                    ..
-                },
-            ) => {
-                *task = running;
-            }
-            (
-                TaskKind::Reconcile,
-                LifecycleState::Active {
-                    ingestion: IngestionState::Normal { reconciliation, .. },
-                    ..
-                },
-            ) => {
-                let ScheduledTask::Running { assignment } = &running else {
-                    unreachable!();
-                };
-                let Task::Reconcile { plan, .. } = &assignment.task else {
-                    return Err(Error::InvalidTaskState);
-                };
-                match reconciliation {
-                    ReconciliationState::Waiting { .. } => {
-                        *reconciliation = ReconciliationState::Planned {
-                            plan: plan.clone(),
-                            task: running,
-                        };
-                    }
-                    ReconciliationState::Planned { task, .. }
-                    | ReconciliationState::Prepared { task, .. } => {
-                        *task = running;
-                    }
-                    ReconciliationState::Idle => return Err(Error::InvalidTaskState),
-                }
-            }
-            _ => return Err(Error::InvalidTaskState),
-        }
-
+        self.state
+            .lane_mut(kind)
+            .ok_or(Error::InvalidTaskState)?
+            .assign(assignment)?;
         self.dirty = true;
         Ok(())
     }
@@ -911,7 +346,11 @@ impl<'a> TableStateMachine<'a> {
         kind: TaskKind,
         expires_at: DateTime<Utc>,
     ) -> Result<TaskAssignment> {
-        let Some(ScheduledTask::Running { assignment }) = self.state.lane_task_mut(kind) else {
+        let Some(ScheduledTask::Running { assignment }) = self
+            .state
+            .lane_mut(kind)
+            .and_then(LaneMut::scheduled_task_mut)
+        else {
             return Err(Error::TaskFenced);
         };
         assignment.expires_at = expires_at;
@@ -969,7 +408,11 @@ impl<'a> TableStateMachine<'a> {
                 wal_cleanup,
             };
         } else {
-            let task = self.state.lane_task_mut(kind).ok_or(Error::TaskFenced)?;
+            let task = self
+                .state
+                .lane_mut(kind)
+                .and_then(LaneMut::scheduled_task_mut)
+                .ok_or(Error::TaskFenced)?;
             *task = ScheduledTask::Waiting {
                 eligible_at: now + backoff(consecutive_failures),
             };
@@ -1039,10 +482,10 @@ impl<'a> TableStateMachine<'a> {
         has_remaining: bool,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        let wal_cleanup = match &mut self.state.lifecycle {
-            LifecycleState::Active { wal_cleanup, .. }
-            | LifecycleState::Halted { wal_cleanup, .. } => wal_cleanup,
-            LifecycleState::Deleting { .. } => return Err(Error::InvalidTaskState),
+        let Some(LaneMut::GarbageCollectWal(wal_cleanup)) =
+            self.state.lane_mut(TaskKind::GarbageCollectWal)
+        else {
+            return Err(Error::InvalidTaskState);
         };
         if wal_cleanup.is_none() {
             return Err(Error::InvalidTaskState);
@@ -1061,10 +504,7 @@ impl<'a> TableStateMachine<'a> {
         expected_plan: &ReconciliationPlan,
         commit: &PreparedCommit,
     ) -> Result<PrepareCommitOutcome> {
-        let LifecycleState::Active {
-            ingestion: IngestionState::Normal { reconciliation, .. },
-            ..
-        } = &mut self.state.lifecycle
+        let Some(LaneMut::Reconcile(reconciliation)) = self.state.lane_mut(TaskKind::Reconcile)
         else {
             return Err(Error::TaskFenced);
         };
@@ -1082,7 +522,7 @@ impl<'a> TableStateMachine<'a> {
                 *reconciliation = ReconciliationState::Prepared { plan, task };
                 tx.put(
                     self.table.record(TableRecordType::PreparedCommit),
-                    encode(commit)?,
+                    encode(commit),
                 )?;
                 self.dirty = true;
                 Ok(PrepareCommitOutcome::NewlyPrepared)
@@ -1177,7 +617,7 @@ impl<'a> TableStateMachine<'a> {
         if let Some(pending) = pending {
             tx.put(
                 self.table.record(TableRecordType::PendingRebase),
-                encode(pending)?,
+                encode(pending),
             )?;
             *ingestion = IngestionState::Rebasing {
                 rebase_id: pending.id,
@@ -1253,12 +693,7 @@ impl<'a> TableStateMachine<'a> {
 
         let mut scheduled = [None; 4];
         let after = IndexSnapshot::capture(&self.state);
-        for kind in [
-            TaskKind::Materialize,
-            TaskKind::Reconcile,
-            TaskKind::DeleteTable,
-            TaskKind::GarbageCollectWal,
-        ] {
+        for kind in TaskKind::ALL {
             let before_lane = self.snapshot.lane(kind);
             let after_lane = after.lane(kind);
 
@@ -1280,7 +715,7 @@ impl<'a> TableStateMachine<'a> {
                             at: new_at,
                         }
                         .encode(),
-                        encode(&target)?,
+                        encode(&target),
                     )?;
                     scheduled[kind.tag() as usize] = Some(new_at);
                 }
@@ -1311,14 +746,14 @@ impl<'a> TableStateMachine<'a> {
             {
                 tx.put(
                     WorkerAssignmentKey::for_token(&assignment.token).encode(),
-                    encode(assignment)?,
+                    encode(assignment),
                 )?;
             }
         }
 
         tx.put(
             self.table.record(TableRecordType::TableState),
-            encode(&self.state)?,
+            encode(&self.state),
         )?;
         Ok(scheduled)
     }
@@ -1358,46 +793,4 @@ impl<'a> TableStateMachine<'a> {
             kind,
         }
     }
-}
-
-impl IndexSnapshot {
-    fn empty() -> Self {
-        Self {
-            lanes: [LaneIndex {
-                ready_at: None,
-                worker: None,
-            }; 4],
-        }
-    }
-
-    fn capture(state: &TableState) -> Self {
-        let mut lanes = [LaneIndex {
-            ready_at: None,
-            worker: None,
-        }; 4];
-
-        for kind in [
-            TaskKind::Materialize,
-            TaskKind::Reconcile,
-            TaskKind::DeleteTable,
-            TaskKind::GarbageCollectWal,
-        ] {
-            lanes[kind.tag() as usize] = LaneIndex {
-                ready_at: state.lane_ready_at(kind),
-                worker: state
-                    .lane_assignment(kind)
-                    .map(|a| (a.token.worker_id, a.token.attempt_id)),
-            };
-        }
-
-        Self { lanes }
-    }
-
-    fn lane(&self, kind: TaskKind) -> LaneIndex {
-        self.lanes[kind.tag() as usize]
-    }
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }

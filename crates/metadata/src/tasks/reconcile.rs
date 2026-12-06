@@ -5,13 +5,13 @@ use iceberg::{
     spec::{MAIN_BRANCH, Operation, Snapshot, TableMetadata},
 };
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, IsolationLevel};
+use slatedb::DbTransaction;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::{
     Error, IngestionState, LifecycleState, Metadata, RebaseRequest, ReconciliationState, Result,
-    TableState, Task, TaskToken, VersionedDataFile, VersionedDeletionVector, commit_tx,
+    TableState, Task, TaskToken, TxOutcome, VersionedDataFile, VersionedDeletionVector,
     encoding::{TableKey, TableRecordType, decode},
     files,
     state::{PrepareCommitOutcome, TableStateMachine},
@@ -62,41 +62,42 @@ impl Metadata {
         let table_key = TableKey::for_token(token);
         let prepared_key = table_key.record(TableRecordType::PreparedCommit);
 
-        let (plan, snapshot_id) = loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-            if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
-            }
-            let (state, assignment) = self.active_assignment(&tx, token).await?;
-            let Task::Reconcile {
-                plan,
-                has_deletion_vectors,
-            } = assignment.task
-            else {
-                return Err(Error::InvalidTaskResult);
-            };
-            let snapshot_id =
-                validate_commit(token, &plan, has_deletion_vectors, &commit)?.snapshot_id();
-            let mut machine = TableStateMachine::from_state(table_key, state);
-            match machine.mark_commit_prepared(&tx, &plan, &commit)? {
-                PrepareCommitOutcome::AlreadyPrepared => {
-                    let prepared: PreparedCommit = decode(
-                        &tx.get(&prepared_key)
-                            .await?
-                            .ok_or(Error::InvalidTaskState)?,
-                    )?;
-                    if prepared != commit {
-                        return Err(Error::InvalidPreparedCommit);
-                    }
-                    break (plan, snapshot_id);
+        let prepared_key = &prepared_key;
+        let commit_ref = &commit;
+        let Some((plan, snapshot_id)) = self
+            .transact(|tx| async move {
+                if self.ignore_task_result(&tx, token).await? {
+                    return Ok(TxOutcome::Abort(None));
                 }
-                PrepareCommitOutcome::NewlyPrepared => {
-                    machine.save(&tx).await?;
-                    if commit_tx(tx).await? {
-                        break (plan, snapshot_id);
+                let (state, assignment) = self.active_assignment(&tx, token).await?;
+                let Task::Reconcile {
+                    plan,
+                    has_deletion_vectors,
+                } = assignment.task
+                else {
+                    return Err(Error::InvalidTaskResult);
+                };
+                let snapshot_id =
+                    validate_commit(token, &plan, has_deletion_vectors, commit_ref)?.snapshot_id();
+                let mut machine = TableStateMachine::from_state(table_key, state);
+                match machine.mark_commit_prepared(&tx, &plan, commit_ref)? {
+                    PrepareCommitOutcome::AlreadyPrepared => {
+                        let prepared: PreparedCommit =
+                            decode(&tx.get(prepared_key).await?.ok_or(Error::InvalidTaskState)?)?;
+                        if &prepared != commit_ref {
+                            return Err(Error::InvalidPreparedCommit);
+                        }
+                        Ok(TxOutcome::Abort(Some((plan, snapshot_id))))
+                    }
+                    PrepareCommitOutcome::NewlyPrepared => {
+                        machine.save(&tx).await?;
+                        Ok(TxOutcome::commit(tx, Some((plan, snapshot_id))))
                     }
                 }
-            }
+            })
+            .await?
+        else {
+            return Ok(());
         };
 
         // A timeout may leave this request running. Every retry must use this exact payload/base.
@@ -142,10 +143,10 @@ impl Metadata {
         }
 
         // Confirmation follows an observed catalog effect, even if the submitting lease expired.
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let plan = &plan;
+        self.transact(|tx| async move {
             if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
             let mut machine = TableStateMachine::load_optional(&tx, table_key)
                 .await?
@@ -153,15 +154,13 @@ impl Metadata {
             let now = self.clock.now();
             self.prune_completion_receipts(&tx, token, now).await?;
             machine
-                .confirm_reconciliation(&tx, &plan, snapshot_id, now)
+                .confirm_reconciliation(&tx, plan, snapshot_id, now)
                 .await?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 }
 

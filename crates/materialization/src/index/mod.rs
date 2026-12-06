@@ -33,7 +33,7 @@ use self::{
         epoch_key, format_version_key, prepared_delta_chunk_key, prepared_delta_key,
         prepared_rebase_delta_key, row_key, state_key, vector_key,
     },
-    values::{EpochValue, FormatVersionValue, IndexStateValue, Value, decode, encode},
+    values::{EpochValue, FormatVersionValue, IndexStateValue, ProtoValue, decode, encode},
 };
 use crate::{Error, INDEX_FORMAT_VERSION, Result};
 
@@ -163,7 +163,7 @@ impl TableIndex {
         }
 
         if epoch > previous {
-            tx.put(key, encode(&EpochValue { epoch })?)?;
+            tx.put(key, encode(&EpochValue { epoch }))?;
             commit(tx).await?;
         }
         self.epoch = epoch;
@@ -211,7 +211,7 @@ impl TableIndex {
         tx.delete(header_key)?;
         state.identifiers = Some(delta.identifiers);
         state.applied_through = accepted.range.end;
-        tx.put(state_key(), encode(&state)?)?;
+        tx.put(state_key(), encode(&state))?;
         commit(tx).await
     }
 
@@ -242,7 +242,7 @@ impl TableIndex {
         apply_chunks(&tx, accepted.id, delta.chunk_count).await?;
         tx.delete(header_key)?;
         state.rebase_seq = accepted.seq;
-        tx.put(state_key(), encode(&state)?)?;
+        tx.put(state_key(), encode(&state))?;
         commit(tx).await
     }
 
@@ -340,7 +340,7 @@ impl TableIndex {
                 version_key,
                 encode(&FormatVersionValue {
                     version: INDEX_FORMAT_VERSION,
-                })?,
+                }),
             )?;
         }
 
@@ -352,7 +352,7 @@ impl TableIndex {
             return Err(Error::IndexFenced);
         }
 
-        tx.put(key, encode(&EpochValue { epoch: self.epoch })?)?;
+        tx.put(key, encode(&EpochValue { epoch: self.epoch }))?;
         commit(tx).await
     }
 
@@ -371,7 +371,7 @@ impl TableIndex {
         snapshot.state().await
     }
 
-    async fn read<T: Value>(&self, key: &[u8]) -> Result<Option<T>> {
+    async fn read<T: ProtoValue>(&self, key: &[u8]) -> Result<Option<T>> {
         let reader = self.reader().await?;
         read_snapshot(&reader.snapshot, key).await
     }
@@ -517,7 +517,7 @@ impl DeltaStager<'_> {
             return Ok(previous.result);
         }
 
-        tx.put(key, encode(&header)?)?;
+        tx.put(key, encode(&header))?;
         commit(tx).await?;
         // TODO: Reclaim rejected deltas and orphan files once metadata proves they cannot commit.
         Ok(header.result)
@@ -563,7 +563,7 @@ impl DeltaStager<'_> {
             return Ok(previous.result);
         }
 
-        tx.put(key, encode(&header)?)?;
+        tx.put(key, encode(&header))?;
         commit(tx).await?;
         Ok(header.result)
     }
@@ -584,7 +584,7 @@ impl DeltaStager<'_> {
         let tx = self.index.transaction().await?;
         tx.put(
             prepared_delta_chunk_key(self.attempt_id, seq),
-            encode(&chunk)?,
+            encode(&chunk),
         )?;
         // Durability is awaited once when finish_materialize / finish_rebase commits the header.
         tx.commit().await?;
@@ -609,11 +609,11 @@ fn write_rows_and_vectors(
     vectors: &[VectorState],
 ) -> Result<()> {
     for (key, location) in rows {
-        tx.put(row_key(key), encode(location)?)?;
+        tx.put(row_key(key), encode(location))?;
     }
 
     for vector in vectors {
-        tx.put(vector_key(&vector.metadata.target_file), encode(vector)?)?;
+        tx.put(vector_key(&vector.metadata.target_file), encode(vector))?;
     }
 
     Ok(())
@@ -623,11 +623,11 @@ async fn read_state(tx: &DbTransaction) -> Result<IndexStateValue> {
     Ok(read_tx(tx, &state_key()).await?.unwrap_or_default())
 }
 
-async fn read_tx<T: Value>(tx: &DbTransaction, key: &[u8]) -> Result<Option<T>> {
+async fn read_tx<T: ProtoValue>(tx: &DbTransaction, key: &[u8]) -> Result<Option<T>> {
     tx.get(key).await?.map(|value| decode(&value)).transpose()
 }
 
-async fn read_snapshot<T: Value>(snapshot: &DbSnapshot, key: &[u8]) -> Result<Option<T>> {
+async fn read_snapshot<T: ProtoValue>(snapshot: &DbSnapshot, key: &[u8]) -> Result<Option<T>> {
     snapshot
         .get(key)
         .await?

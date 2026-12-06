@@ -10,6 +10,7 @@ mod status;
 mod table;
 mod tasks;
 mod wal;
+pub mod wire;
 
 use std::{
     sync::{Arc, Mutex, Weak},
@@ -61,8 +62,6 @@ pub use wal::{
 
 pub const FORMAT_VERSION: u32 = 2;
 
-type WorkListener = dyn Fn(WorkNotification) + Send + Sync;
-
 #[derive(Clone)]
 pub struct Metadata {
     db: Db,
@@ -71,6 +70,24 @@ pub struct Metadata {
     catalogs: Arc<catalog::MetadataCatalogCache>,
     work_listeners: Arc<Mutex<Vec<Weak<WorkListener>>>>,
 }
+
+pub(crate) enum TxOutcome<T> {
+    Commit {
+        tx: DbTransaction,
+        value: T,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+        sticky_worker: Option<Uuid>,
+    },
+    Abort(T),
+    CommitAndRetry {
+        tx: DbTransaction,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+    },
+}
+
+type WorkListener = dyn Fn(WorkNotification) + Send + Sync;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -167,12 +184,18 @@ pub enum Error {
 
     #[error("metadata database is not empty and is missing a format version")]
     MissingFormatVersion,
-
-    #[error("Iceberg commit encoding error: {0}")]
-    PreparedCommitEncoding(serde_json::Error),
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl From<wire::Error> for Error {
+    fn from(error: wire::Error) -> Self {
+        match error {
+            wire::Error::InvalidEncoding(message) => Self::InvalidEncoding(message),
+            wire::Error::ProtobufDecode(error) => Self::ProtobufDecode(error),
+        }
+    }
+}
 
 impl Metadata {
     /// Opens the metadata database with WAL fence cleanup after 24 hours.
@@ -234,15 +257,7 @@ impl Metadata {
         listeners.push(listener);
     }
 
-    pub(crate) fn notify_work_scheduled(
-        &self,
-        scheduled: [Option<DateTime<Utc>>; 4],
-        now: DateTime<Utc>,
-    ) {
-        self.notify_work_scheduled_with_affinity(scheduled, now, None);
-    }
-
-    pub(crate) fn notify_work_scheduled_with_affinity(
+    fn notify_work_scheduled(
         &self,
         scheduled: [Option<DateTime<Utc>>; 4],
         now: DateTime<Utc>,
@@ -301,10 +316,86 @@ impl Metadata {
 
         Ok(())
     }
+
+    /// Runs a serializable transaction closure until it commits without conflict or aborts.
+    pub(crate) async fn transact<T, F, Fut>(&self, mut f: F) -> Result<T>
+    where
+        F: FnMut(DbTransaction) -> Fut,
+        Fut: std::future::Future<Output = Result<TxOutcome<T>>>,
+    {
+        loop {
+            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+            match f(tx).await? {
+                TxOutcome::Abort(value) => return Ok(value),
+                TxOutcome::Commit {
+                    tx,
+                    value,
+                    scheduled,
+                    now,
+                    sticky_worker,
+                } => {
+                    if commit_tx(tx).await? {
+                        self.notify_work_scheduled(scheduled, now, sticky_worker);
+                        return Ok(value);
+                    }
+                }
+                TxOutcome::CommitAndRetry { tx, scheduled, now } => {
+                    if commit_tx(tx).await? {
+                        self.notify_work_scheduled(scheduled, now, None);
+                    }
+                }
+            }
+        }
+    }
 }
 
-/// Commits a serializable transaction and awaits durability, returning `false` on conflict.
-pub(crate) async fn commit_tx(tx: DbTransaction) -> Result<bool> {
+impl<T> TxOutcome<T> {
+    /// Commits the transaction without scheduling any ready-work notifications.
+    pub(crate) fn commit(tx: DbTransaction, value: T) -> Self {
+        Self::Commit {
+            tx,
+            value,
+            scheduled: [None; 4],
+            now: DateTime::UNIX_EPOCH,
+            sticky_worker: None,
+        }
+    }
+
+    /// Commits the transaction and notifies listeners of newly scheduled work.
+    pub(crate) fn scheduled(
+        tx: DbTransaction,
+        value: T,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self::Commit {
+            tx,
+            value,
+            scheduled,
+            now,
+            sticky_worker: None,
+        }
+    }
+
+    /// Commits the transaction and notifies listeners with a preferred sticky worker.
+    pub(crate) fn scheduled_sticky(
+        tx: DbTransaction,
+        value: T,
+        scheduled: [Option<DateTime<Utc>>; 4],
+        now: DateTime<Utc>,
+        sticky_worker: Option<Uuid>,
+    ) -> Self {
+        Self::Commit {
+            tx,
+            value,
+            scheduled,
+            now,
+            sticky_worker,
+        }
+    }
+}
+
+async fn commit_tx(tx: DbTransaction) -> Result<bool> {
     match tx.commit().await {
         Ok(handle) => {
             if let Some(handle) = handle {
@@ -340,7 +431,7 @@ async fn ensure_format_version(db: &Db) -> Result<()> {
         key,
         encode(&FormatVersionValue {
             version: FORMAT_VERSION,
-        })?,
+        }),
     )?;
     tx.commit().await?;
 

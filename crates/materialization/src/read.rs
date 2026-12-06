@@ -12,7 +12,7 @@ use iceberg::{arrow::schema_to_arrow_schema, table::Table};
 use object_store::ObjectStore;
 use se_metadata::WalRange;
 use se_metadata_client::Heartbeat;
-use se_wal::{BatchRead, Consumer};
+use se_wal::{BatchRead, ReadOnlyConsumer};
 use tracing::{Instrument, Span, info_span};
 
 use crate::{Error, Result, write::WRITE_BATCH_ROWS};
@@ -36,7 +36,7 @@ type FetchStream =
     std::pin::Pin<Box<dyn futures::Stream<Item = Result<se_wal::ConsumedBatch>> + Send>>;
 
 struct StreamState {
-    consumer: Consumer,
+    consumer: ReadOnlyConsumer,
     fetcher: se_wal::ConsumerFetchHandle,
     range: WalRange,
     schema_id: i32,
@@ -140,7 +140,7 @@ impl StreamState {
         heartbeat: Heartbeat,
         span: Span,
     ) -> Self {
-        let consumer = Consumer::new_read_only(wal, object_store, range.start.checked_sub(1));
+        let consumer = ReadOnlyConsumer::new(wal, object_store, range.start.checked_sub(1));
         let fetcher = consumer.fetch_handle();
         let adapter_factory = BatchAdapterFactory::new(arrow_schema.clone());
 

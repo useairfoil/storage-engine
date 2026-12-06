@@ -83,6 +83,15 @@ pub enum Error {
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+impl From<se_metadata::wire::Error> for Error {
+    fn from(error: se_metadata::wire::Error) -> Self {
+        match error {
+            se_metadata::wire::Error::InvalidEncoding(message) => Self::InvalidEncoding(message),
+            se_metadata::wire::Error::ProtobufDecode(error) => Self::ProtobufDecode(error),
+        }
+    }
+}
+
 impl Error {
     /// Returns whether this materialization error originated from object or local storage I/O.
     pub fn is_storage(&self) -> bool {

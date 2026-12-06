@@ -355,6 +355,9 @@ fn write_status(error: WriteError) -> Status {
 fn ingestion_status(error: IngestionError) -> Status {
     match error {
         IngestionError::TableNotFound(_) => Status::not_found("table not found"),
+        IngestionError::Metadata(se_metadata_client::Error::CatalogNotFound) => {
+            Status::not_found("catalog not found")
+        }
         IngestionError::TableUnavailable(_) => {
             Status::failed_precondition("table is not accepting writes")
         }

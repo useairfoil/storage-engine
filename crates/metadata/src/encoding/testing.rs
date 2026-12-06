@@ -9,8 +9,8 @@ use uuid::Uuid;
 
 use super::{
     CatalogKey, CatalogValue, DataFileRevisionValue, DeletionVectorRevisionValue, FormatVersionKey,
-    FormatVersionValue, ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType,
-    WalStateValue, WorkerAssignmentKey, decode, encode, values::Value,
+    FormatVersionValue, ProtoValue, ReadyWorkKey, ReceiptPruneCursorValue, TableKey,
+    TableRecordType, WalStateValue, WorkerAssignmentKey, decode, encode,
 };
 use crate::{
     AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
@@ -638,7 +638,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
     Ok(GoldenFixture { keys, values })
 }
 
-fn decode_hex<T: Value>(values: &BTreeMap<String, String>, name: &str) -> Result<T> {
+fn decode_hex<T: ProtoValue>(values: &BTreeMap<String, String>, name: &str) -> Result<T> {
     let encoded = values
         .get(name)
         .ok_or(Error::InvalidEncoding("missing golden fixture value"))?;
@@ -646,6 +646,6 @@ fn decode_hex<T: Value>(values: &BTreeMap<String, String>, name: &str) -> Result
     decode(&bytes)
 }
 
-fn encode_hex<T: Value>(value: &T) -> Result<String> {
-    Ok(hex::encode(encode(value)?))
+fn encode_hex<T: ProtoValue>(value: &T) -> Result<String> {
+    Ok(hex::encode(encode(value)))
 }

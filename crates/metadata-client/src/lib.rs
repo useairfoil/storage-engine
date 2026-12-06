@@ -23,7 +23,8 @@ pub use se_metadata::{
     RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, RebaseResult,
     ReconciliationInput, ReconciliationOutcome, ReconciliationPlan, RestCatalogConfig, TablePatch,
     Task, TaskAssignment, TaskClaim, TaskCompletion, TaskFailureCode, TaskToken, VersionedDataFile,
-    VersionedDeletionVector, WalDeletion, WalRange, http::ClaimTaskResponse,
+    VersionedDeletionVector, WalDeletion, WalRange,
+    http::{ClaimTaskResponse, ErrorBody, ErrorCode},
 };
 use se_wal::{BatchDescriptor, BatchMetadata};
 use serde::Serialize;
@@ -48,6 +49,13 @@ pub enum Error {
     #[error("metadata URL cannot be used as a base URL")]
     InvalidBaseUrl,
 
+    #[error("metadata server error ({status}, {code:?}): {message}")]
+    Server {
+        status: StatusCode,
+        code: ErrorCode,
+        message: String,
+    },
+
     #[error("task attempt is no longer active")]
     TaskFenced,
 
@@ -57,6 +65,12 @@ pub enum Error {
     #[error("reconciliation does not support data file removals")]
     UnsupportedReconciliation,
 
+    #[error("catalog not found")]
+    CatalogNotFound,
+
+    #[error("table UUID does not match tracked table")]
+    TableUuidMismatch,
+
     #[error("resource not found")]
     NotFound,
 
@@ -65,9 +79,6 @@ pub enum Error {
 
     #[error("table is unavailable: {0}")]
     TableUnavailable(TableIdent),
-
-    #[error("table update conflicts with current state")]
-    TableConflict,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -156,7 +167,7 @@ impl HttpMetadataClient {
             .push("tasks")
             .push(action);
         let response = self.client.post(url).json(body).send().await?;
-        map_metadata_response(response)
+        map_metadata_response(response).await
     }
 
     fn table_url(&self, catalog_id: &CatalogId, table_uuid: Uuid, leaf: &str) -> Result<Url> {
@@ -186,13 +197,17 @@ impl MetadataClient for HttpMetadataClient {
             .push(&id.to_string());
 
         let response = self.client.get(url).send().await?;
-        if response.status() == StatusCode::NOT_FOUND {
+        if response.status().is_success() {
+            let catalog: CatalogPayload = response.json().await?;
+            return Ok(Some(catalog.config));
+        }
+
+        let (status, body) = read_error(response).await?;
+        if body.code == ErrorCode::CatalogNotFound {
             return Ok(None);
         }
 
-        let catalog: CatalogPayload = response.error_for_status()?.json().await?;
-
-        Ok(Some(catalog.config))
+        Err(map_error(status, body))
     }
 
     /// Resolves a table through the metadata service, which records its UUID/name binding.
@@ -213,14 +228,22 @@ impl MetadataClient for HttpMetadataClient {
             .push(table.name());
 
         let response = self.client.get(url).send().await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound(table.clone()));
-        }
-        if response.status() == StatusCode::CONFLICT {
-            return Err(Error::TableUnavailable(table.clone()));
+        if response.status().is_success() {
+            return Ok(response.json().await?);
         }
 
-        Ok(response.error_for_status()?.json().await?)
+        let (status, body) = read_error(response).await?;
+        Err(match body.code {
+            ErrorCode::CatalogNotFound => Error::CatalogNotFound,
+            ErrorCode::TableNotFound | ErrorCode::TableNotResolved => {
+                Error::TableNotFound(table.clone())
+            }
+            ErrorCode::TableDeleting
+            | ErrorCode::TableHalted
+            | ErrorCode::TableUuidMismatch
+            | ErrorCode::TableIdentMismatch => Error::TableUnavailable(table.clone()),
+            _ => map_error(status, body),
+        })
     }
 
     #[instrument(name = "metadata_client.update_table", skip_all, fields(catalog.id = %catalog_id, table.uuid = %table_uuid, table.ident = %patch.table_ident), err)]
@@ -240,13 +263,7 @@ impl MetadataClient for HttpMetadataClient {
             .push(&table_uuid.to_string());
 
         let response = self.client.patch(url).json(&patch).send().await?;
-        match response.status() {
-            StatusCode::NOT_FOUND => return Err(Error::NotFound),
-            StatusCode::CONFLICT => return Err(Error::TableConflict),
-            _ => {}
-        }
-
-        response.error_for_status()?;
+        map_metadata_response(response).await?;
         Ok(())
     }
 
@@ -332,14 +349,8 @@ impl MetadataClient for HttpMetadataClient {
         err
     )]
     async fn fail_task(&self, token: TaskToken, failure: TaskFailureCode) -> Result<()> {
-        self.post_task(
-            "fail",
-            &FailTaskRequest {
-                token,
-                failure: Some(failure),
-            },
-        )
-        .await?;
+        self.post_task("fail", &FailTaskRequest { token, failure })
+            .await?;
         Ok(())
     }
 
@@ -376,7 +387,7 @@ impl MetadataClient for HttpMetadataClient {
             .await
             .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
 
-        map_wal_response(response)?;
+        map_wal_response(response).await?;
         Ok(())
     }
 
@@ -410,32 +421,64 @@ impl MetadataClient for HttpMetadataClient {
             .await
             .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
 
-        map_wal_response(response)?
+        map_wal_response(response)
+            .await?
             .json()
             .await
             .map_err(|error| se_wal::Error::Commit(error.to_string()))
     }
 }
 
-fn map_metadata_response(response: Response) -> Result<Response> {
-    match response.status() {
-        StatusCode::CONFLICT => return Err(Error::TaskFenced),
-        StatusCode::PRECONDITION_FAILED => return Err(Error::ReconciliationConflict),
-        StatusCode::UNPROCESSABLE_ENTITY => return Err(Error::UnsupportedReconciliation),
-        StatusCode::NOT_FOUND => return Err(Error::NotFound),
-        _ => {}
-    }
-    Ok(response.error_for_status()?)
+async fn read_error(response: Response) -> Result<(StatusCode, ErrorBody)> {
+    let status = response.status();
+    let body = response.json().await?;
+    Ok((status, body))
 }
 
-fn map_wal_response(response: Response) -> se_wal::Result<Response> {
-    if matches!(
-        response.status(),
-        StatusCode::CONFLICT | StatusCode::NOT_FOUND
-    ) {
-        return Err(se_wal::Error::Fenced);
+fn map_error(status: StatusCode, body: ErrorBody) -> Error {
+    match body.code {
+        ErrorCode::TaskFenced => Error::TaskFenced,
+        ErrorCode::ReconciliationConflict => Error::ReconciliationConflict,
+        ErrorCode::UnsupportedReconciliation => Error::UnsupportedReconciliation,
+        ErrorCode::CatalogNotFound => Error::CatalogNotFound,
+        ErrorCode::TableUuidMismatch => Error::TableUuidMismatch,
+        ErrorCode::TableNotFound | ErrorCode::TableNotResolved => Error::NotFound,
+        code => Error::Server {
+            status,
+            code,
+            message: body.error,
+        },
     }
-    response
-        .error_for_status()
-        .map_err(|error| se_wal::Error::Commit(error.to_string()))
+}
+
+async fn map_metadata_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    let (status, body) = read_error(response).await?;
+    Err(map_error(status, body))
+}
+
+async fn map_wal_response(response: Response) -> se_wal::Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    let body: ErrorBody = response
+        .json()
+        .await
+        .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
+
+    match body.code {
+        ErrorCode::TableDeleting
+        | ErrorCode::TableHalted
+        | ErrorCode::TableIdentMismatch
+        | ErrorCode::TableUuidMismatch
+        | ErrorCode::TableNotResolved
+        | ErrorCode::TableNotFound
+        | ErrorCode::CatalogNotFound
+        | ErrorCode::TaskFenced => Err(se_wal::Error::Fenced),
+        _ => Err(se_wal::Error::Commit(body.error)),
+    }
 }

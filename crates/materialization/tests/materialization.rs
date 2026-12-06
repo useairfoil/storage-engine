@@ -35,7 +35,7 @@ use se_metadata::{
     IndexRebaseDelta, MaterializationResult, PendingRebase, TaskToken, WalRange,
 };
 use se_metadata_client::{Error as MetadataError, Heartbeat};
-use se_wal::{BatchCommit, BatchRead, InMemoryWal, Producer, ProducerOptions};
+use se_wal::{BatchAck, BatchCommit, InMemoryWal, Producer, ProducerOptions};
 use uuid::Uuid;
 
 #[tokio::test]

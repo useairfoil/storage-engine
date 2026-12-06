@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use axum::{Extension, Json, extract::State, http::StatusCode};
 use se_metadata::{
-    Metadata, PollClaimOutcome, TaskFailureCode, TaskToken,
+    Metadata, PollClaimOutcome, TaskToken,
     http::{ClaimTaskRequest, ClaimTaskResponse, CompleteTaskRequest, FailTaskRequest},
 };
 
@@ -76,11 +76,6 @@ pub(crate) async fn fail(
     State(metadata): State<Metadata>,
     Json(body): Json<FailTaskRequest>,
 ) -> Result<StatusCode, Error> {
-    metadata
-        .fail_task(
-            &body.token,
-            body.failure.unwrap_or(TaskFailureCode::InternalError),
-        )
-        .await?;
+    metadata.fail_task(&body.token, body.failure).await?;
     Ok(StatusCode::NO_CONTENT)
 }

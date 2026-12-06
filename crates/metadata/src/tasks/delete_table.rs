@@ -1,8 +1,7 @@
-use slatedb::IsolationLevel;
 use tracing::info;
 
 use crate::{
-    Error, Metadata, Result, Task, TaskToken, commit_tx,
+    Error, Metadata, Result, Task, TaskToken, TxOutcome,
     encoding::{TableKey, TableRecordType},
     state::TableStateMachine,
 };
@@ -12,17 +11,15 @@ impl Metadata {
     pub(super) async fn complete_delete_table(&self, token: &TaskToken) -> Result<()> {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "completing table deletion");
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-            let table = TableKey::for_token(token);
-
+        let table = TableKey::for_token(token);
+        self.transact(|tx| async move {
             if tx
                 .get(table.record(TableRecordType::TableState))
                 .await?
                 .is_none()
             {
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let (state, assignment) = self.active_assignment(&tx, token).await?;
@@ -34,9 +31,8 @@ impl Metadata {
                 .destroy(&tx, token)
                 .await?;
 
-            if commit_tx(tx).await? {
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::commit(tx, ()))
+        })
+        .await
     }
 }

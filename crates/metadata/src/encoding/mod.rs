@@ -17,5 +17,5 @@ pub(crate) use keys::{
 };
 pub(crate) use values::{
     CatalogValue, DataFileRevisionValue, DeletionVectorRevisionValue, FormatVersionValue,
-    ReceiptPruneCursorValue, WalStateValue, decode, encode,
+    ProtoValue, ReceiptPruneCursorValue, WalStateValue, decode, encode,
 };

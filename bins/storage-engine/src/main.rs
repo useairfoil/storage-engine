@@ -27,7 +27,7 @@ enum Command {
     Dev(DevArgs),
     /// Start workers using remote metadata.
     Worker(WorkerArgs),
-    /// Inspect, consume, or export a table's ingestion WAL.
+    /// Inspect or export a table's ingestion WAL.
     DbgWal(DbgWalArgs),
     /// Execute a SQL query through Arrow Flight SQL.
     Sql(SqlArgs),

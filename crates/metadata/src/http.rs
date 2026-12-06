@@ -18,8 +18,33 @@ pub struct CatalogPayload {
     pub config: CatalogConfig,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    InvalidCatalogId,
+    CatalogAlreadyExists,
+    CatalogNotFound,
+    ReservedCatalogProperty,
+    CatalogProbeFailed,
+    TableNotFound,
+    TableNotResolved,
+    TableDeleting,
+    TableHalted,
+    TableUuidMismatch,
+    TableIdentMismatch,
+    InvalidCheckpointInterval,
+    InvalidRequest,
+    InvalidTaskResult,
+    InvalidPreparedCommit,
+    UnsupportedReconciliation,
+    ReconciliationConflict,
+    TaskFenced,
+    InternalError,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorBody {
+    pub code: ErrorCode,
     pub error: String,
 }
 
@@ -56,8 +81,7 @@ pub struct CompleteTaskRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailTaskRequest {
     pub token: TaskToken,
-    #[serde(default)]
-    pub failure: Option<TaskFailureCode>,
+    pub failure: TaskFailureCode,
 }
 
 impl From<TaskClaim> for ClaimTaskResponse {

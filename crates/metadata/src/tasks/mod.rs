@@ -10,7 +10,7 @@ use chrono::{DateTime, TimeDelta, Utc};
 use iceberg::TableIdent;
 use se_common::id::IdGenerator;
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, IsolationLevel};
+use slatedb::DbTransaction;
 use tracing::info;
 use uuid::Uuid;
 
@@ -24,8 +24,8 @@ pub use self::{
     },
 };
 use crate::{
-    AcceptedIndexDelta, CatalogId, Error, LifecycleState, Metadata, Result, TableState,
-    WalDeletion, WalRange, commit_tx,
+    AcceptedIndexDelta, CatalogId, Error, LifecycleState, Metadata, Result, TableState, TxOutcome,
+    WalDeletion, WalRange,
     encoding::{
         ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType, WorkerAssignmentKey,
         decode, encode,
@@ -80,7 +80,6 @@ pub enum Task {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskAssignment {
     pub token: TaskToken,
-    #[serde(default)]
     pub eligible_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub task: Task,
@@ -113,7 +112,6 @@ pub enum ClaimedTask {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskClaim {
     pub token: TaskToken,
-    #[serde(default)]
     pub eligible_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub task: ClaimedTask,
@@ -212,8 +210,7 @@ impl Metadata {
     ) -> Result<PollClaimOutcome> {
         info!(worker.id = %worker_id, "claiming metadata task");
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let worker_key = WorkerAssignmentKey { worker_id }.encode();
             if let Some(bytes) = tx.get(&worker_key).await? {
@@ -242,10 +239,12 @@ impl Metadata {
                     ) {
                         self.db.flush().await?;
                     }
-                    return Ok(PollClaimOutcome::Claimed(Box::new(TaskClaimAttempt {
-                        claim,
-                        has_more_ready,
-                    })));
+                    return Ok(TxOutcome::Abort(PollClaimOutcome::Claimed(Box::new(
+                        TaskClaimAttempt {
+                            claim,
+                            has_more_ready,
+                        },
+                    ))));
                 }
             }
 
@@ -256,7 +255,7 @@ impl Metadata {
                         has_more_ready,
                     } => (target, has_more_ready),
                     SelectedTarget::None { next_grace_at } => {
-                        return Ok(PollClaimOutcome::Idle { next_grace_at });
+                        return Ok(TxOutcome::Abort(PollClaimOutcome::Idle { next_grace_at }));
                     }
                 };
             let table = TableKey {
@@ -269,9 +268,9 @@ impl Metadata {
             let Some(inspection) =
                 machine.inspect_claim(target.kind, now, || rand::rng().gen_uuid())?
             else {
-                return Ok(PollClaimOutcome::Idle {
+                return Ok(TxOutcome::Abort(PollClaimOutcome::Idle {
                     next_grace_at: None,
-                });
+                }));
             };
             let ClaimInspection {
                 lane,
@@ -356,10 +355,7 @@ impl Metadata {
                                 )
                                 .await?;
                             let scheduled = machine.save(&tx).await?;
-                            if commit_tx(tx).await? {
-                                self.notify_work_scheduled(scheduled, now);
-                            }
-                            continue;
+                            return Ok(TxOutcome::CommitAndRetry { tx, scheduled, now });
                         }
                         Err(error) => return Err(error),
                     }
@@ -421,9 +417,9 @@ impl Metadata {
             machine.assign(target.kind, assignment)?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(PollClaimOutcome::Claimed(Box::new(TaskClaimAttempt {
+            Ok(TxOutcome::scheduled(
+                tx,
+                PollClaimOutcome::Claimed(Box::new(TaskClaimAttempt {
                     claim: TaskClaim {
                         token,
                         eligible_at: Some(eligible_at),
@@ -431,9 +427,12 @@ impl Metadata {
                         task: claimed_task,
                     },
                     has_more_ready,
-                })));
-            }
-        }
+                })),
+                scheduled,
+                now,
+            ))
+        })
+        .await
     }
 
     /// Inspects the head of the ready-work index on a read-only snapshot without loading table state.
@@ -500,19 +499,16 @@ impl Metadata {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "heartbeating metadata task");
 
         let table = TableKey::for_token(token);
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let (work, assignment) = self.active_assignment(&tx, token).await?;
             let mut machine = TableStateMachine::from_state(table, work);
             let updated = machine.heartbeat(assignment.task.kind(), now + LEASE_DURATION)?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(updated);
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, updated, scheduled, now))
+        })
+        .await
     }
 
     /// Completes an active task attempt with its variant-specific outcome.
@@ -538,11 +534,10 @@ impl Metadata {
         info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "failing metadata task");
 
         let table = TableKey::for_token(token);
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
             let (work, assignment) = self.active_assignment(&tx, token).await?;
             let mut machine = TableStateMachine::from_state(table, work);
@@ -551,11 +546,9 @@ impl Metadata {
                 .await?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled(scheduled, now);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Prunes a bounded page of expired receipts from each family atomically.
@@ -595,7 +588,7 @@ impl Metadata {
                 }
             }
             if let Some(key_suffix) = cursor {
-                tx.put(cursor_key, encode(&ReceiptPruneCursorValue { key_suffix })?)?;
+                tx.put(cursor_key, encode(&ReceiptPruneCursorValue { key_suffix }))?;
             } else {
                 tx.delete(cursor_key)?;
             }

@@ -286,7 +286,7 @@ impl Metadata {
         self.secret_store.put(&name, value).await?;
 
         let result: Result<()> = async {
-            tx.put(key, encode(&CatalogValue { secret_id })?)?;
+            tx.put(key, encode(&CatalogValue { secret_id }))?;
 
             if let Some(handle) = tx.commit().await? {
                 handle.await_durable().await?;
@@ -384,7 +384,7 @@ impl Metadata {
                 .await?;
 
             let result: Result<()> = async {
-                tx.put(key.clone(), encode(&CatalogValue { secret_id })?)?;
+                tx.put(key.clone(), encode(&CatalogValue { secret_id }))?;
 
                 if let Some(handle) = tx.commit().await? {
                     handle.await_durable().await?;

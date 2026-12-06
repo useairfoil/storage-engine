@@ -3,13 +3,13 @@ use std::collections::HashSet;
 use iceberg::spec::DataFileFormat;
 use se_common::id::IdGenerator;
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, IsolationLevel};
+use slatedb::DbTransaction;
 use tracing::info;
 use uuid::Uuid;
 
 use crate::{
     AcceptedIndexDelta, DeletionVectorMetadata, DeletionVectorReplacement, Error, ExternalDataFile,
-    IndexRebaseDelta, Metadata, Result, TableState, Task, TaskToken, commit_tx,
+    IndexRebaseDelta, Metadata, Result, TableState, Task, TaskToken, TxOutcome,
     encoding::{TableKey, TableRecordType, decode},
     files::{self, UpsertRebaseChanges},
     state::{RebaseCompletion, TableStateMachine},
@@ -66,13 +66,13 @@ impl Metadata {
         validate_rebase_request(&request)?;
 
         let table = TableKey::for_token(token);
+        let request = &request;
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
 
             if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let (work, assignment) = self.active_assignment(&tx, token).await?;
@@ -86,7 +86,7 @@ impl Metadata {
 
             let mut machine = TableStateMachine::from_state(table, work);
             if request.requires_index_rebase {
-                let pending = PendingRebase::from_request(plan.base_revision, &request);
+                let pending = PendingRebase::from_request(plan.base_revision, request);
                 machine.begin_rebase(
                     &tx,
                     &plan,
@@ -112,11 +112,15 @@ impl Metadata {
                 None
             };
             let scheduled = machine.save(&tx).await?;
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled_with_affinity(scheduled, now, sticky_worker);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled_sticky(
+                tx,
+                (),
+                scheduled,
+                now,
+                sticky_worker,
+            ))
+        })
+        .await
     }
 
     /// Atomically applies external rewrite file metadata, rebased DVs, and the index rebase delta.
@@ -135,13 +139,13 @@ impl Metadata {
         validate_rebase_result(token, &result)?;
 
         let table = TableKey::for_token(token);
+        let result = &result;
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
 
             if self.ignore_task_result(&tx, token).await? {
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
             let (work, assignment) = match self.active_assignment(&tx, token).await {
@@ -150,7 +154,7 @@ impl Metadata {
                     if has_completed_rebase(&tx, &table, token.attempt_id).await? =>
                 {
                     self.db.flush().await?;
-                    return Ok(());
+                    return Ok(TxOutcome::Abort(()));
                 }
                 Err(error) => return Err(error),
             };
@@ -214,11 +218,15 @@ impl Metadata {
             )?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled_with_affinity(scheduled, now, Some(token.worker_id));
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled_sticky(
+                tx,
+                (),
+                scheduled,
+                now,
+                Some(token.worker_id),
+            ))
+        })
+        .await
     }
 }
 

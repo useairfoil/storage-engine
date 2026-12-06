@@ -14,7 +14,7 @@ use super::{
         epoch_key, format_version_key, prepared_delta_chunk_key, prepared_delta_key,
         prepared_rebase_delta_key, row_key, state_key, vector_key,
     },
-    values::{EpochValue, FormatVersionValue, IndexStateValue, Value, decode, encode},
+    values::{EpochValue, FormatVersionValue, IndexStateValue, ProtoValue, decode, encode},
 };
 use crate::{
     Error, INDEX_FORMAT_VERSION, Result,
@@ -184,27 +184,27 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             "format_version".into(),
             encode_hex(&FormatVersionValue {
                 version: INDEX_FORMAT_VERSION,
-            })?,
+            }),
         ),
-        ("epoch".into(), encode_hex(&EpochValue { epoch: 9 })?),
+        ("epoch".into(), encode_hex(&EpochValue { epoch: 9 })),
         (
             "state".into(),
             encode_hex(&IndexStateValue {
                 applied_through: 25,
                 rebase_seq: 2,
                 identifiers: Some(vec![(1, "long".into()), (2, "string".into())]),
-            })?,
+            }),
         ),
-        ("row_location".into(), encode_hex(&location)?),
-        ("vector_state".into(), encode_hex(&vector_state)?),
-        ("prepared_delta".into(), encode_hex(&prepared_delta)?),
+        ("row_location".into(), encode_hex(&location)),
+        ("vector_state".into(), encode_hex(&vector_state)),
+        ("prepared_delta".into(), encode_hex(&prepared_delta)),
         (
             "prepared_delta_chunk".into(),
-            encode_hex(&prepared_delta_chunk)?,
+            encode_hex(&prepared_delta_chunk),
         ),
         (
             "prepared_rebase_delta".into(),
-            encode_hex(&prepared_rebase_delta)?,
+            encode_hex(&prepared_rebase_delta),
         ),
     ]);
 
@@ -229,7 +229,7 @@ impl Drop for SortSpillGuard {
     }
 }
 
-fn decode_hex<T: Value>(values: &BTreeMap<String, String>, name: &str) -> Result<T> {
+fn decode_hex<T: ProtoValue>(values: &BTreeMap<String, String>, name: &str) -> Result<T> {
     let encoded = values
         .get(name)
         .ok_or(Error::InvalidEncoding("missing golden fixture value"))?;
@@ -237,6 +237,6 @@ fn decode_hex<T: Value>(values: &BTreeMap<String, String>, name: &str) -> Result
     decode(&bytes)
 }
 
-fn encode_hex<T: Value>(value: &T) -> Result<String> {
-    Ok(hex::encode(encode(value)?))
+fn encode_hex<T: ProtoValue>(value: &T) -> String {
+    hex::encode(encode(value))
 }

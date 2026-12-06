@@ -148,7 +148,7 @@ pub(crate) async fn apply_materialization(
             added_revision: revision,
             removed_revision: None,
         };
-        tx.put(key, encode(&file)?)?;
+        tx.put(key, encode(&file))?;
         put_data_file_revision(tx, table, revision, &metadata.path)?;
     }
 
@@ -181,7 +181,7 @@ pub(crate) async fn apply_materialization(
             previous.removed_revision = Some(revision);
             tx.put(
                 table.deletion_vector(target, previous.added_revision),
-                encode(&previous)?,
+                encode(&previous),
             )?;
             put_deletion_vector_revision(tx, table, revision, target, previous.added_revision)?;
         }
@@ -206,7 +206,7 @@ pub(crate) async fn apply_baseline_data_files(
             let mut file: VersionedDataFile = decode(&bytes)?;
             if file.removed_revision.is_none() {
                 file.removed_revision = Some(base_revision);
-                tx.put(key, encode(&file)?)?;
+                tx.put(key, encode(&file))?;
                 put_data_file_revision(tx, table, base_revision, path)?;
             }
         }
@@ -221,7 +221,7 @@ pub(crate) async fn apply_baseline_data_files(
                 added_revision: base_revision,
                 removed_revision: None,
             };
-            tx.put(key, encode(&file)?)?;
+            tx.put(key, encode(&file))?;
         }
     }
 
@@ -430,7 +430,7 @@ async fn retire_removed_data_files(
         if let Some(bytes) = tx.get(&key).await? {
             let mut file: VersionedDataFile = decode(&bytes)?;
             file.removed_revision = Some(base_rev);
-            tx.put(key, encode(&file)?)?;
+            tx.put(key, encode(&file))?;
             put_data_file_revision(tx, table, base_rev, path)?;
         }
 
@@ -463,7 +463,7 @@ fn register_added_data_files<'a>(
             added_revision: base_rev,
             removed_revision: None,
         };
-        tx.put(table.data_file(&added.metadata.path), encode(&file)?)?;
+        tx.put(table.data_file(&added.metadata.path), encode(&file))?;
         added_map.insert(added.metadata.path.as_str(), &added.metadata);
     }
 
@@ -536,7 +536,7 @@ async fn supersede_untouched_file_vectors(
         } else if existing.removed_revision.is_none() {
             had_unreconciled_live_dv = true;
             existing.removed_revision = Some(dv_revision);
-            tx.put(entry.key, encode(&existing)?)?;
+            tx.put(entry.key, encode(&existing))?;
             put_deletion_vector_revision(tx, table, dv_revision, target, existing.added_revision)?;
         }
     }
@@ -583,7 +583,7 @@ fn put_versioned_vector(
         metadata: metadata.clone(),
         added_revision,
         removed_revision,
-    })?;
+    });
 
     tx.put(
         table.deletion_vector(&metadata.target_file, added_revision),
@@ -617,7 +617,7 @@ fn put_data_file_revision(
 ) -> Result<()> {
     tx.put(
         table.data_file_revision(revision, path),
-        encode(&DataFileRevisionValue { path: path.into() })?,
+        encode(&DataFileRevisionValue { path: path.into() }),
     )?;
 
     Ok(())
@@ -635,7 +635,7 @@ fn put_deletion_vector_revision(
         encode(&DeletionVectorRevisionValue {
             target_file: target_file.into(),
             added_revision,
-        })?,
+        }),
     )?;
 
     Ok(())

@@ -6,7 +6,7 @@ use axum::{
 };
 use se_metadata::{
     CatalogConfigUpdate, CatalogId, Metadata,
-    http::{CatalogPayload, ErrorBody},
+    http::{CatalogPayload, ErrorBody, ErrorCode},
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -67,43 +67,73 @@ pub(crate) async fn delete(
 
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
-        let status = match &self {
-            Self::Metadata(se_metadata::Error::TableNotResolved(_)) => StatusCode::NOT_FOUND,
+        let (status, code) = match &self {
+            Self::Metadata(se_metadata::Error::TableNotResolved(_)) => {
+                (StatusCode::NOT_FOUND, ErrorCode::TableNotResolved)
+            }
             Self::Metadata(se_metadata::Error::Iceberg(error))
                 if matches!(
                     error.kind(),
                     iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
                 ) =>
             {
-                StatusCode::NOT_FOUND
+                (StatusCode::NOT_FOUND, ErrorCode::TableNotFound)
             }
             Self::Metadata(se_metadata::Error::Iceberg(error))
                 if error.kind() == iceberg::ErrorKind::DataInvalid =>
             {
-                StatusCode::BAD_REQUEST
+                (StatusCode::BAD_REQUEST, ErrorCode::InvalidRequest)
             }
             Self::NotFound | Self::Metadata(se_metadata::Error::CatalogNotFound(_)) => {
-                StatusCode::NOT_FOUND
+                (StatusCode::NOT_FOUND, ErrorCode::CatalogNotFound)
             }
-            Self::Metadata(se_metadata::Error::InvalidCatalogId(_))
-            | Self::Metadata(se_metadata::Error::ReservedCatalogProperty(_))
-            | Self::Metadata(se_metadata::Error::InvalidCheckpointInterval(_))
-            | Self::Metadata(se_metadata::Error::InvalidTaskResult)
-            | Self::Metadata(se_metadata::Error::InvalidPreparedCommit) => StatusCode::BAD_REQUEST,
-            Self::Metadata(se_metadata::Error::CatalogProbeFailed(_))
-            | Self::Metadata(se_metadata::Error::UnsupportedReconciliation) => {
-                StatusCode::UNPROCESSABLE_ENTITY
+            Self::Metadata(se_metadata::Error::InvalidCatalogId(_)) => {
+                (StatusCode::BAD_REQUEST, ErrorCode::InvalidCatalogId)
             }
-            Self::Metadata(se_metadata::Error::ReconciliationConflict) => {
-                StatusCode::PRECONDITION_FAILED
+            Self::Metadata(se_metadata::Error::ReservedCatalogProperty(_)) => {
+                (StatusCode::BAD_REQUEST, ErrorCode::ReservedCatalogProperty)
             }
-            Self::Metadata(se_metadata::Error::CatalogAlreadyExists(_)) => StatusCode::CONFLICT,
-            Self::Metadata(se_metadata::Error::TaskFenced) => StatusCode::CONFLICT,
-            Self::Metadata(se_metadata::Error::TableDeleting(_))
-            | Self::Metadata(se_metadata::Error::TableHalted(_))
-            | Self::Metadata(se_metadata::Error::TableUuidMismatch { .. })
-            | Self::Metadata(se_metadata::Error::TableIdentMismatch { .. }) => StatusCode::CONFLICT,
-            Self::Metadata(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Metadata(se_metadata::Error::InvalidCheckpointInterval(_)) => (
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidCheckpointInterval,
+            ),
+            Self::Metadata(se_metadata::Error::InvalidTaskResult) => {
+                (StatusCode::BAD_REQUEST, ErrorCode::InvalidTaskResult)
+            }
+            Self::Metadata(se_metadata::Error::InvalidPreparedCommit) => {
+                (StatusCode::BAD_REQUEST, ErrorCode::InvalidPreparedCommit)
+            }
+            Self::Metadata(se_metadata::Error::CatalogProbeFailed(_)) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::CatalogProbeFailed,
+            ),
+            Self::Metadata(se_metadata::Error::UnsupportedReconciliation) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::UnsupportedReconciliation,
+            ),
+            Self::Metadata(se_metadata::Error::ReconciliationConflict) => (
+                StatusCode::PRECONDITION_FAILED,
+                ErrorCode::ReconciliationConflict,
+            ),
+            Self::Metadata(se_metadata::Error::CatalogAlreadyExists(_)) => {
+                (StatusCode::CONFLICT, ErrorCode::CatalogAlreadyExists)
+            }
+            Self::Metadata(se_metadata::Error::TaskFenced) => {
+                (StatusCode::CONFLICT, ErrorCode::TaskFenced)
+            }
+            Self::Metadata(se_metadata::Error::TableDeleting(_)) => {
+                (StatusCode::CONFLICT, ErrorCode::TableDeleting)
+            }
+            Self::Metadata(se_metadata::Error::TableHalted(_)) => {
+                (StatusCode::CONFLICT, ErrorCode::TableHalted)
+            }
+            Self::Metadata(se_metadata::Error::TableUuidMismatch { .. }) => {
+                (StatusCode::CONFLICT, ErrorCode::TableUuidMismatch)
+            }
+            Self::Metadata(se_metadata::Error::TableIdentMismatch { .. }) => {
+                (StatusCode::CONFLICT, ErrorCode::TableIdentMismatch)
+            }
+            Self::Metadata(_) => (StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::InternalError),
         };
 
         let error = if status == StatusCode::INTERNAL_SERVER_ERROR {
@@ -113,6 +143,6 @@ impl IntoResponse for Error {
             self.to_string()
         };
 
-        (status, Json(ErrorBody { error })).into_response()
+        (status, Json(ErrorBody { code, error })).into_response()
     }
 }

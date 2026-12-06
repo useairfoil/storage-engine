@@ -2,12 +2,12 @@ use bytesize::ByteSize;
 use chrono::{DateTime, Utc};
 use iceberg::TableIdent;
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, IsolationLevel};
+use slatedb::DbTransaction;
 use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
-    CatalogId, Error, Metadata, Result, commit_tx,
+    CatalogId, Error, Metadata, Result, TxOutcome,
     encoding::{TableKey, TableRecordType, WalStateValue, decode, encode},
     state::TableStateMachine,
 };
@@ -27,7 +27,6 @@ pub struct BatchMetadata {
     pub schema_id: i32,
     pub location: String,
     pub timestamp: DateTime<Utc>,
-    #[serde(default)]
     pub wal_size_bytes: u64,
 }
 
@@ -128,13 +127,14 @@ impl Metadata {
             location: location.into(),
             timestamp,
             wal_size_bytes,
-        })?;
+        });
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        let state_key = &state_key;
+        let batch = &batch;
+        self.transact(|tx| async move {
             let now = self.clock.now();
             let mut state: WalStateValue = tx
-                .get(&state_key)
+                .get(state_key)
                 .await?
                 .map(|bytes| decode(&bytes))
                 .transpose()?
@@ -146,17 +146,21 @@ impl Metadata {
 
             let sticky_worker = state.last_worker_id;
             tx.put(table.wal_batch(sequence), batch.clone())?;
-            tx.put(state_key.clone(), encode(&state)?)?;
+            tx.put(state_key.clone(), encode(&state))?;
 
             let mut machine = TableStateMachine::load(&tx, table).await?;
             machine.on_wal_append(table_ident, now)?;
             let scheduled = machine.save(&tx).await?;
 
-            if commit_tx(tx).await? {
-                self.notify_work_scheduled_with_affinity(scheduled, now, sticky_worker);
-                return Ok(());
-            }
-        }
+            Ok(TxOutcome::scheduled_sticky(
+                tx,
+                (),
+                scheduled,
+                now,
+                sticky_worker,
+            ))
+        })
+        .await
     }
 }
 
@@ -202,7 +206,7 @@ pub(crate) async fn set_last_materializer_worker(
         .unwrap_or_default();
     if state.last_worker_id != worker_id {
         state.last_worker_id = worker_id;
-        tx.put(state_key, encode(&state)?)?;
+        tx.put(state_key, encode(&state))?;
     }
 
     Ok(())
@@ -228,7 +232,7 @@ pub(crate) async fn next_materializer_epoch(
     if clear_sticky_worker {
         state.last_worker_id = None;
     }
-    tx.put(state_key, encode(&state)?)?;
+    tx.put(state_key, encode(&state))?;
 
     Ok(state.materializer_epoch)
 }
@@ -298,7 +302,7 @@ pub(crate) async fn retire_wal_range(
                 sequence,
                 metadata,
                 queued_at,
-            })?,
+            }),
         )?;
         tx.delete(batch.key)?;
     }
@@ -326,7 +330,7 @@ pub(crate) async fn retire_wal_range(
     if sticky_worker.is_some() {
         state.last_worker_id = sticky_worker;
     }
-    tx.put(state_key, encode(&state)?)?;
+    tx.put(state_key, encode(&state))?;
 
     Ok(RetiredWalRange {
         next_sequence: state.next_sequence,
@@ -376,7 +380,7 @@ pub(crate) async fn remove_wal_deletions(
         .pending_deletion_batches
         .saturating_sub(removed_batches);
     state.pending_deletion_bytes = state.pending_deletion_bytes.saturating_sub(removed_bytes);
-    tx.put(state_key, encode(&state)?)?;
+    tx.put(state_key, encode(&state))?;
 
     Ok(state.pending_deletion_batches > 0)
 }
