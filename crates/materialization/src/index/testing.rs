@@ -17,12 +17,7 @@ use super::{
     },
     values::{EpochValue, FormatVersionValue, IndexStateValue, ProtoValue, decode, encode},
 };
-use crate::{
-    Error, INDEX_FORMAT_VERSION, Result,
-    sort::{reset_test_spill_count, set_test_sort_memory_limit, test_spill_count},
-};
-
-pub struct SortSpillGuard;
+use crate::{Error, INDEX_FORMAT_VERSION, Result};
 
 #[derive(Serialize)]
 struct DecodedFixture {
@@ -204,24 +199,6 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
     ]);
 
     Ok(GoldenFixture { keys, values })
-}
-
-/// Overrides the DataFusion sort memory pool limit for spill tests until dropped.
-pub fn force_sort_memory_limit(bytes: usize) -> SortSpillGuard {
-    reset_test_spill_count();
-    set_test_sort_memory_limit(Some(bytes));
-    SortSpillGuard
-}
-
-/// Returns the cumulative number of DataFusion sort spill events since `force_sort_memory_limit`.
-pub fn observed_spill_count() -> usize {
-    test_spill_count()
-}
-
-impl Drop for SortSpillGuard {
-    fn drop(&mut self) {
-        set_test_sort_memory_limit(None);
-    }
 }
 
 fn decode_hex<T: ProtoValue>(values: &BTreeMap<String, String>, name: &str) -> Result<T> {

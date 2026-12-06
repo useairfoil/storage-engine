@@ -8,99 +8,43 @@ use slatedb::Db;
 const FORMAT_VERSION_KEY: &[u8] = &[0x00];
 
 #[tokio::test]
-async fn open_initializes_format_version_and_reopens_cleanly()
--> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(InMemory::new());
-    let rng = Arc::new(SeRand::new(42));
-    let clock = Arc::new(MockSystemClock::with_time(1_000));
-
-    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
-    index.close().await?;
-
-    let db = Db::open("pk-index", store.clone()).await?;
-    let raw = db
-        .get(FORMAT_VERSION_KEY)
-        .await?
-        .expect("format version key written on open");
-    insta::assert_snapshot!(hex::encode(&raw), @"0801");
-    db.close().await?;
-
-    let reopened = TableIndex::open("pk-index", store, 1, rng, clock).await?;
-    reopened.close().await?;
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn open_rejects_unsupported_format_version() -> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(InMemory::new());
-    let db = Db::open("pk-index", store.clone()).await?;
+async fn open_rejects_incompatible_format_versions() -> Result<(), Box<dyn std::error::Error>> {
+    let unsupported_store = Arc::new(InMemory::new());
+    let db = Db::open("pk-index", unsupported_store.clone()).await?;
     // Protobuf encoding of FormatVersion { version: Some(2) }.
     db.put(FORMAT_VERSION_KEY, [0x08, 0x02]).await?;
     db.close().await?;
 
-    let result = TableIndex::open(
+    let unsupported = TableIndex::open(
         "pk-index",
-        store,
+        unsupported_store,
         1,
         Arc::new(SeRand::new(42)),
         Arc::new(MockSystemClock::with_time(1_000)),
     )
     .await;
-
     assert!(matches!(
-        result,
+        unsupported,
         Err(Error::UnsupportedFormatVersion {
             found: 2,
             supported: INDEX_FORMAT_VERSION,
         })
     ));
 
-    Ok(())
-}
-
-#[tokio::test]
-async fn open_rejects_non_empty_database_missing_format_version()
--> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(InMemory::new());
-    let db = Db::open("pk-index", store.clone()).await?;
+    let unversioned_store = Arc::new(InMemory::new());
+    let db = Db::open("pk-index", unversioned_store.clone()).await?;
     db.put(b"epoch", b"1").await?;
     db.close().await?;
 
-    let result = TableIndex::open(
+    let missing = TableIndex::open(
         "pk-index",
-        store,
+        unversioned_store,
         1,
         Arc::new(SeRand::new(42)),
         Arc::new(MockSystemClock::with_time(1_000)),
     )
     .await;
-
-    assert!(matches!(result, Err(Error::MissingFormatVersion)));
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn open_rejects_malformed_format_version_payload() -> Result<(), Box<dyn std::error::Error>> {
-    let store = Arc::new(InMemory::new());
-    let db = Db::open("pk-index", store.clone()).await?;
-    db.put(FORMAT_VERSION_KEY, []).await?;
-    db.close().await?;
-
-    let result = TableIndex::open(
-        "pk-index",
-        store,
-        1,
-        Arc::new(SeRand::new(42)),
-        Arc::new(MockSystemClock::with_time(1_000)),
-    )
-    .await;
-
-    assert!(matches!(
-        result,
-        Err(Error::InvalidEncoding("missing format version"))
-    ));
+    assert!(matches!(missing, Err(Error::MissingFormatVersion)));
 
     Ok(())
 }

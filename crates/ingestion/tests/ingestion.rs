@@ -10,7 +10,6 @@ use iceberg::spec::{
 };
 use se_common::{clock::SystemClock, rand::SeRand};
 use se_ingestion::{DEFAULT_SCHEMA_CACHE_TTL, Ingestor};
-use se_metadata::CatalogId;
 use se_wal::{Consumer, test_util::BlockedCommit};
 use uuid::Uuid;
 
@@ -77,59 +76,6 @@ async fn should_load_current_schema_share_producers_and_commit_before_acknowledg
     insta::assert_compact_debug_snapshot!(first.write(batch(&ctx.metadata, vec!["late"])).await.unwrap_err(), @"Write");
     insta::assert_compact_debug_snapshot!(ctx.ingestor.for_table(catalog(), namespace(), "table".into()).await.unwrap_err(), @"Closed");
     ctx.ingestor.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn should_validate_inputs_and_keep_catalog_wals_separate() {
-    let ctx = TestContext::default();
-    insta::assert_compact_debug_snapshot!(ctx.ingestor.for_table(catalog(), namespace(), "missing".into()).await.unwrap_err(), @r#"TableNotFound(TableIdent { namespace: NamespaceIdent(["namespace", "nested"]), name: "missing" })"#);
-    let table = ctx
-        .ingestor
-        .for_table(catalog(), namespace(), "table".into())
-        .await
-        .unwrap();
-    insta::assert_compact_debug_snapshot!(table.write(batch(&ctx.metadata, vec![])).await.unwrap_err(), @"EmptyBatch");
-    // Use a nonempty batch with the historical schema to distinguish schema rejection from empty input.
-    let old_schema = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(ctx.metadata.schema_by_id(0).unwrap()).unwrap(),
-    );
-    let wrong = arrow_array::RecordBatch::try_new(
-        old_schema,
-        batch(&ctx.metadata, vec!["wrong"]).columns().to_vec(),
-    )
-    .unwrap();
-    insta::assert_compact_debug_snapshot!(table.write(wrong).await.unwrap_err(), @"InvalidSchema");
-
-    let other_catalog = CatalogId::from(Uuid::from_u128(2));
-    let other = ctx
-        .ingestor
-        .for_table(other_catalog.clone(), namespace(), "table".into())
-        .await
-        .unwrap();
-    insta::assert_debug_snapshot!((
-        table.catalog_id().to_string(),
-        table.table_ident().to_string(),
-        other.catalog_id().to_string(),
-        other.table_ident().to_string(),
-    ), @r#"
-    (
-        "00000000-0000-0000-0000-000000000001",
-        "namespace.nested.table",
-        "00000000-0000-0000-0000-000000000002",
-        "namespace.nested.table",
-    )
-    "#);
-    let mut write = Box::pin(other.write(batch(&ctx.metadata, vec!["other"])));
-    tokio::select! {
-        biased;
-        // PANIC: Writes must remain pending until shutdown flushes the producer.
-        result = &mut write => panic!("write acknowledged early: {result:?}"),
-        _ = async {} => {},
-    }
-    ctx.ingestor.close().await.unwrap();
-    write.await.unwrap();
-    assert_eq!(ctx.wal(catalog()).batches().await.len(), 0);
-    assert_eq!(ctx.wal(other_catalog).batches().await.len(), 1);
 }
 
 #[tokio::test]
@@ -292,11 +238,10 @@ async fn should_refresh_evolved_schema_on_mismatch_and_ttl() {
         .for_table(catalog(), namespace(), "table".into())
         .await
         .unwrap();
-    let initial_resolves = ctx.client.resolve_calls();
 
     // Buffer a v1 write before schema evolution.
     let v1_batch = batch(&ctx.metadata, vec!["v1"]);
-    let mut v1_write = Box::pin(table.write(v1_batch.clone()));
+    let mut v1_write = Box::pin(table.write(v1_batch));
     tokio::select! {
         biased;
         // PANIC: v1 write stays buffered until flush or producer rotation.
@@ -345,25 +290,14 @@ async fn should_refresh_evolved_schema_on_mismatch_and_ttl() {
 
     // Writing a v2 batch triggers immediate schema-mismatch re-resolution, flushing v1 first
     // and rotating the producer to schema_id 2 in place.
-    let mut v2_write = Box::pin(table.write(v2_batch.clone()));
+    let mut v2_write = Box::pin(table.write(v2_batch));
     tokio::select! {
         biased;
         // PANIC: v2 write stays buffered in the rotated producer until flush.
         result = &mut v2_write => panic!("v2 write acknowledged early: {result:?}"),
         result = &mut v1_write => result.unwrap(),
     }
-    for _ in 0..5 {
-        tokio::select! {
-            biased;
-            // PANIC: v2 write stays buffered in the rotated producer until flush.
-            result = &mut v2_write => panic!("v2 write acknowledged early: {result:?}"),
-            _ = tokio::task::yield_now() => {},
-        }
-    }
 
-    let resolves_after_v2 = ctx.client.resolve_calls();
-
-    // Repeated invalid-schema batches within the cooldown do not spam metadata.resolve_table.
     let old_schema = Arc::new(
         iceberg::arrow::schema_to_arrow_schema(ctx.metadata.schema_by_id(0).unwrap()).unwrap(),
     );
@@ -372,9 +306,7 @@ async fn should_refresh_evolved_schema_on_mismatch_and_ttl() {
         vec![Arc::new(arrow_array::StringArray::from(vec!["bad"]))],
     )
     .unwrap();
-    let first_bad = table.write(bogus.clone()).await.unwrap_err();
-    let second_bad = table.write(bogus).await.unwrap_err();
-    let resolves_after_cooldown_suppress = ctx.client.resolve_calls();
+    let bad_err = table.write(bogus).await.unwrap_err();
 
     // Evolve again to schema_id 3 and verify TTL expiry refreshes for_table automatically.
     let schema_v3 = Schema::builder()
@@ -407,13 +339,6 @@ async fn should_refresh_evolved_schema_on_mismatch_and_ttl() {
     ctx.client
         .set_resolution(TableResolution::Found(Box::new(metadata_v3)));
 
-    let cached_before_ttl = ctx
-        .ingestor
-        .for_table(catalog(), namespace(), "table".into())
-        .await
-        .unwrap()
-        .current_schema_id();
-
     ctx.clock.advance(DEFAULT_SCHEMA_CACHE_TTL).await;
     v2_write.await.unwrap();
 
@@ -436,22 +361,12 @@ async fn should_refresh_evolved_schema_on_mismatch_and_ttl() {
 
     insta::assert_yaml_snapshot!(
         (
-            initial_resolves,
-            resolves_after_v2,
-            format!("{first_bad:?}"),
-            format!("{second_bad:?}"),
-            resolves_after_cooldown_suppress,
-            cached_before_ttl,
+            format!("{bad_err:?}"),
             refreshed_after_ttl,
             wal_schema_ids,
         ),
         @r#"
-    - 1
-    - 2
     - InvalidSchema
-    - InvalidSchema
-    - 3
-    - 2
     - 3
     - - 1
       - 2

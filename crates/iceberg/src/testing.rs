@@ -88,8 +88,6 @@ struct InnerState {
     namespaces: BTreeSet<Vec<String>>,
     tables: HashMap<TableIdent, Table>,
     required_header: Option<(String, String)>,
-    config_defaults: HashMap<String, String>,
-    config_overrides: HashMap<String, String>,
     commit_faults: VecDeque<CommitFault>,
     requests: Vec<RecordedRequest>,
     commits: usize,
@@ -474,11 +472,6 @@ impl MockRestCatalog {
         inner.tables.insert(table.identifier().clone(), table);
     }
 
-    /// Removes and returns a table by identifier if present.
-    pub fn remove_table(&self, ident: &TableIdent) -> Option<Table> {
-        self.state.lock().tables.remove(ident)
-    }
-
     /// Returns a clone of the current table state if present.
     pub fn table(&self, ident: &TableIdent) -> Option<Table> {
         self.state.lock().tables.get(ident).cloned()
@@ -494,24 +487,9 @@ impl MockRestCatalog {
         self.state.lock().required_header = None;
     }
 
-    /// Sets the default properties returned by `/v1/config`.
-    pub fn set_config_defaults(&self, defaults: HashMap<String, String>) {
-        self.state.lock().config_defaults = defaults;
-    }
-
-    /// Sets the override properties returned by `/v1/config`.
-    pub fn set_config_overrides(&self, overrides: HashMap<String, String>) {
-        self.state.lock().config_overrides = overrides;
-    }
-
     /// Enqueues a fault to trigger on the next table commit request.
     pub fn fail_next_commit(&self, fault: CommitFault) {
         self.state.lock().commit_faults.push_back(fault);
-    }
-
-    /// Clears any queued commit faults.
-    pub fn clear_commit_faults(&self) {
-        self.state.lock().commit_faults.clear();
     }
 
     /// Returns all requests recorded by the mock catalog in arrival order.
@@ -522,16 +500,6 @@ impl MockRestCatalog {
     /// Clears the recorded request log.
     pub fn clear_requests(&self) {
         self.state.lock().requests.clear();
-    }
-
-    /// Returns the number of `/v1/config` requests received.
-    pub fn config_probes(&self) -> usize {
-        self.state
-            .lock()
-            .requests
-            .iter()
-            .filter(|request| matches!(request, RecordedRequest::Config { .. }))
-            .count()
     }
 
     /// Returns the number of table commits successfully applied on the server.
@@ -664,8 +632,8 @@ fn handle_config(
     }
 
     Json(json!({
-        "defaults": inner.config_defaults,
-        "overrides": inner.config_overrides,
+        "defaults": {},
+        "overrides": {},
     }))
     .into_response()
 }

@@ -31,7 +31,3 @@ thread_local.workspace = true
 tokio.workspace = true
 ulid.workspace = true
 uuid.workspace = true
-
-[dev-dependencies]
-insta.workspace = true
-tokio = { workspace = true, features = ["test-util"] }

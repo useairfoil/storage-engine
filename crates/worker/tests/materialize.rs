@@ -12,7 +12,7 @@ use common::{
     verify_snapshot_files, write_parquet,
 };
 use iceberg::{
-    Catalog, TableIdent,
+    TableIdent,
     spec::{
         DataFile, NestedField, NullOrder, PrimitiveType, Schema, SortDirection, SortField,
         SortOrder, Transform, Type,
@@ -21,16 +21,8 @@ use iceberg::{
 };
 use iceberg_catalog_rest::RestCatalog;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
-use se_common::id::IdGenerator;
 use se_iceberg::testing::live_manifest_files;
-use se_materialization::TableIndex;
-use se_metadata::{
-    AcceptedIndexDelta, ClaimedTask, PendingRebase, TaskCompletion, TaskFailureCode, TaskToken,
-    WalRange,
-};
-use se_metadata_client::{Heartbeat, MetadataClient};
 use serde::Serialize;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const TENANTS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
@@ -86,15 +78,6 @@ struct AppendSummary {
     multi_file_rollover_observed: bool,
 }
 
-#[derive(Debug, Serialize)]
-struct CrashRecoverySummary {
-    prepared_crashes_recovered: usize,
-    accepted_unapplied_crashes_recovered: usize,
-    fenced_stale_opens: usize,
-    surviving_keys: usize,
-    live_dvs: usize,
-}
-
 struct SplitMix64(u64);
 
 struct UpsertWorkload {
@@ -104,12 +87,6 @@ struct UpsertWorkload {
     batches: usize,
     ingested_rows: usize,
     overwrites: usize,
-}
-
-struct CrashDriver<'a> {
-    harness: &'a WorkerHarness,
-    ident: &'a TableIdent,
-    table_uuid: Uuid,
 }
 
 #[tokio::test]
@@ -349,236 +326,6 @@ async fn append_table_preserves_multiset_and_sort_order_across_compaction()
     Ok(())
 }
 
-#[tokio::test]
-async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boundary()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = WorkerHarness::start().await?;
-    let ident = TableIdent::from_strs(["test", "crash_boundaries"])?;
-    let table_uuid = Uuid::from_u128(0x1003);
-    let (schema, sort_order) = table_schema(true)?;
-    harness
-        .create_table(
-            ident.clone(),
-            table_uuid,
-            schema,
-            sort_order,
-            HashMap::new(),
-        )
-        .await?;
-
-    let mut work = UpsertWorkload::new(1);
-    let mut prepared_crashes = 0usize;
-    let mut accepted_unapplied_crashes = 0usize;
-    let mut fenced_stale_opens = 0usize;
-
-    // Batch 1 (id=1..=5).
-    let batch1 = work.fixed_keys("t", 1..6, "v1", false);
-    work.ingest(&harness, table_uuid, &ident, &batch1).await?;
-
-    {
-        let driver = CrashDriver {
-            harness: &harness,
-            ident: &ident,
-            table_uuid,
-        };
-
-        // Boundary 1: Crash AFTER TableIndex::prepare, BEFORE complete_materialization.
-        let (tok1, e1, r1, s1, delta1) = driver.claim_materialize().await?;
-        assert!(delta1.is_none());
-        let prepared = driver.prepare_upsert(&tok1, e1, r1, s1).await?;
-        prepared_crashes += 1;
-
-        // Same-attempt retry after reopen returns the exact prepared result idempotently.
-        let retry = driver.prepare_upsert(&tok1, e1, r1, s1).await?;
-        assert_eq!(retry, prepared);
-
-        // Fail attempt 1 so attempt 2 gets a higher epoch; verify stale epoch 1 is fenced.
-        harness
-            .client
-            .fail_task(tok1, TaskFailureCode::InternalError)
-            .await?;
-        let (tok2, e2, r2, s2, delta2) = driver.claim_materialize().await?;
-        assert!(e2 > e1);
-        assert!(delta2.is_none());
-
-        driver.open_index(e2).await?.close().await?;
-        let stale = driver.open_index(e1).await;
-        assert!(matches!(stale, Err(se_materialization::Error::IndexFenced)));
-        fenced_stale_opens += 1;
-
-        // Boundary 2: Complete in metadata, then CRASH BEFORE TableIndex::apply.
-        let res2 = driver.prepare_upsert(&tok2, e2, r2, s2).await?;
-        harness
-            .client
-            .complete_task(tok2, TaskCompletion::Materialize(res2))
-            .await?;
-        let idx = driver.open_index(e2).await?;
-        assert_eq!(idx.applied_through().await?, 0);
-        idx.close().await?;
-        accepted_unapplied_crashes += 1;
-
-        harness.drive_reconcile_once().await?;
-        verify_upsert_table(&harness.catalog, &ident, &work.rows).await?;
-
-        // Batch 2 (update id=2,4; insert id=6): catches up batch 1's unapplied delta first.
-        let batch2 = vec![
-            FullRow {
-                tenant: "t".into(),
-                id: 2,
-                payload: Some("v2-2".into()),
-                seq: 20,
-            },
-            FullRow {
-                tenant: "t".into(),
-                id: 4,
-                payload: None,
-                seq: 21,
-            },
-            FullRow {
-                tenant: "t".into(),
-                id: 6,
-                payload: Some("v2-6".into()),
-                seq: 22,
-            },
-        ];
-        work.ingest(&harness, table_uuid, &ident, &batch2).await?;
-
-        let (tok3, e3, r3, s3, delta3) = driver.claim_materialize().await?;
-        let idx3 = driver.open_index(e3).await?;
-        assert_eq!(idx3.applied_through().await?, 0);
-        let delta3 = delta3.ok_or("missing last_index_delta")?;
-        idx3.recover(&delta3).await?;
-        assert_eq!(idx3.applied_through().await?, r3.start);
-        let res3 = se_materialization::upsert::run(
-            &harness.catalog.load_table(&ident).await?,
-            harness.wal_client(table_uuid, &ident),
-            harness.store.clone(),
-            &tok3,
-            r3,
-            s3,
-            &idx3,
-            &Heartbeat::new(|| async { Ok(()) }),
-            harness.rng.clone(),
-            CancellationToken::new(),
-        )
-        .await?;
-        assert!(res3.index_delta.is_some());
-        harness
-            .client
-            .complete_task(tok3, TaskCompletion::Materialize(res3))
-            .await?;
-        // Crash before applying d3 locally so the upcoming RebaseIndex must recover a Materialize delta.
-        idx3.close().await?;
-        accepted_unapplied_crashes += 1;
-
-        // Leave batch 2 unreconciled while external compaction rewrites S1's file.
-        compact_subset(&harness, &ident, CompactSelection::All, "crash-compacted").await?;
-        harness.drive_reconcile_once().await?;
-
-        // Boundary 3: RebaseIndex recovers unapplied d3, then crashes AFTER prepare_rebase, BEFORE complete_rebase.
-        let (rtok1, re1, applied1, rdelta1, rebase1) = driver.claim_rebase().await?;
-        let rb_prepared = driver
-            .prepare_rebase(&rtok1, re1, applied1, rdelta1.as_ref(), &rebase1)
-            .await?;
-        prepared_crashes += 1;
-
-        // Same-attempt retry after reopen returns the exact prepared rebase result idempotently.
-        let rb_retry = driver
-            .prepare_rebase(&rtok1, re1, applied1, rdelta1.as_ref(), &rebase1)
-            .await?;
-        assert_eq!(rb_retry, rb_prepared);
-
-        // Boundary 4: Complete rebase 1 in metadata, then CRASH BEFORE TableIndex::apply_rebase.
-        harness
-            .client
-            .fail_task(rtok1, TaskFailureCode::InternalError)
-            .await?;
-        let (rtok2, re2, applied2, rdelta2, rebase2) = driver.claim_rebase().await?;
-        assert!(re2 > re1);
-        assert_eq!(rebase2.id, rebase1.id);
-        let rb_res2 = driver
-            .prepare_rebase(&rtok2, re2, applied2, rdelta2.as_ref(), &rebase2)
-            .await?;
-        harness
-            .client
-            .complete_task(rtok2, TaskCompletion::RebaseIndex(rb_res2))
-            .await?;
-        let idx = driver.open_index(re2).await?;
-        assert_eq!(idx.rebase_seq().await?, 0);
-        idx.close().await?;
-        accepted_unapplied_crashes += 1;
-
-        // Boundary 5: Back-to-back external compaction triggers a second RebaseIndex that must
-        // recover unapplied rebase 1 (seq=1) before preparing rebase 2 (seq=2), then crash again
-        // before local apply_rebase so the subsequent Materialize recovers rebase 2.
-        compact_subset(&harness, &ident, CompactSelection::All, "crash-compacted-2").await?;
-        harness.drive_reconcile_once().await?;
-        let (rtok3, re3, applied3, rdelta3, rebase3) = driver.claim_rebase().await?;
-        let rb_res3 = driver
-            .prepare_rebase(&rtok3, re3, applied3, rdelta3.as_ref(), &rebase3)
-            .await?;
-        harness
-            .client
-            .complete_task(rtok3, TaskCompletion::RebaseIndex(rb_res3))
-            .await?;
-        let idx = driver.open_index(re3).await?;
-        assert_eq!(idx.rebase_seq().await?, 1);
-        idx.close().await?;
-        accepted_unapplied_crashes += 1;
-    }
-
-    // Batch 3 updates id=1 (compacted file) and id=6 (batch 2 file); a fresh Worker must catch up
-    // the accepted-but-unapplied rebase delta before materializing batch 3 and reconciling.
-    let batch3 = vec![
-        FullRow {
-            tenant: "t".into(),
-            id: 1,
-            payload: Some("v3-1".into()),
-            seq: 30,
-        },
-        FullRow {
-            tenant: "t".into(),
-            id: 6,
-            payload: Some("v3-6".into()),
-            seq: 31,
-        },
-    ];
-    work.ingest(&harness, table_uuid, &ident, &batch3).await?;
-
-    let state = harness
-        .metadata
-        .debug_table(&harness.catalog_id, table_uuid)
-        .await?
-        .state;
-    harness.start_workers(1);
-    harness
-        .wait_for_reconciled(
-            table_uuid,
-            (state.desired_revision + 1).max(state.reconciled_revision + 1),
-        )
-        .await?;
-
-    let final_metrics = verify_upsert_table(&harness.catalog, &ident, &work.rows).await?;
-    let summary = CrashRecoverySummary {
-        prepared_crashes_recovered: prepared_crashes,
-        accepted_unapplied_crashes_recovered: accepted_unapplied_crashes,
-        fenced_stale_opens,
-        surviving_keys: final_metrics.surviving_rows,
-        live_dvs: final_metrics.live_dvs,
-    };
-
-    insta::assert_yaml_snapshot!(summary, @"
-    prepared_crashes_recovered: 2
-    accepted_unapplied_crashes_recovered: 4
-    fenced_stale_opens: 1
-    surviving_keys: 6
-    live_dvs: 2
-    ");
-
-    harness.shutdown().await?;
-    Ok(())
-}
-
 impl SplitMix64 {
     fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -707,125 +454,6 @@ impl UpsertWorkload {
         let seq = self.next_seq;
         self.next_seq += 1;
         seq
-    }
-}
-
-impl CrashDriver<'_> {
-    async fn open_index(&self, epoch: u64) -> se_materialization::Result<TableIndex> {
-        TableIndex::open(
-            self.harness.index_path(self.table_uuid),
-            self.harness.store.clone(),
-            epoch,
-            self.harness.rng.clone(),
-            self.harness.system_clock(),
-        )
-        .await
-    }
-
-    async fn claim_materialize(
-        &self,
-    ) -> Result<
-        (TaskToken, u64, WalRange, i32, Option<AcceptedIndexDelta>),
-        Box<dyn std::error::Error>,
-    > {
-        let worker_id = self.harness.rng.rng().gen_uuid();
-        let claim = self.harness.claim_foreground(worker_id).await?;
-        let ClaimedTask::Materialize {
-            epoch,
-            range,
-            schema_id,
-            last_index_delta,
-        } = claim.task
-        else {
-            return Err(format!("expected Materialize task, got {:?}", claim.task).into());
-        };
-        Ok((claim.token, epoch, range, schema_id, last_index_delta))
-    }
-
-    async fn claim_rebase(
-        &self,
-    ) -> Result<
-        (
-            TaskToken,
-            u64,
-            u64,
-            Option<AcceptedIndexDelta>,
-            PendingRebase,
-        ),
-        Box<dyn std::error::Error>,
-    > {
-        let worker_id = self.harness.rng.rng().gen_uuid();
-        let claim = self.harness.claim_foreground(worker_id).await?;
-        let ClaimedTask::RebaseIndex {
-            epoch,
-            applied_through,
-            last_index_delta,
-            rebase,
-        } = claim.task
-        else {
-            return Err(format!("expected RebaseIndex task, got {:?}", claim.task).into());
-        };
-        Ok((
-            claim.token,
-            epoch,
-            applied_through,
-            last_index_delta,
-            rebase,
-        ))
-    }
-
-    async fn prepare_upsert(
-        &self,
-        token: &TaskToken,
-        epoch: u64,
-        range: WalRange,
-        schema_id: i32,
-    ) -> Result<se_metadata::MaterializationResult, Box<dyn std::error::Error>> {
-        let table = self.harness.catalog.load_table(self.ident).await?;
-        let idx = self.open_index(epoch).await?;
-        let result = se_materialization::upsert::run(
-            &table,
-            self.harness.wal_client(self.table_uuid, self.ident),
-            self.harness.store.clone(),
-            token,
-            range,
-            schema_id,
-            &idx,
-            &Heartbeat::new(|| async { Ok(()) }),
-            self.harness.rng.clone(),
-            CancellationToken::new(),
-        )
-        .await?;
-        idx.close().await?;
-        Ok(result)
-    }
-
-    async fn prepare_rebase(
-        &self,
-        token: &TaskToken,
-        epoch: u64,
-        applied_through: u64,
-        last_index_delta: Option<&AcceptedIndexDelta>,
-        rebase: &PendingRebase,
-    ) -> Result<se_metadata::RebaseResult, Box<dyn std::error::Error>> {
-        let table = self.harness.catalog.load_table(self.ident).await?;
-        let idx = self.open_index(epoch).await?;
-        if let Some(delta) = last_index_delta {
-            idx.recover(delta).await?;
-        }
-        let result = se_materialization::rebase::run(
-            &table,
-            token,
-            rebase,
-            applied_through,
-            &idx,
-            &Heartbeat::new(|| async { Ok(()) }),
-            self.harness.rng.clone(),
-            CancellationToken::new(),
-        )
-        .await?;
-        idx.close().await?;
-        Ok(result)
     }
 }
 

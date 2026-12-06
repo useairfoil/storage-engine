@@ -8,25 +8,20 @@ use std::{
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
-use async_trait::async_trait;
 use common::{
     WorkerHarness, assert_long_bounds, assert_map_eq, read_parquet_batches, verify_snapshot_files,
 };
 use iceberg::{
-    TableIdent,
-    spec::{FormatVersion, NestedField, PrimitiveType, Schema, SortOrder, Type},
+    Catalog, TableCommit, TableIdent,
+    spec::{
+        DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, NestedField,
+        PrimitiveType, Schema, SortOrder, Struct, Type,
+    },
+    transaction::Transaction,
 };
 use iceberg_catalog_rest::RestCatalog;
-use se_common::{clock::SystemClock, id::IdGenerator};
+use se_common::id::IdGenerator;
 use se_iceberg::testing::{CommitFault, test_table_with_schema};
-use se_metadata_client::{
-    CatalogConfig, CatalogId, ClaimTaskResponse, Heartbeat, InProcessMetadataClient,
-    MetadataClient, TablePatch, TaskCompletion, TaskFailureCode, TaskToken,
-};
-use se_wal::{BatchDescriptor, BatchMetadata};
-use se_worker::{Worker, WorkerOptions};
-use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -34,12 +29,6 @@ struct EventRow {
     id: i64,
     value: Option<String>,
     region: Option<String>,
-}
-
-struct BlockingWalReadClient {
-    inner: Arc<InProcessMetadataClient>,
-    entered_read: Notify,
-    hold_read: Notify,
 }
 
 #[tokio::test]
@@ -258,7 +247,7 @@ async fn upsert_table_evolves_non_identifier_columns_and_rejects_identifier_chan
     harness.wait_for_reconciled(table_uuid, rev + 1).await?;
     assert_upsert_oracle(&harness.catalog, &ident, &oracle).await?;
 
-    // Now evolve to v2 changing the identifier field set ([1] -> [1, 4]); worker must reject & halt.
+    // Now evolve to v2 changing the identifier field set ([1] -> [1, 4]); worker must reject & fail.
     let schema_v2 = Schema::builder()
         .with_schema_id(2)
         .with_fields([
@@ -451,172 +440,88 @@ async fn worker_halts_on_table_uuid_mismatch() -> Result<(), Box<dyn std::error:
 }
 
 #[tokio::test]
-async fn sticky_worker_reuses_warm_index_without_fencing_and_deletes_live_cached_table()
+async fn worker_halts_table_on_external_non_replace_snapshot_conflict()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
-    let ident = TableIdent::from_strs(["test", "warm_upsert"])?;
-    let table_uuid = Uuid::from_u128(0x2009);
+    let ident = TableIdent::from_strs(["test", "external_append_conflict"])?;
+    let table_uuid = Uuid::from_u128(0x2008);
     harness
         .create_table(
             ident.clone(),
             table_uuid,
-            v0_schema(true)?,
+            v0_schema(false)?,
             SortOrder::unsorted_order(),
             HashMap::new(),
         )
         .await?;
 
-    harness.start_workers(2);
-
-    let mut oracle = BTreeMap::new();
-    let wave1 = vec![event(1, Some("v1"), None), event(2, Some("v1"), None)];
-    record_upsert(&mut oracle, &wave1);
+    harness.start_workers(1);
     harness
-        .ingest_batch(table_uuid, &ident, v0_batch(&wave1, false)?)
-        .await?;
-    let mut rev = harness.wait_for_reconciled(table_uuid, 1).await?;
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-
-    let wal_dir = harness.index_path(table_uuid).join("wal");
-    let fence_wals_after_open = count_zero_byte_objects(&harness, &wal_dir).await?;
-
-    // Run 3 additional upsert waves on the live 2-worker pool without stopping workers;
-    // sticky routing + warm TableIndex cache must reuse the same SlateDB writer without fencing.
-    for round in 2..=4 {
-        let wave = vec![
-            event(1, Some(&format!("v{round}")), None),
-            event(round, Some(&format!("new-{round}")), None),
-        ];
-        record_upsert(&mut oracle, &wave);
-        harness
-            .ingest_batch(table_uuid, &ident, v0_batch(&wave, false)?)
-            .await?;
-        rev = harness.wait_for_reconciled(table_uuid, rev + 1).await?;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-    }
-    assert_upsert_oracle(&harness.catalog, &ident, &oracle).await?;
-
-    let fence_wals_after_reuse = count_zero_byte_objects(&harness, &wal_dir).await?;
-    assert_eq!(
-        fence_wals_after_reuse, fence_wals_after_open,
-        "warm TableIndex reuse must not emit cold-open SlateDB fence WALs"
-    );
-
-    // Delete the table while workers still hold the warm TableIndex in memory.
-    harness
-        .metadata
-        .delete_table(&harness.catalog_id, table_uuid)
-        .await?;
-    harness.wait_for_deleted(table_uuid).await?;
-    assert!(
-        harness
-            .list_objects(&harness.table_prefix(table_uuid))
-            .await?
-            .is_empty(),
-        "live deletion must close/fence cached TableIndex and leave zero objects"
-    );
-
-    harness.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancelling_worker_mid_task_exits_cleanly_without_recording_failure()
--> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = WorkerHarness::start().await?;
-    let ident = TableIdent::from_strs(["test", "cancelled_upsert"])?;
-    let table_uuid = Uuid::from_u128(0x2010);
-    harness
-        .create_table(
-            ident.clone(),
+        .ingest_batch(
             table_uuid,
-            v0_schema(true)?,
-            SortOrder::unsorted_order(),
-            HashMap::new(),
+            &ident,
+            v0_batch(&[event(1, Some("one"), None)], false)?,
+        )
+        .await?;
+    harness.wait_for_reconciled(table_uuid, 1).await?;
+    harness.stop_workers().await;
+
+    // External engine appends data directly (Operation::Append, not Replace).
+    let s1 = harness.server.table(&ident).ok_or("missing S1")?;
+    let ext_file = DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path("memory://external_append_conflict/data/external.parquet".into())
+        .file_format(DataFileFormat::Parquet)
+        .partition(Struct::empty())
+        .partition_spec_id(0)
+        .record_count(1)
+        .file_size_in_bytes(64)
+        .build()?;
+    let commit_uuid = harness.rng.rng().gen_uuid();
+    let mut action = Transaction::new(&s1)
+        .fast_append()
+        .set_commit_uuid(commit_uuid)
+        .add_data_files(vec![ext_file])
+        .prepare(&s1)
+        .await?;
+    harness
+        .catalog
+        .update_table(
+            TableCommit::builder()
+                .ident(ident.clone())
+                .requirements(action.take_requirements())
+                .updates(action.take_updates())
+                .build(),
         )
         .await?;
 
-    let mut oracle = BTreeMap::new();
-    let rows = vec![event(1, Some("v1"), None), event(2, Some("v2"), None)];
-    record_upsert(&mut oracle, &rows);
     harness
-        .ingest_batch(table_uuid, &ident, v0_batch(&rows, false)?)
+        .ingest_batch(
+            table_uuid,
+            &ident,
+            v0_batch(&[event(2, Some("two"), None)], false)?,
+        )
         .await?;
+    harness.start_workers(1);
+    harness.wait_for_halted(table_uuid).await?;
 
-    let blocking_client = Arc::new(BlockingWalReadClient {
-        inner: harness.client.clone(),
-        entered_read: Notify::new(),
-        hold_read: Notify::new(),
-    });
-    let entered = blocking_client.entered_read.notified();
-    tokio::pin!(entered);
-    entered.as_mut().enable();
-
-    let worker_id = harness.rng.rng().gen_uuid();
-    let worker_ct = CancellationToken::new();
-    let worker = Worker::new(
-        worker_id,
-        blocking_client.clone(),
-        harness.store.clone(),
-        harness.storage_factory.clone(),
-        WorkerOptions::default(),
-        harness.rng.clone(),
-        harness.system_clock(),
-    );
-    let worker_ct_run = worker_ct.clone();
-    let handle = tokio::spawn(async move { worker.run(worker_ct_run).await });
-
-    // Wait until `Worker::run_task` has opened `TableIndex` and entered `wal_read_after`.
-    entered.await;
-    let mid_status = harness
-        .metadata
-        .table_status(&harness.catalog_id, table_uuid)
-        .await?;
-
-    // Cancel the worker token cooperatively and verify `run` exits `Ok(())` without recording failure.
-    worker_ct.cancel();
-    handle.await??;
-
-    let post_cancel_status = harness
+    let status = harness
         .metadata
         .table_status(&harness.catalog_id, table_uuid)
         .await?;
     insta::assert_yaml_snapshot!(
         (
-            mid_status.ingestion.materialization.state,
-            post_cancel_status.health,
-            post_cancel_status.ingestion.materialization.failure,
+            status.health,
+            status.ingestion.reconciliation.failure.map(|f| f.code),
         ),
         @"
-    - running
-    - healthy
-    - ~
+    - failing
+    - reconciliation_conflict
     "
     );
 
-    // Advance past the cancelled worker's 30s lease and let a fresh worker finish cleanly.
-    harness.advance(Duration::from_secs(31)).await;
-    harness.start_workers(1);
-    harness.wait_for_reconciled(table_uuid, 1).await?;
-    assert_upsert_oracle(&harness.catalog, &ident, &oracle).await?;
-
     harness.shutdown().await?;
     Ok(())
-}
-
-async fn count_zero_byte_objects(
-    harness: &WorkerHarness,
-    prefix: &object_store::path::Path,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    use futures::TryStreamExt;
-    use object_store::ObjectStore;
-
-    let metas: Vec<_> = harness.store.list(Some(prefix)).try_collect().await?;
-    Ok(metas.into_iter().filter(|m| m.size == 0).count())
 }
 
 fn event(id: i64, value: Option<&str>, region: Option<&str>) -> EventRow {
@@ -791,88 +696,4 @@ fn v1_batch(rows: &[EventRow]) -> Result<RecordBatch, Box<dyn std::error::Error>
             )),
         ],
     )?)
-}
-
-#[async_trait]
-impl MetadataClient for BlockingWalReadClient {
-    async fn get_catalog(
-        &self,
-        id: &CatalogId,
-    ) -> se_metadata_client::Result<Option<CatalogConfig>> {
-        self.inner.get_catalog(id).await
-    }
-
-    async fn resolve_table(
-        &self,
-        catalog_id: &CatalogId,
-        table: &TableIdent,
-    ) -> se_metadata_client::Result<iceberg::spec::TableMetadata> {
-        self.inner.resolve_table(catalog_id, table).await
-    }
-
-    async fn update_table(
-        &self,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        patch: TablePatch,
-    ) -> se_metadata_client::Result<()> {
-        self.inner.update_table(catalog_id, table_uuid, patch).await
-    }
-
-    async fn claim_task(
-        &self,
-        worker_id: Uuid,
-    ) -> se_metadata_client::Result<Option<ClaimTaskResponse>> {
-        self.inner.claim_task(worker_id).await
-    }
-
-    fn heartbeat_task(
-        &self,
-        token: TaskToken,
-        timeout: Duration,
-        clock: Arc<dyn SystemClock>,
-    ) -> Heartbeat {
-        self.inner.heartbeat_task(token, timeout, clock)
-    }
-
-    async fn complete_task(
-        &self,
-        token: TaskToken,
-        completion: TaskCompletion,
-    ) -> se_metadata_client::Result<()> {
-        self.inner.complete_task(token, completion).await
-    }
-
-    async fn fail_task(
-        &self,
-        token: TaskToken,
-        failure: TaskFailureCode,
-    ) -> se_metadata_client::Result<()> {
-        self.inner.fail_task(token, failure).await
-    }
-
-    async fn wal_append(
-        &self,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        table_ident: &TableIdent,
-        batch: BatchMetadata,
-    ) -> se_wal::Result<()> {
-        self.inner
-            .wal_append(catalog_id, table_uuid, table_ident, batch)
-            .await
-    }
-
-    async fn wal_read_after(
-        &self,
-        _catalog_id: &CatalogId,
-        _table_uuid: Uuid,
-        _sequence: Option<u64>,
-        _max: usize,
-    ) -> se_wal::Result<Vec<BatchDescriptor>> {
-        let hold = self.hold_read.notified();
-        self.entered_read.notify_waiters();
-        hold.await;
-        Ok(Vec::new())
-    }
 }

@@ -1,9 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex},
 };
 
 use arrow_array::{RecordBatch, StringArray};
@@ -48,7 +45,6 @@ pub enum TableResolution {
 
 pub struct TestMetadata {
     resolution: Mutex<TableResolution>,
-    resolve_calls: AtomicUsize,
     fenced: Mutex<HashSet<(CatalogId, Uuid)>>,
     wals: Mutex<HashMap<(CatalogId, Uuid), InMemoryWal>>,
     blocked: Option<Arc<BlockedCommit>>,
@@ -130,7 +126,6 @@ impl TestMetadata {
     pub fn new(metadata: IcebergMetadata, blocked: Option<Arc<BlockedCommit>>) -> Self {
         Self {
             resolution: Mutex::new(TableResolution::Found(Box::new(metadata))),
-            resolve_calls: AtomicUsize::new(0),
             fenced: Mutex::new(HashSet::new()),
             wals: Mutex::new(HashMap::new()),
             blocked,
@@ -139,10 +134,6 @@ impl TestMetadata {
 
     pub fn set_resolution(&self, resolution: TableResolution) {
         *self.resolution.lock().unwrap() = resolution;
-    }
-
-    pub fn resolve_calls(&self) -> usize {
-        self.resolve_calls.load(Ordering::Acquire)
     }
 
     pub fn fence(&self, catalog: CatalogId, uuid: Uuid) {
@@ -165,7 +156,6 @@ impl MetadataClient for TestMetadata {
         catalog: &CatalogId,
         table: &TableIdent,
     ) -> se_metadata_client::Result<IcebergMetadata> {
-        self.resolve_calls.fetch_add(1, Ordering::AcqRel);
         if table.namespace() != &namespace() || table.name() != "table" {
             return Err(se_metadata_client::Error::TableNotFound(table.clone()));
         }

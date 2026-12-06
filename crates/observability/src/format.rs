@@ -233,34 +233,3 @@ impl Default for StorageEngineFormat {
         Self::new(Arc::new(DefaultSystemClock::new()))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use se_common::clock::{MockSystemClock, SystemClock};
-    use tracing_subscriber::fmt::format::Writer;
-
-    use super::StorageEngineFormat;
-
-    fn fixed_clock() -> Arc<dyn SystemClock> {
-        Arc::new(MockSystemClock::with_time(1_738_553_106_789))
-    }
-
-    fn formatter() -> StorageEngineFormat {
-        StorageEngineFormat::new(fixed_clock())
-    }
-
-    #[test]
-    fn format_time_writes_configured_pattern() {
-        let formatter = formatter();
-        let mut output = String::new();
-
-        {
-            let mut writer = Writer::new(&mut output);
-            formatter.format_time(&mut writer).unwrap();
-        }
-
-        insta::assert_snapshot!(output, @"[02-03|03:25:06.789]");
-    }
-}

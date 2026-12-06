@@ -4900,14 +4900,11 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 name = "se"
 version = "0.0.0-dev"
 dependencies = [
- "arrow-array",
  "arrow-flight",
- "arrow-schema",
  "axum",
  "clap",
  "datafusion",
  "iceberg",
- "insta",
  "object_store 0.14.1",
  "parquet",
  "reqwest 0.13.4",
@@ -4930,7 +4927,6 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -4941,7 +4937,6 @@ dependencies = [
  "backon",
  "bytes",
  "chrono",
- "insta",
  "object_store 0.14.1",
  "opendata-common",
  "paste",
@@ -5196,7 +5191,6 @@ name = "se-observability"
 version = "0.0.0-dev"
 dependencies = [
  "chrono",
- "insta",
  "nu-ansi-term",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -5256,9 +5250,7 @@ dependencies = [
  "arrow-schema",
  "bytesize",
  "clap",
- "datafusion",
  "iceberg",
- "insta",
  "rand 0.10.2",
  "reqwest 0.13.4",
  "se-common",
@@ -5305,7 +5297,6 @@ version = "0.0.0-dev"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "async-trait",
  "chrono",
  "futures",
  "iceberg",
@@ -5320,7 +5311,6 @@ dependencies = [
  "se-metadata",
  "se-metadata-client",
  "se-reconciliation",
- "se-secret-store",
  "se-wal",
  "serde",
  "serde_json",

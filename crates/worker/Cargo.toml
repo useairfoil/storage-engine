@@ -23,7 +23,6 @@ uuid.workspace = true
 [dev-dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
-async-trait.workspace = true
 chrono.workspace = true
 iceberg-catalog-rest.workspace = true
 insta.workspace = true
@@ -33,8 +32,6 @@ se-common = { workspace = true, features = ["test-util"] }
 se-iceberg = { workspace = true, features = ["test-util"] }
 se-metadata = { workspace = true, features = ["test-util"] }
 se-metadata-client = { workspace = true, features = ["test-util"] }
-se-reconciliation = { workspace = true, features = ["test-util"] }
-se-secret-store = { workspace = true, features = ["test-util"] }
 se-wal.workspace = true
 serde.workspace = true
 serde_json.workspace = true

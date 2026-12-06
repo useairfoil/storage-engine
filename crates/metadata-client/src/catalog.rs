@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -57,22 +56,12 @@ impl CatalogCache {
         storage_factory: Arc<dyn StorageFactory>,
         clock: Arc<dyn SystemClock>,
     ) -> Self {
-        Self::with_ttl(metadata, storage_factory, DEFAULT_CATALOG_CACHE_TTL, clock)
-    }
-
-    /// Creates a catalog client cache with a custom configuration TTL.
-    pub fn with_ttl(
-        metadata: Arc<dyn MetadataClient>,
-        storage_factory: Arc<dyn StorageFactory>,
-        ttl: Duration,
-        clock: Arc<dyn SystemClock>,
-    ) -> Self {
         Self {
             inner: Arc::new(CatalogCacheInner {
                 metadata,
                 storage_factory,
                 clock,
-                ttl: TimeDelta::from_std(ttl).unwrap_or(TimeDelta::MAX),
+                ttl: TimeDelta::from_std(DEFAULT_CATALOG_CACHE_TTL).unwrap_or(TimeDelta::MAX),
                 slots: Mutex::new(HashMap::new()),
             }),
         }
@@ -128,11 +117,6 @@ impl CatalogCache {
             let config_changed = slot.current_config() != previous_config;
             (catalog, config_changed)
         }))
-    }
-
-    /// Evicts any cached configuration and client for `id`.
-    pub fn invalidate(&self, id: &CatalogId) {
-        self.inner.evict(id);
     }
 }
 

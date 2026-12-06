@@ -1,7 +1,5 @@
 //! Streaming and disk-spilling deduplication and Iceberg sorting via DataFusion execution plans.
 
-#[cfg(feature = "test-util")]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     any::Any,
     collections::VecDeque,
@@ -52,11 +50,6 @@ const MAX_COALESCE_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const PK_COL_NAME: &str = "__se_pk_bytes";
 const SEQ_COL_NAME: &str = "__se_wal_row_seq";
 const SORT_KEY_COL_NAME: &str = "__se_sort_key";
-
-#[cfg(feature = "test-util")]
-static TEST_SORT_MEMORY_LIMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
-#[cfg(feature = "test-util")]
-static TEST_SPILL_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 struct OneShotPartitionStream {
     schema: SchemaRef,
@@ -155,7 +148,7 @@ pub(crate) fn plan_append_stream(
         source,
     ));
     let projected = Arc::new(MapBatchesExec::new(
-        sort_exec.clone(),
+        sort_exec,
         arrow_schema.clone(),
         move |batch: RecordBatch| {
             RecordBatch::try_new(
@@ -168,8 +161,10 @@ pub(crate) fn plan_append_stream(
 
     let task_ctx = build_task_context(1)?;
     let sorted_stream = projected.execute(0, task_ctx)?;
-    let tracked = track_spills(sorted_stream, vec![sort_exec]);
-    Ok((coalesce_stream(projected.schema(), tracked), error_slot))
+    Ok((
+        coalesce_stream(projected.schema(), sorted_stream),
+        error_slot,
+    ))
 }
 
 /// Streams deduplicated last-write-wins rows with trailing encoded primary-key bytes.
@@ -256,8 +251,7 @@ pub(crate) fn plan_upsert_stream(
     };
 
     let dedup_sort = Arc::new(SortExec::new(dedup_ordering, source));
-    let dedup_exec: Arc<dyn ExecutionPlan> =
-        Arc::new(DeduplicateExec::new(dedup_sort.clone(), pk_col_idx));
+    let dedup_exec: Arc<dyn ExecutionPlan> = Arc::new(DeduplicateExec::new(dedup_sort, pk_col_idx));
 
     if sort_order.is_unsorted() {
         let out_schema = output_schema.clone();
@@ -271,8 +265,7 @@ pub(crate) fn plan_upsert_stream(
         ));
         let task_ctx = build_task_context(1)?;
         let stream = projected.execute(0, task_ctx)?;
-        let tracked = track_spills(stream, vec![dedup_sort]);
-        return Ok((coalesce_stream(output_schema, tracked), error_slot));
+        return Ok((coalesce_stream(output_schema, stream), error_slot));
     }
 
     let sort_encoder = Arc::new(IcebergSortKeyEncoder::new(table_schema, sort_order)?);
@@ -308,7 +301,7 @@ pub(crate) fn plan_upsert_stream(
     ));
     let out_schema = output_schema.clone();
     let projected = Arc::new(MapBatchesExec::new(
-        order_sort.clone(),
+        order_sort,
         out_schema.clone(),
         move |batch: RecordBatch| {
             RecordBatch::try_new(out_schema.clone(), batch.columns()[..=pk_col_idx].to_vec())
@@ -318,8 +311,7 @@ pub(crate) fn plan_upsert_stream(
 
     let task_ctx = build_task_context(2)?;
     let stream = projected.execute(0, task_ctx)?;
-    let tracked = track_spills(stream, vec![dedup_sort, order_sort]);
-    Ok((coalesce_stream(output_schema, tracked), error_slot))
+    Ok((coalesce_stream(output_schema, stream), error_slot))
 }
 
 /// Converts projected identifier columns into canonical memcmp-ordered primary-key byte vectors.
@@ -340,21 +332,6 @@ pub(crate) fn row_keys_from_columns(columns: &[ArrayRef]) -> Result<Vec<Vec<u8>>
         .iter()
         .map(|row| row.as_ref().to_vec())
         .collect())
-}
-
-#[cfg(feature = "test-util")]
-pub(crate) fn set_test_sort_memory_limit(bytes: Option<usize>) {
-    TEST_SORT_MEMORY_LIMIT_BYTES.store(bytes.unwrap_or(0), Ordering::SeqCst);
-}
-
-#[cfg(feature = "test-util")]
-pub(crate) fn reset_test_spill_count() {
-    TEST_SPILL_COUNT.store(0, Ordering::SeqCst);
-}
-
-#[cfg(feature = "test-util")]
-pub(crate) fn test_spill_count() -> usize {
-    TEST_SPILL_COUNT.load(Ordering::SeqCst)
 }
 
 impl fmt::Debug for OneShotPartitionStream {
@@ -730,7 +707,7 @@ fn streaming_source(
 }
 
 fn build_task_context(num_sorts: usize) -> Result<Arc<TaskContext>> {
-    let memory_limit = configured_sort_memory_limit();
+    let memory_limit = DEFAULT_SORT_MEMORY_LIMIT_BYTES;
     let per_sort_budget = memory_limit / num_sorts.max(1);
     let sort_batch_rows = (per_sort_budget / 4096).clamp(64, 2048);
     let spill_reservation = (per_sort_budget / 4).clamp(64 * 1024, 8 * 1024 * 1024);
@@ -749,17 +726,6 @@ fn build_task_context(num_sorts: usize) -> Result<Arc<TaskContext>> {
             .with_session_config(session_config)
             .with_runtime(runtime),
     ))
-}
-
-fn configured_sort_memory_limit() -> usize {
-    #[cfg(feature = "test-util")]
-    {
-        let custom = TEST_SORT_MEMORY_LIMIT_BYTES.load(Ordering::SeqCst);
-        if custom > 0 {
-            return custom;
-        }
-    }
-    DEFAULT_SORT_MEMORY_LIMIT_BYTES
 }
 
 fn coalesce_stream(
@@ -817,36 +783,4 @@ fn coalesce_stream(
     );
 
     Box::pin(RecordBatchStreamAdapter::new(schema, out))
-}
-
-#[cfg(feature = "test-util")]
-fn track_spills(
-    input: SendableRecordBatchStream,
-    sorts: Vec<Arc<SortExec>>,
-) -> SendableRecordBatchStream {
-    let schema = input.schema();
-    let tracked = stream::try_unfold((input, sorts), |(mut stream, sorts)| async move {
-        match stream.next().await {
-            Some(Ok(batch)) => Ok(Some((batch, (stream, sorts)))),
-            Some(Err(err)) => Err(err),
-            None => {
-                let spilled: usize = sorts
-                    .iter()
-                    .filter_map(|sort| sort.metrics()?.spill_count())
-                    .sum();
-                TEST_SPILL_COUNT.fetch_add(spilled, Ordering::SeqCst);
-                Ok(None)
-            }
-        }
-    });
-
-    Box::pin(RecordBatchStreamAdapter::new(schema, tracked))
-}
-
-#[cfg(not(feature = "test-util"))]
-fn track_spills(
-    input: SendableRecordBatchStream,
-    _sorts: Vec<Arc<SortExec>>,
-) -> SendableRecordBatchStream {
-    input
 }

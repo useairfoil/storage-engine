@@ -36,8 +36,3 @@ tracing.workspace = true
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
-
-[dev-dependencies]
-datafusion = { version = "53.0.0", default-features = false }
-insta.workspace = true
-se-common = { workspace = true, features = ["test-util"] }

@@ -21,9 +21,8 @@ use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder}
 use roaring::RoaringTreemap;
 use se_common::{clock::SystemClock, id::IdGenerator};
 use se_iceberg::testing::{commit_external_replace, live_manifest_files, read_and_verify_dv};
-use se_metadata::{ClaimedTask, STICKY_HANDOFF_GRACE, TaskClaim, TaskCompletion, WorkNotification};
-use se_metadata_client::{MetadataClient, testing::TestMetadataStack};
-use se_reconciliation::testing::reconcile_once;
+use se_metadata::{STICKY_HANDOFF_GRACE, WorkNotification};
+use se_metadata_client::testing::TestMetadataStack;
 use se_wal::{Producer, ProducerOptions};
 use se_worker::{Worker, WorkerOptions};
 use tokio::sync::Notify;
@@ -495,64 +494,6 @@ impl WorkerHarness {
             || async { Ok("timed out waiting for table to halt".to_owned()) },
         )
         .await
-    }
-
-    /// Claims the next non-WAL-GC task claim, advancing the mock clock when work is scheduled in the future.
-    pub async fn claim_foreground(
-        &self,
-        worker_id: Uuid,
-    ) -> Result<TaskClaim, Box<dyn std::error::Error>> {
-        for _ in 0..64 {
-            if let Some(claim) = self.metadata.claim_task(worker_id).await? {
-                if matches!(claim.task, ClaimedTask::GarbageCollectWal { .. }) {
-                    self.client
-                        .complete_task(claim.token, TaskCompletion::GarbageCollectWal)
-                        .await?;
-                    continue;
-                }
-                return Ok(claim);
-            }
-
-            let Some(wakeup_at) = self
-                .metadata
-                .next_idle_wakeup(&[], STICKY_HANDOFF_GRACE)
-                .await?
-            else {
-                break;
-            };
-            let now = self.clock.now();
-            if wakeup_at > now {
-                let delta = (wakeup_at - now)
-                    .to_std()
-                    .unwrap_or(Duration::from_millis(1))
-                    .max(Duration::from_millis(1));
-                self.advance(delta).await;
-            }
-        }
-
-        Err("no foreground task available to claim".into())
-    }
-
-    /// Drives one foreground reconciliation task, committing or requesting a rebase on external rewrites.
-    pub async fn drive_reconcile_once(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let worker_id = self.rng.rng().gen_uuid();
-        let claim = self.claim_foreground(worker_id).await?;
-        let ClaimedTask::Reconcile(input) = claim.task else {
-            return Err(format!("expected Reconcile task, got {:?}", claim.task).into());
-        };
-        let table = self.catalog.load_table(&claim.token.table_ident).await?;
-        let outcome = reconcile_once(
-            &table,
-            &input,
-            self.rng.clone(),
-            self.system_clock(),
-            CancellationToken::new(),
-        )
-        .await?;
-        self.client
-            .complete_task(claim.token, TaskCompletion::Reconcile(outcome))
-            .await?;
-        Ok(())
     }
 
     /// Commits a schema evolution (`AddSchema` + `SetCurrentSchema`) against the catalog.

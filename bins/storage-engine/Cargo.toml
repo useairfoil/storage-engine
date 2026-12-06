@@ -44,12 +44,3 @@ se-worker.workspace = true
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator.workspace = true
-
-[dev-dependencies]
-arrow-array.workspace = true
-arrow-schema.workspace = true
-insta.workspace = true
-se-common = { workspace = true, features = ["test-util"] }
-se-iceberg = { workspace = true, features = ["test-util"] }
-se-metadata-client = { workspace = true, features = ["test-util"] }
-uuid.workspace = true
