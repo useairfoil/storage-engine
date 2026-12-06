@@ -48,12 +48,12 @@ impl WorkerArgs {
     /// Supervises workers using remote metadata until cancellation.
     pub async fn run(
         self,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
         ct: CancellationToken,
     ) -> Result<(), Error> {
         let metadata = Arc::new(HttpMetadataClient::new(self.metadata_url));
         let object_store = self.object_store.create_object_store()?;
-        let rng = SeRand::default();
 
         let options = WorkerOptions {
             index_cache_size: self.index_cache_size,
@@ -63,6 +63,7 @@ impl WorkerArgs {
         let spawn_worker = |workers: &mut JoinSet<_>, restarting: bool| {
             let metadata = metadata.clone();
             let object_store = object_store.clone();
+            let rng_clone = rng.clone();
             let clock = clock.clone();
             let ct = ct.clone();
             let worker_id = rng.rng().gen_uuid();
@@ -85,6 +86,7 @@ impl WorkerArgs {
                     object_store,
                     Arc::new(ObjectStoreStorageFactory),
                     options,
+                    rng_clone,
                     clock,
                 )
                 .run(ct)

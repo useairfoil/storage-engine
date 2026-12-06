@@ -1,11 +1,13 @@
 use se_metadata_client::{
     AcceptedIndexDelta, Heartbeat, IndexRebaseDelta, PendingRebase, TaskCompletion, TaskToken,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span, instrument};
 
 use crate::{Error, Result, Worker};
 
 impl Worker {
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "worker.rebase_index", skip_all)]
     pub(super) async fn rebase_index(
         &self,
@@ -15,22 +17,30 @@ impl Worker {
         last_index_delta: Option<AcceptedIndexDelta>,
         rebase: PendingRebase,
         heartbeat: Heartbeat,
+        ct: CancellationToken,
     ) -> Result<()> {
-        let table = self.load_table(&token).await?;
-        let index = self.open_index(&token, epoch).await?;
+        let table = self.load_table(&token, &ct).await?;
+        let index = self.open_index(&token, epoch, &ct).await?;
 
         let outcome = async {
             if let Some(delta) = &last_index_delta {
-                index
-                    .recover(delta)
-                    .instrument(info_span!("rebase.index_recover"))
-                    .await?;
-                heartbeat.beat().await.map_err(Error::Heartbeat)?;
+                ct.run_until_cancelled(
+                    index
+                        .recover(delta)
+                        .instrument(info_span!("rebase.index_recover")),
+                )
+                .await
+                .ok_or(Error::Cancelled)??;
+                ct.run_until_cancelled(heartbeat.beat())
+                    .await
+                    .ok_or(Error::Cancelled)?
+                    .map_err(Error::Heartbeat)?;
             }
 
-            let expected_seq = index
-                .rebase_seq()
-                .await?
+            let expected_seq = ct
+                .run_until_cancelled(index.rebase_seq())
+                .await
+                .ok_or(Error::Cancelled)??
                 .checked_add(1)
                 .ok_or(se_materialization::Error::InvalidIndexState)?;
 
@@ -41,6 +51,8 @@ impl Worker {
                 applied_through,
                 &index,
                 &heartbeat,
+                self.rng.clone(),
+                ct.clone(),
             )
             .instrument(info_span!("rebase.materialization"))
             .await?;
@@ -64,10 +76,16 @@ impl Worker {
             }
         };
 
-        let completion = self
-            .metadata
-            .complete_task(token.clone(), TaskCompletion::RebaseIndex(result))
-            .await;
+        let Some(completion) = ct
+            .run_until_cancelled(
+                self.metadata
+                    .complete_task(token.clone(), TaskCompletion::RebaseIndex(result)),
+            )
+            .await
+        else {
+            let _ = index.close().await;
+            return Err(Error::Cancelled);
+        };
         let applied = if completion.is_ok() {
             index.apply_rebase(&delta).await
         } else {

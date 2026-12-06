@@ -8,6 +8,7 @@ use std::{
 
 use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+use async_trait::async_trait;
 use common::{
     WorkerHarness, assert_long_bounds, assert_map_eq, read_parquet_batches, verify_snapshot_files,
 };
@@ -16,7 +17,16 @@ use iceberg::{
     spec::{FormatVersion, NestedField, PrimitiveType, Schema, SortOrder, Type},
 };
 use iceberg_catalog_rest::RestCatalog;
+use se_common::{clock::SystemClock, id::IdGenerator};
 use se_iceberg::testing::{CommitFault, test_table_with_schema};
+use se_metadata_client::{
+    CatalogConfig, CatalogId, ClaimTaskResponse, Heartbeat, InProcessMetadataClient,
+    MetadataClient, TablePatch, TaskCompletion, TaskFailureCode, TaskToken,
+};
+use se_wal::{BatchDescriptor, BatchMetadata};
+use se_worker::{Worker, WorkerOptions};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -26,7 +36,13 @@ struct EventRow {
     region: Option<String>,
 }
 
-#[tokio::test(start_paused = true)]
+struct BlockingWalReadClient {
+    inner: Arc<InProcessMetadataClient>,
+    entered_read: Notify,
+    hold_read: Notify,
+}
+
+#[tokio::test]
 async fn append_v2_recovers_from_uncertain_commits_and_garbage_collects_wal()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -76,7 +92,7 @@ async fn append_v2_recovers_from_uncertain_commits_and_garbage_collects_wal()
     assert_append_oracle(&harness.catalog, &ident, &oracle).await?;
 
     // Advance past WAL_CLEANUP_DELAY (60s) so GarbageCollectWal deletes published WAL objects.
-    tokio::time::advance(Duration::from_secs(65)).await;
+    harness.advance(Duration::from_secs(65)).await;
     harness.wait_for_wal_gc(table_uuid).await?;
     assert!(
         harness.list_objects(&wal_prefix).await?.is_empty(),
@@ -88,7 +104,7 @@ async fn append_v2_recovers_from_uncertain_commits_and_garbage_collects_wal()
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn upsert_recovers_from_uncertain_dv_replacement_commits()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -145,7 +161,7 @@ async fn upsert_recovers_from_uncertain_dv_replacement_commits()
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn append_table_splits_ranges_across_schema_evolution_and_reordered_columns()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -197,7 +213,7 @@ async fn append_table_splits_ranges_across_schema_evolution_and_reordered_column
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn upsert_table_evolves_non_identifier_columns_and_rejects_identifier_changes()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -291,7 +307,7 @@ async fn upsert_table_evolves_non_identifier_columns_and_rejects_identifier_chan
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn concurrent_tables_stay_isolated_through_materialization_and_deletion()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -378,7 +394,7 @@ async fn concurrent_tables_stay_isolated_through_materialization_and_deletion()
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn worker_halts_on_table_uuid_mismatch() -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
     let ident = TableIdent::from_strs(["test", "recreated_table"])?;
@@ -504,7 +520,90 @@ async fn sticky_worker_reuses_warm_index_without_fencing_and_deletes_live_cached
         "live deletion must close/fence cached TableIndex and leave zero objects"
     );
 
-    tokio::time::pause();
+    harness.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_worker_mid_task_exits_cleanly_without_recording_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = WorkerHarness::start().await?;
+    let ident = TableIdent::from_strs(["test", "cancelled_upsert"])?;
+    let table_uuid = Uuid::from_u128(0x2010);
+    harness
+        .create_table(
+            ident.clone(),
+            table_uuid,
+            v0_schema(true)?,
+            SortOrder::unsorted_order(),
+            HashMap::new(),
+        )
+        .await?;
+
+    let mut oracle = BTreeMap::new();
+    let rows = vec![event(1, Some("v1"), None), event(2, Some("v2"), None)];
+    record_upsert(&mut oracle, &rows);
+    harness
+        .ingest_batch(table_uuid, &ident, v0_batch(&rows, false)?)
+        .await?;
+
+    let blocking_client = Arc::new(BlockingWalReadClient {
+        inner: harness.client.clone(),
+        entered_read: Notify::new(),
+        hold_read: Notify::new(),
+    });
+    let entered = blocking_client.entered_read.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+
+    let worker_id = harness.rng.rng().gen_uuid();
+    let worker_ct = CancellationToken::new();
+    let worker = Worker::new(
+        worker_id,
+        blocking_client.clone(),
+        harness.store.clone(),
+        harness.storage_factory.clone(),
+        WorkerOptions::default(),
+        harness.rng.clone(),
+        harness.system_clock(),
+    );
+    let worker_ct_run = worker_ct.clone();
+    let handle = tokio::spawn(async move { worker.run(worker_ct_run).await });
+
+    // Wait until `Worker::run_task` has opened `TableIndex` and entered `wal_read_after`.
+    entered.await;
+    let mid_status = harness
+        .metadata
+        .table_status(&harness.catalog_id, table_uuid)
+        .await?;
+
+    // Cancel the worker token cooperatively and verify `run` exits `Ok(())` without recording failure.
+    worker_ct.cancel();
+    handle.await??;
+
+    let post_cancel_status = harness
+        .metadata
+        .table_status(&harness.catalog_id, table_uuid)
+        .await?;
+    insta::assert_yaml_snapshot!(
+        (
+            mid_status.ingestion.materialization.state,
+            post_cancel_status.health,
+            post_cancel_status.ingestion.materialization.failure,
+        ),
+        @"
+    - running
+    - healthy
+    - ~
+    "
+    );
+
+    // Advance past the cancelled worker's 30s lease and let a fresh worker finish cleanly.
+    harness.advance(Duration::from_secs(31)).await;
+    harness.start_workers(1);
+    harness.wait_for_reconciled(table_uuid, 1).await?;
+    assert_upsert_oracle(&harness.catalog, &ident, &oracle).await?;
+
     harness.shutdown().await?;
     Ok(())
 }
@@ -692,4 +791,88 @@ fn v1_batch(rows: &[EventRow]) -> Result<RecordBatch, Box<dyn std::error::Error>
             )),
         ],
     )?)
+}
+
+#[async_trait]
+impl MetadataClient for BlockingWalReadClient {
+    async fn get_catalog(
+        &self,
+        id: &CatalogId,
+    ) -> se_metadata_client::Result<Option<CatalogConfig>> {
+        self.inner.get_catalog(id).await
+    }
+
+    async fn resolve_table(
+        &self,
+        catalog_id: &CatalogId,
+        table: &TableIdent,
+    ) -> se_metadata_client::Result<iceberg::spec::TableMetadata> {
+        self.inner.resolve_table(catalog_id, table).await
+    }
+
+    async fn update_table(
+        &self,
+        catalog_id: &CatalogId,
+        table_uuid: Uuid,
+        patch: TablePatch,
+    ) -> se_metadata_client::Result<()> {
+        self.inner.update_table(catalog_id, table_uuid, patch).await
+    }
+
+    async fn claim_task(
+        &self,
+        worker_id: Uuid,
+    ) -> se_metadata_client::Result<Option<ClaimTaskResponse>> {
+        self.inner.claim_task(worker_id).await
+    }
+
+    fn heartbeat_task(
+        &self,
+        token: TaskToken,
+        timeout: Duration,
+        clock: Arc<dyn SystemClock>,
+    ) -> Heartbeat {
+        self.inner.heartbeat_task(token, timeout, clock)
+    }
+
+    async fn complete_task(
+        &self,
+        token: TaskToken,
+        completion: TaskCompletion,
+    ) -> se_metadata_client::Result<()> {
+        self.inner.complete_task(token, completion).await
+    }
+
+    async fn fail_task(
+        &self,
+        token: TaskToken,
+        failure: TaskFailureCode,
+    ) -> se_metadata_client::Result<()> {
+        self.inner.fail_task(token, failure).await
+    }
+
+    async fn wal_append(
+        &self,
+        catalog_id: &CatalogId,
+        table_uuid: Uuid,
+        table_ident: &TableIdent,
+        batch: BatchMetadata,
+    ) -> se_wal::Result<()> {
+        self.inner
+            .wal_append(catalog_id, table_uuid, table_ident, batch)
+            .await
+    }
+
+    async fn wal_read_after(
+        &self,
+        _catalog_id: &CatalogId,
+        _table_uuid: Uuid,
+        _sequence: Option<u64>,
+        _max: usize,
+    ) -> se_wal::Result<Vec<BatchDescriptor>> {
+        let hold = self.hold_read.notified();
+        self.entered_read.notify_waiters();
+        hold.await;
+        Ok(Vec::new())
+    }
 }

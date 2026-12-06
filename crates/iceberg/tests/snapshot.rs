@@ -12,6 +12,11 @@ use iceberg::{
     table::Table,
 };
 use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalog, RestCatalogBuilder};
+use se_common::{
+    clock::{MockSystemClock, SystemClock},
+    id::IdGenerator,
+    rand::SeRand,
+};
 use se_iceberg::{
     snapshot::{
         ExternalSnapshotOutcome, inspect_external_snapshots, prepare_append, prepare_upsert,
@@ -21,6 +26,7 @@ use se_iceberg::{
         test_table_with_schema,
     },
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const RECON_PROP: &str = "airfoil.reconciliation-id";
@@ -49,11 +55,15 @@ async fn skips_untouched_manifests_and_prunes_emptied_delete_manifests()
             )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let append = prepare_append(
         &current,
         Uuid::from_u128(100),
         initial_files,
         HashMap::new(),
+        clock.clone(),
+        ct.clone(),
     )
     .await?;
     append.submit(&catalog, &current).await?;
@@ -76,6 +86,8 @@ async fn skips_untouched_manifests_and_prunes_emptied_delete_manifests()
             vec![dv.clone()],
             vec![],
             HashMap::new(),
+            clock.clone(),
+            ct.clone(),
         )
         .await?;
         prepared.submit(&catalog, &current).await?;
@@ -124,6 +136,8 @@ async fn skips_untouched_manifests_and_prunes_emptied_delete_manifests()
         vec![replacement_dv],
         vec![dvs[17].clone()],
         HashMap::new(),
+        clock.clone(),
+        ct.clone(),
     )
     .await?;
     s_replace.submit(&catalog, &current).await?;
@@ -141,6 +155,8 @@ async fn skips_untouched_manifests_and_prunes_emptied_delete_manifests()
         vec![],
         vec![],
         HashMap::new(),
+        clock,
+        ct,
     )
     .await?;
     s_next.submit(&catalog, &current).await?;
@@ -195,7 +211,9 @@ async fn recomputes_summary_totals_after_summaryless_external_replace()
         4,
     )?;
 
-    commit_external_replace(&catalog, &current, vec![f1, f2], vec![dv1.clone()]).await?;
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    commit_external_replace(&catalog, &current, vec![f1, f2], vec![dv1.clone()], rng).await?;
     let replaced = server.table(&ident).ok_or("missing replaced table")?;
     assert!(
         replaced
@@ -222,6 +240,8 @@ async fn recomputes_summary_totals_after_summaryless_external_replace()
         vec![dv1_v2],
         vec![dv1],
         HashMap::new(),
+        clock,
+        CancellationToken::new(),
     )
     .await?;
     prepared.submit(&catalog, &replaced).await?;
@@ -250,6 +270,8 @@ async fn rejects_invalid_and_stale_upsert_plans() -> Result<(), Box<dyn std::err
         64,
         4,
     )?;
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let empty_orphan_err = prepare_upsert(
         &empty,
         Uuid::from_u128(700),
@@ -257,6 +279,8 @@ async fn rejects_invalid_and_stale_upsert_plans() -> Result<(), Box<dyn std::err
         vec![orphan_dv.clone()],
         vec![],
         HashMap::new(),
+        clock.clone(),
+        ct.clone(),
     )
     .await
     .unwrap_err()
@@ -285,6 +309,8 @@ async fn rejects_invalid_and_stale_upsert_plans() -> Result<(), Box<dyn std::err
         vec![dv1.clone(), dv2.clone()],
         vec![],
         HashMap::new(),
+        clock.clone(),
+        ct.clone(),
     )
     .await?;
     seeded.submit(&catalog, &empty).await?;
@@ -297,6 +323,8 @@ async fn rejects_invalid_and_stale_upsert_plans() -> Result<(), Box<dyn std::err
         vec![],
         vec![orphan_dv],
         HashMap::new(),
+        clock.clone(),
+        ct.clone(),
     )
     .await
     .unwrap_err()
@@ -316,6 +344,8 @@ async fn rejects_invalid_and_stale_upsert_plans() -> Result<(), Box<dyn std::err
         vec![conflict_dv1],
         vec![dv2],
         HashMap::new(),
+        clock,
+        ct,
     )
     .await
     .unwrap_err()
@@ -382,9 +412,14 @@ async fn classifies_pure_replace_compaction_and_chained_rewrites()
     let f_c2 = data_file("memory://upsert/data/compacted-2.parquet", 4, 128)?;
     let t4 = replace_commit(&catalog, &server, &t3, vec![f_c2.clone()], vec![]).await?;
 
-    let outcome =
-        inspect_external_snapshots(&t4, base_snap, (RECON_PROP, "plan-99"), (REV_PROP, "5"))
-            .await?;
+    let outcome = inspect_external_snapshots(
+        &t4,
+        base_snap,
+        (RECON_PROP, "plan-99"),
+        (REV_PROP, "5"),
+        CancellationToken::new(),
+    )
+    .await?;
 
     let ExternalSnapshotOutcome::PureRewrite(rewrite) = outcome else {
         panic!("expected pure rewrite, got {outcome:?}");
@@ -455,9 +490,14 @@ async fn detects_already_published_commit_even_after_subsequent_compaction()
     let f_comp = data_file("memory://events/data/comp.parquet", 5, 128)?;
     let t3 = replace_commit(&catalog, &server, &t2, vec![f_comp], vec![]).await?;
 
-    let outcome =
-        inspect_external_snapshots(&t3, base_snap, (RECON_PROP, "plan-abc"), (REV_PROP, "2"))
-            .await?;
+    let outcome = inspect_external_snapshots(
+        &t3,
+        base_snap,
+        (RECON_PROP, "plan-abc"),
+        (REV_PROP, "2"),
+        CancellationToken::new(),
+    )
+    .await?;
 
     assert!(matches!(
         outcome,
@@ -497,18 +537,28 @@ async fn rejects_external_data_modifications_and_unsafe_replace_snapshots()
     // Case 1: external Append modifies data -> Conflict.
     let f_ext = data_file("memory://conflicts/data/external.parquet", 1, 128)?;
     let t_append = append_files(&catalog, &server, &t2, vec![f_ext], HashMap::new()).await?;
-    let append_outcome =
-        inspect_external_snapshots(&t_append, base_snap, (RECON_PROP, "p1"), (REV_PROP, "2"))
-            .await?;
+    let append_outcome = inspect_external_snapshots(
+        &t_append,
+        base_snap,
+        (RECON_PROP, "p1"),
+        (REV_PROP, "2"),
+        CancellationToken::new(),
+    )
+    .await?;
 
     // Reset mock server back to t2 for Case 2.
     server.put_table(t2.clone());
 
     // Case 2: external Replace drops DV on untouched F1 without replacing it -> Conflict.
     let t_drop_dv = replace_commit(&catalog, &server, &t2, vec![f1.clone()], vec![]).await?;
-    let drop_dv_outcome =
-        inspect_external_snapshots(&t_drop_dv, base_snap, (RECON_PROP, "p1"), (REV_PROP, "2"))
-            .await?;
+    let drop_dv_outcome = inspect_external_snapshots(
+        &t_drop_dv,
+        base_snap,
+        (RECON_PROP, "p1"),
+        (REV_PROP, "2"),
+        CancellationToken::new(),
+    )
+    .await?;
 
     // Reset mock server back to t1 for Case 3.
     server.put_table(t1.clone());
@@ -522,6 +572,7 @@ async fn rejects_external_data_modifications_and_unsafe_replace_snapshots()
         t1.metadata().current_snapshot_id(),
         (RECON_PROP, "p1"),
         (REV_PROP, "2"),
+        CancellationToken::new(),
     )
     .await?;
 
@@ -617,7 +668,20 @@ async fn append_files(
     files: Vec<DataFile>,
     properties: HashMap<String, String>,
 ) -> Result<Table, Box<dyn std::error::Error>> {
-    let prepared = prepare_append(table, Uuid::new_v4(), files, properties).await?;
+    let rng = SeRand::new(table.metadata().next_sequence_number() as u64);
+    let commit_id = rng.rng().gen_uuid();
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(
+        table.metadata().last_updated_ms() + 1,
+    ));
+    let prepared = prepare_append(
+        table,
+        commit_id,
+        files,
+        properties,
+        clock,
+        CancellationToken::new(),
+    )
+    .await?;
     prepared.submit(catalog, table).await?;
     Ok(server
         .table(table.identifier())
@@ -633,13 +697,20 @@ async fn upsert_commit(
     removed_vectors: Vec<DataFile>,
     properties: HashMap<String, String>,
 ) -> Result<Table, Box<dyn std::error::Error>> {
+    let rng = SeRand::new(table.metadata().next_sequence_number() as u64 + 1_000);
+    let commit_id = rng.rng().gen_uuid();
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(
+        table.metadata().last_updated_ms() + 1,
+    ));
     let prepared = prepare_upsert(
         table,
-        Uuid::new_v4(),
+        commit_id,
         data_files,
         added_vectors,
         removed_vectors,
         properties,
+        clock,
+        CancellationToken::new(),
     )
     .await?;
     prepared.submit(catalog, table).await?;
@@ -655,7 +726,10 @@ async fn replace_commit(
     live_data: Vec<DataFile>,
     live_deletes: Vec<DataFile>,
 ) -> Result<Table, Box<dyn std::error::Error>> {
-    commit_external_replace(catalog, table, live_data, live_deletes).await?;
+    let rng = Arc::new(SeRand::new(
+        table.metadata().next_sequence_number() as u64 + 2_000,
+    ));
+    commit_external_replace(catalog, table, live_data, live_deletes, rng).await?;
     Ok(server
         .table(table.identifier())
         .ok_or("missing updated table")?)

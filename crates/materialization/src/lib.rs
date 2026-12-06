@@ -79,6 +79,9 @@ pub enum Error {
 
     #[error("upserts require Iceberg v3 and an initially empty table")]
     UnsupportedUpsertTable,
+
+    #[error("materialization cancelled")]
+    Cancelled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -215,3 +215,78 @@ async fn caches_catalog_clients_reuses_unchanged_config_and_refreshes_on_error()
     "
     );
 }
+
+#[tokio::test]
+async fn invalidates_rotates_aged_clients_evicts_expired_slots_and_reports_unchanged_refresh() {
+    let server = MockRestCatalog::start().await.unwrap();
+    let config = CatalogConfig::Rest(RestCatalogConfig {
+        uri: server.uri(),
+        warehouse: Some("warehouse".into()),
+        properties: HashMap::new(),
+    });
+    let metadata = Arc::new(CountingMetadataClient::new(Some(config)));
+    let clock = Arc::new(MockSystemClock::with_time(50_000));
+    let custom_ttl = Duration::from_secs(5);
+    let cache = CatalogCache::with_ttl(
+        metadata.clone(),
+        Arc::new(ObjectStoreStorageFactory),
+        custom_ttl,
+        clock.clone(),
+    );
+
+    let id = CatalogId::from(Uuid::from_u128(1));
+    let (initial, initial_cached) = cache.get_with_status(&id).await.unwrap().unwrap();
+
+    // Explicit invalidation evicts the cached entry so the next lookup rebuilds the client.
+    cache.invalidate(&id);
+    let (after_invalidate, after_invalidate_cached) =
+        cache.get_with_status(&id).await.unwrap().unwrap();
+    let rebuilt_on_invalidate = !Arc::ptr_eq(&initial, &after_invalidate);
+
+    // Refreshing after an error when metadata returns the identical config rebuilds the client
+    // (recovering from transient OAuth state) while reporting `config_changed = false`.
+    let (rebuilt_same_cfg, config_changed_when_identical) = cache
+        .refresh_after_error(&id, &after_invalidate)
+        .await
+        .unwrap()
+        .unwrap();
+    let rebuilt_ptr_changed = !Arc::ptr_eq(&after_invalidate, &rebuilt_same_cfg);
+
+    // Advancing past MAX_CATALOG_CLIENT_AGE (15 minutes) rotates the RestCatalog client even
+    // though the CatalogConfig itself has not changed.
+    clock.advance(Duration::from_secs(15 * 60 + 1)).await;
+    let (aged_rotated, aged_cached) = cache.get_with_status(&id).await.unwrap().unwrap();
+    let rotated_after_max_age = !Arc::ptr_eq(&rebuilt_same_cfg, &aged_rotated);
+
+    // Fill 1,024 slots, expire them via custom TTL, and insert a 1,025th catalog to exercise slot retention.
+    for idx in 2..=1025_u128 {
+        let cid = CatalogId::from(Uuid::from_u128(idx));
+        let _ = cache.get(&cid).await.unwrap().unwrap();
+    }
+    clock.advance(custom_ttl + Duration::from_secs(1)).await;
+    let overflow_id = CatalogId::from(Uuid::from_u128(2000));
+    let overflow_loaded = cache.get(&overflow_id).await.unwrap().is_some();
+
+    insta::assert_yaml_snapshot!(
+        (
+            initial_cached,
+            after_invalidate_cached,
+            rebuilt_on_invalidate,
+            config_changed_when_identical,
+            rebuilt_ptr_changed,
+            aged_cached,
+            rotated_after_max_age,
+            overflow_loaded,
+        ),
+        @"
+    - false
+    - false
+    - true
+    - false
+    - true
+    - false
+    - true
+    - true
+    "
+    );
+}

@@ -22,6 +22,7 @@ serde_json = { workspace = true, optional = true }
 se-common.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 typetag.workspace = true
 uuid.workspace = true
@@ -29,4 +30,5 @@ uuid.workspace = true
 [dev-dependencies]
 iceberg-catalog-rest.workspace = true
 insta.workspace = true
+se-common = { workspace = true, features = ["test-util"] }
 se-iceberg = { path = ".", features = ["test-util"] }

@@ -209,6 +209,7 @@ impl TestEnvironment {
             "metadata",
             object_store.clone(),
             Arc::new(InMemorySecretStore::new()),
+            rng.clone(),
             clock.clone(),
         )
         .await?;
@@ -232,12 +233,14 @@ impl TestEnvironment {
             rng.clone(),
             clock.clone(),
         );
+        let worker_id = rng.rng().gen_uuid();
         let worker = Worker::new(
-            rng.rng().gen_uuid(),
+            worker_id,
             client.clone(),
             object_store.clone(),
             Arc::new(ObjectStoreStorageFactory),
             se_worker::WorkerOptions::default(),
+            rng.clone(),
             clock.clone(),
         );
         let worker_cancel = CancellationToken::new();

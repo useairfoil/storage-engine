@@ -21,7 +21,7 @@ use parquet::arrow::{
     ArrowWriter, PARQUET_FIELD_ID_META_KEY, arrow_reader::ParquetRecordBatchReaderBuilder,
 };
 use se_common::{
-    clock::{DefaultSystemClock, SystemClock},
+    clock::{MockSystemClock, SystemClock},
     id::IdGenerator,
     rand::SeRand,
 };
@@ -36,6 +36,7 @@ use se_metadata::{
 };
 use se_metadata_client::{Error as MetadataError, Heartbeat};
 use se_wal::{BatchAck, BatchCommit, InMemoryWal, Producer, ProducerOptions};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -49,6 +50,9 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
         DataType::Int64,
         true,
     )]));
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let producer = Producer::new(
         ProducerOptions::default(),
         CatalogId::from(Uuid::from_u128(1)),
@@ -57,8 +61,8 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
-        Arc::new(DefaultSystemClock::new()),
+        rng.clone(),
+        clock,
     )?;
     let mut input = (0_i64..16385).rev().map(Some).collect::<Vec<_>>();
     input.push(None);
@@ -90,6 +94,8 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
                 range,
                 0,
                 Heartbeat::new(|| async { Ok(()) }),
+                rng.clone(),
+                ct.clone(),
             )
             .await?;
             assert_eq!(result.range, range);
@@ -167,6 +173,8 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
         WalRange { start: 1, end: 3 },
         0,
         Heartbeat::new(|| async { Err(MetadataError::TaskFenced) }),
+        rng,
+        ct,
     )
     .await
     .err()
@@ -184,6 +192,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
     let table = table(false, false, 536870912)?;
     let wal = Arc::new(InMemoryWal::default());
     let store = Arc::new(InMemory::new());
+    let rng = Arc::new(SeRand::new(42));
+    let ct = CancellationToken::new();
     for range in [WalRange { start: 2, end: 2 }, WalRange { start: 0, end: 1 }] {
         let error = append::run(
             &table,
@@ -192,6 +202,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
             range,
             0,
             Heartbeat::new(|| async { Ok(()) }),
+            rng.clone(),
+            ct.clone(),
         )
         .await
         .err()
@@ -208,6 +220,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
         range,
         99,
         Heartbeat::new(|| async { Ok(()) }),
+        rng.clone(),
+        ct.clone(),
     )
     .await
     .err()
@@ -216,7 +230,7 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
     wal.commit(se_wal::BatchMetadata {
         schema_id: 7,
         location: "does-not-exist".into(),
-        timestamp: DefaultSystemClock::new().now(),
+        timestamp: MockSystemClock::with_time(1_000).now(),
         wal_size_bytes: 0,
     })
     .await?;
@@ -227,6 +241,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
         range,
         0,
         Heartbeat::new(|| async { Ok(()) }),
+        rng,
+        ct,
     )
     .await
     .err()
@@ -244,6 +260,8 @@ async fn upserts_require_a_recovered_index() -> Result<(), Box<dyn std::error::E
         WalRange { start: 0, end: 1 },
         0,
         Heartbeat::new(|| async { Ok(()) }),
+        Arc::new(SeRand::new(42)),
+        CancellationToken::new(),
     )
     .await
     .err()
@@ -258,7 +276,9 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     let table = upsert_table(536870912)?;
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
-    let clock = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let source = Arc::new(ArrowSchema::new(vec![
         Field::new("key", DataType::Int64, false),
         Field::new("tenant", DataType::Utf8, false),
@@ -272,7 +292,7 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
+        rng.clone(),
         clock.clone(),
     )?;
     for values in [
@@ -302,8 +322,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     }
     producer.close().await?;
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
-    let token = upsert_token(&table)?;
-    let index = TableIndex::open("index", store.clone(), 1, clock.clone()).await?;
+    let token = upsert_token(&table, &rng)?;
+    let index = TableIndex::open("index", store.clone(), 1, rng.clone(), clock.clone()).await?;
     let rejected = upsert::run(
         &table,
         wal.clone(),
@@ -313,6 +333,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(index.applied_through().await?, 0);
@@ -325,7 +347,9 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
             WalRange { start: 0, end: 2 },
             0,
             &index,
-            &heartbeat
+            &heartbeat,
+            rng.clone(),
+            ct.clone(),
         )
         .await?,
         rejected
@@ -333,8 +357,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     index.close().await?;
 
     // A prepared but unaccepted attempt must not influence the replacement attempt.
-    let token = upsert_token(&table)?;
-    let index = TableIndex::open("index", store.clone(), 2, clock.clone()).await?;
+    let token = upsert_token(&table, &rng)?;
+    let index = TableIndex::open("index", store.clone(), 2, rng.clone(), clock.clone()).await?;
     let first = upsert::run(
         &table,
         wal.clone(),
@@ -344,6 +368,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     insta::assert_debug_snapshot!(first.deletion_vectors, @"[]");
@@ -360,7 +386,7 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     index.close().await?;
 
     // Metadata accepted `first`, but the process died before index application.
-    let index = TableIndex::open("index", store.clone(), 3, clock.clone()).await?;
+    let index = TableIndex::open("index", store.clone(), 3, rng.clone(), clock.clone()).await?;
     index
         .recover(&AcceptedIndexDelta::Materialize(delta_ref(&first)?))
         .await?;
@@ -372,11 +398,13 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 2, end: 3 },
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(
@@ -394,7 +422,7 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     );
     index.close().await?;
 
-    let index = TableIndex::open("index", store.clone(), 4, clock.clone()).await?;
+    let index = TableIndex::open("index", store.clone(), 4, rng.clone(), clock.clone()).await?;
     index
         .recover(&AcceptedIndexDelta::Materialize(delta_ref(&second)?))
         .await?;
@@ -402,11 +430,13 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 3, end: 4 },
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(third.deletion_vectors.len(), 2);
@@ -437,11 +467,13 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 4, end: 5 },
         0,
         &index,
         &heartbeat,
+        rng,
+        ct,
     )
     .await?;
     assert_eq!(fourth.deletion_vectors.len(), 1);
@@ -467,7 +499,9 @@ async fn upsert_locations_follow_sorted_rows_across_file_boundaries()
     let table = upsert_table(1)?;
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
-    let clock = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let source = Arc::new(iceberg::arrow::schema_to_arrow_schema(
         table.metadata().current_schema(),
     )?);
@@ -479,7 +513,7 @@ async fn upsert_locations_follow_sorted_rows_across_file_boundaries()
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
+        rng.clone(),
         clock.clone(),
     )?;
     for keys in [(0..8200).collect::<Vec<i64>>(), vec![8199, 8, 7, 0]] {
@@ -499,16 +533,18 @@ async fn upsert_locations_follow_sorted_rows_across_file_boundaries()
     }
     producer.close().await?;
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
-    let index = TableIndex::open("index", store.clone(), 1, clock).await?;
+    let index = TableIndex::open("index", store.clone(), 1, rng.clone(), clock).await?;
     let first = upsert::run(
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 0, end: 1 },
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(
@@ -524,11 +560,13 @@ async fn upsert_locations_follow_sorted_rows_across_file_boundaries()
         &table,
         wal,
         store,
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 1, end: 2 },
         0,
         &index,
         &heartbeat,
+        rng,
+        ct,
     )
     .await?;
     assert_eq!(second.deletion_vectors.len(), 2);
@@ -550,7 +588,8 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
     let table = table(false, true, 536870912)?;
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
-    let clock = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
     let source = Arc::new(ArrowSchema::new(vec![Field::new(
         "key",
         DataType::Int64,
@@ -564,7 +603,7 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
+        rng.clone(),
         clock.clone(),
     )?;
     producer
@@ -575,19 +614,21 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
         .await?;
     producer.close().await?;
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
-    let old = TableIndex::open("index", store.clone(), 1, clock.clone()).await?;
+    let old = TableIndex::open("index", store.clone(), 1, rng.clone(), clock.clone()).await?;
     let prepared = upsert::run(
         &table,
         wal,
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 0, end: 1 },
         0,
         &old,
         &heartbeat,
+        rng.clone(),
+        CancellationToken::new(),
     )
     .await?;
-    let newer = TableIndex::open("index", store.clone(), 2, clock.clone()).await?;
+    let newer = TableIndex::open("index", store.clone(), 2, rng.clone(), clock.clone()).await?;
     let error = old
         .apply(&delta_ref(&prepared)?)
         .await
@@ -603,12 +644,12 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
         .await?;
     assert_eq!(newer.applied_through().await?, 1);
     newer.close().await?;
-    let error = TableIndex::open("index", store.clone(), 1, clock.clone())
+    let error = TableIndex::open("index", store.clone(), 1, rng.clone(), clock.clone())
         .await
         .err()
         .ok_or("older epoch reopened index")?;
     insta::assert_snapshot!(error,@"table index writer epoch is no longer current");
-    let recovered = TableIndex::open("index", store, 3, clock).await?;
+    let recovered = TableIndex::open("index", store, 3, rng, clock).await?;
     assert_eq!(recovered.applied_through().await?, 1);
     recovered.close().await?;
     Ok(())
@@ -620,7 +661,9 @@ async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
     let table = upsert_table(536_870_912)?;
-    let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(99));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
     let source = Arc::new(ArrowSchema::new(vec![
         Field::new("key", DataType::Int64, false),
@@ -636,7 +679,7 @@ async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(99)),
+        rng.clone(),
         clock.clone(),
     )?;
 
@@ -699,18 +742,27 @@ async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
     producer.flush().await?;
     producer.close().await?;
 
-    let index = TableIndex::open("spilled-index", store.clone(), 1, clock.clone()).await?;
+    let index = TableIndex::open(
+        "spilled-index",
+        store.clone(),
+        1,
+        rng.clone(),
+        clock.clone(),
+    )
+    .await?;
     let first = {
         let _guard = force_sort_memory_limit(2 * 1024 * 1024);
         let res = upsert::run(
             &table,
             wal.clone(),
             store.clone(),
-            &upsert_token(&table)?,
+            &upsert_token(&table, &rng)?,
             WalRange { start: 0, end: 12 },
             0,
             &index,
             &heartbeat,
+            rng.clone(),
+            ct.clone(),
         )
         .await?;
         assert!(
@@ -735,7 +787,14 @@ async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
     raw_db.close().await?;
 
     // Reopen, apply chunked delta, and verify rows match Iceberg sort order + LWW oracle.
-    let index = TableIndex::open("spilled-index", store.clone(), 2, clock.clone()).await?;
+    let index = TableIndex::open(
+        "spilled-index",
+        store.clone(),
+        2,
+        rng.clone(),
+        clock.clone(),
+    )
+    .await?;
     index.apply(&delta_ref(&first)?).await?;
 
     let first_rows = physical_rows(&table, &first).await?;
@@ -748,11 +807,13 @@ async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
         &table,
         wal,
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 12, end: 13 },
         0,
         &index,
         &heartbeat,
+        rng,
+        ct,
     )
     .await?;
     insta::assert_yaml_snapshot!(
@@ -802,13 +863,15 @@ async fn spills_deduplication_and_sorting_to_disk_and_chunks_staged_deltas()
     Ok(())
 }
 
-fn upsert_token(table: &Table) -> Result<TaskToken, Box<dyn std::error::Error>> {
+fn upsert_token(table: &Table, rng: &SeRand) -> Result<TaskToken, Box<dyn std::error::Error>> {
+    let worker_id = rng.rng().gen_uuid();
+    let attempt_id = rng.rng().gen_uuid();
     Ok(TaskToken {
-        worker_id: rand::rng().gen_uuid(),
+        worker_id,
         catalog_id: CatalogId::from(Uuid::from_u128(1)),
         table_uuid: table.metadata().uuid(),
         table_ident: table.identifier().clone(),
-        attempt_id: rand::rng().gen_uuid(),
+        attempt_id,
     })
 }
 
@@ -983,7 +1046,9 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
     let table = upsert_table(536_870_912)?;
-    let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(7));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
     let source = Arc::new(ArrowSchema::new(vec![
         Field::new("key", DataType::Int64, false),
@@ -999,7 +1064,7 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(7)),
+        rng.clone(),
         clock.clone(),
     )?;
 
@@ -1027,13 +1092,13 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
     }
     producer.close().await?;
 
-    let index = TableIndex::open("pk-index", store.clone(), 1, clock.clone()).await?;
+    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
     let mut accepted_wal_deltas = Vec::new();
 
     // Materialize batches 0, 1, 2 (0 & 1 reconciled at S_base, batch 2 unreconciled).
     let mut materialized_files = Vec::new();
     for start in 0..3_u64 {
-        let token = upsert_token(&table)?;
+        let token = upsert_token(&table, &rng)?;
         let res = upsert::run(
             &table,
             wal.clone(),
@@ -1046,6 +1111,8 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
             0,
             &index,
             &heartbeat,
+            rng.clone(),
+            ct.clone(),
         )
         .await?;
         let delta = delta_ref(&res)?;
@@ -1124,7 +1191,7 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
     };
 
     // Run rebase; exact attempt retry must return the exact same prepared RebaseResult.
-    let rebase_token = upsert_token(&table)?;
+    let rebase_token = upsert_token(&table, &rng)?;
     let rebase_res = rebase::run(
         &table,
         &rebase_token,
@@ -1132,6 +1199,8 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         3,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     let retried_res = rebase::run(
@@ -1141,6 +1210,8 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         3,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(rebase_res, retried_res);
@@ -1157,7 +1228,8 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
 
     // Simulate crash before local apply_rebase, reopen with newer epoch, and recover!
     index.close().await?;
-    let recovered = TableIndex::open("pk-index", store.clone(), 2, clock.clone()).await?;
+    let recovered =
+        TableIndex::open("pk-index", store.clone(), 2, rng.clone(), clock.clone()).await?;
     let rebase_delta = IndexRebaseDelta {
         id: rebase_res.index_delta,
         seq: 1,
@@ -1169,7 +1241,7 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
     assert_eq!(recovered.rebase_seq().await?, 1);
 
     // Now materialize batch 3 updating key 3 -> must target compacted_path and cumulatively delete [0, 1]!
-    let next_token = upsert_token(&table)?;
+    let next_token = upsert_token(&table, &rng)?;
     let batch3 = upsert::run(
         &table,
         wal.clone(),
@@ -1179,6 +1251,8 @@ async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_
         0,
         &recovered,
         &heartbeat,
+        rng,
+        ct,
     )
     .await?;
     assert_eq!(batch3.deletion_vectors.len(), 1);

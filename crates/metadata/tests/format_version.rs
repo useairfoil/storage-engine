@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use object_store::memory::InMemory;
-use se_common::clock::MockSystemClock;
+use se_common::{clock::MockSystemClock, rand::SeRand};
 use se_metadata::{Error, FORMAT_VERSION, Metadata};
 use se_secret_store::testing::MockSecretStore;
 use slatedb::Db;
@@ -13,9 +13,17 @@ async fn open_initializes_format_version_and_reopens_cleanly()
 -> Result<(), Box<dyn std::error::Error>> {
     let store = Arc::new(InMemory::new());
     let secrets = Arc::new(MockSecretStore::new());
+    let rng = Arc::new(SeRand::new(42));
     let clock = Arc::new(MockSystemClock::with_time(1_000));
 
-    let metadata = Metadata::new("metadata", store.clone(), secrets.clone(), clock.clone()).await?;
+    let metadata = Metadata::new(
+        "metadata",
+        store.clone(),
+        secrets.clone(),
+        rng.clone(),
+        clock.clone(),
+    )
+    .await?;
     metadata.close().await?;
 
     let db = Db::open("metadata", store.clone()).await?;
@@ -26,7 +34,7 @@ async fn open_initializes_format_version_and_reopens_cleanly()
     insta::assert_snapshot!(hex::encode(&raw), @"0802");
     db.close().await?;
 
-    let reopened = Metadata::new("metadata", store, secrets, clock).await?;
+    let reopened = Metadata::new("metadata", store, secrets, rng, clock).await?;
     reopened.close().await?;
 
     Ok(())
@@ -44,6 +52,7 @@ async fn open_rejects_unsupported_format_version() -> Result<(), Box<dyn std::er
         "metadata",
         store,
         Arc::new(MockSecretStore::new()),
+        Arc::new(SeRand::new(42)),
         Arc::new(MockSystemClock::with_time(1_000)),
     )
     .await;
@@ -71,6 +80,7 @@ async fn open_rejects_non_empty_database_missing_format_version()
         "metadata",
         store,
         Arc::new(MockSecretStore::new()),
+        Arc::new(SeRand::new(42)),
         Arc::new(MockSystemClock::with_time(1_000)),
     )
     .await;
@@ -91,6 +101,7 @@ async fn open_rejects_malformed_format_version_payload() -> Result<(), Box<dyn s
         "metadata",
         store,
         Arc::new(MockSecretStore::new()),
+        Arc::new(SeRand::new(42)),
         Arc::new(MockSystemClock::with_time(1_000)),
     )
     .await;

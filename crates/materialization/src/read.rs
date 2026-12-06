@@ -13,6 +13,7 @@ use object_store::ObjectStore;
 use se_metadata::WalRange;
 use se_metadata_client::Heartbeat;
 use se_wal::{BatchRead, ReadOnlyConsumer};
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Span, info_span};
 
 use crate::{Error, Result, write::WRITE_BATCH_ROWS};
@@ -50,6 +51,7 @@ struct StreamState {
     read_rows: u64,
     descriptor_count: u64,
     span: Span,
+    ct: CancellationToken,
 }
 
 /// Creates a bounded-memory stream of canonical adapted batches for an assigned WAL range.
@@ -60,6 +62,7 @@ pub(crate) fn read_batch_stream(
     range: WalRange,
     schema_id: i32,
     heartbeat: Heartbeat,
+    ct: CancellationToken,
 ) -> Result<WalBatchStream> {
     if range.start >= range.end {
         return Err(Error::InvalidWalRange);
@@ -90,6 +93,7 @@ pub(crate) fn read_batch_stream(
             arrow_schema.clone(),
             heartbeat,
             read_span,
+            ct,
         ),
         move |mut state| {
             let slot = slot.clone();
@@ -131,6 +135,7 @@ impl ErrorSlot {
 }
 
 impl StreamState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         wal: Arc<dyn BatchRead>,
         object_store: Arc<dyn ObjectStore>,
@@ -139,6 +144,7 @@ impl StreamState {
         arrow_schema: SchemaRef,
         heartbeat: Heartbeat,
         span: Span,
+        ct: CancellationToken,
     ) -> Self {
         let consumer = ReadOnlyConsumer::new(wal, object_store, range.start.checked_sub(1));
         let fetcher = consumer.fetch_handle();
@@ -159,17 +165,27 @@ impl StreamState {
             read_rows: 0,
             descriptor_count: 0,
             span,
+            ct,
         }
     }
 
     async fn next_batch(&mut self) -> Result<Option<RecordBatch>> {
         loop {
+            if self.ct.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+
             if let Some(batch) = self.pending_batches.pop_front() {
                 return Ok(Some(batch));
             }
 
             if let Some(fetched) = &mut self.fetched {
-                if let Some(consumed) = fetched.next().await {
+                if let Some(consumed) = self
+                    .ct
+                    .run_until_cancelled(fetched.next())
+                    .await
+                    .ok_or(Error::Cancelled)?
+                {
                     let consumed = consumed?;
                     self.read_bytes += consumed.metadata.wal_size_bytes;
 
@@ -215,7 +231,10 @@ impl StreamState {
                     }
 
                     self.next += 1;
-                    self.heartbeat.beat().await?;
+                    self.ct
+                        .run_until_cancelled(self.heartbeat.beat())
+                        .await
+                        .ok_or(Error::Cancelled)??;
                     continue;
                 }
                 self.fetched = None;
@@ -230,7 +249,11 @@ impl StreamState {
             }
 
             let limit = (self.range.end - self.next).min(READ_BATCHES as u64) as usize;
-            let descriptors = self.consumer.next_descriptors(limit).await?;
+            let descriptors = self
+                .ct
+                .run_until_cancelled(self.consumer.next_descriptors(limit))
+                .await
+                .ok_or(Error::Cancelled)??;
             self.descriptor_count += descriptors.len() as u64;
 
             if descriptors.is_empty() {
@@ -242,12 +265,14 @@ impl StreamState {
             let schema_id = self.schema_id;
             let fetcher = self.fetcher.clone();
             let parent_span = self.span.clone();
+            let ct = self.ct.clone();
 
             self.fetched = Some(Box::pin(
                 stream::iter(descriptors.into_iter().enumerate())
                     .map(move |(offset, descriptor)| {
                         let f = fetcher.clone();
                         let parent = parent_span.clone();
+                        let ct = ct.clone();
                         async move {
                             if descriptor.sequence != start + offset as u64
                                 || descriptor.sequence >= range_end
@@ -269,7 +294,12 @@ impl StreamState {
                                 wal.size_bytes = descriptor.metadata.wal_size_bytes,
                             );
 
-                            Ok(f.fetch(descriptor).instrument(fetch_span).await?)
+                            let fetched = ct
+                                .run_until_cancelled(f.fetch(descriptor).instrument(fetch_span))
+                                .await
+                                .ok_or(Error::Cancelled)?;
+
+                            Ok(fetched?)
                         }
                     })
                     .buffered(FETCH_CONCURRENCY),

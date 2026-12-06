@@ -86,7 +86,8 @@ impl Metadata {
 
             let mut machine = TableStateMachine::from_state(table, work);
             if request.requires_index_rebase {
-                let pending = PendingRebase::from_request(plan.base_revision, request);
+                let id = self.rng.rng().gen_uuid();
+                let pending = PendingRebase::from_request(id, plan.base_revision, request);
                 machine.begin_rebase(
                     &tx,
                     &plan,
@@ -231,9 +232,9 @@ impl Metadata {
 }
 
 impl PendingRebase {
-    fn from_request(base_revision: u64, request: &RebaseRequest) -> Self {
+    fn from_request(id: Uuid, base_revision: u64, request: &RebaseRequest) -> Self {
         Self {
-            id: rand::rng().gen_uuid(),
+            id,
             base_revision,
             base_snapshot_id: request.base_snapshot_id,
             target_snapshot_id: request.target_snapshot_id,

@@ -3,30 +3,26 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use iceberg::{NamespaceIdent, TableIdent, TableRequirement, TableUpdate, spec::DataFileFormat};
-use serde::{Deserialize, Serialize};
+use se_common::golden::GoldenFixture;
+use serde::Serialize;
 use ulid::Ulid;
 use uuid::Uuid;
 
 use super::{
     CatalogKey, CatalogValue, DataFileRevisionValue, DeletionVectorRevisionValue, FormatVersionKey,
-    FormatVersionValue, ProtoValue, ReadyWorkKey, ReceiptPruneCursorValue, TableKey,
-    TableRecordType, WalStateValue, WorkerAssignmentKey, decode, encode,
+    FormatVersionValue, ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType,
+    WalStateValue, WorkerAssignmentKey, decode, encode, values::ProtoValue,
 };
 use crate::{
     AcceptedIndexDelta, BatchMetadata, CatalogId, DataFileMetadata, DeletionVectorMetadata,
-    DeletionVectorReplacement, Error, FORMAT_VERSION, IndexDelta, IndexRebaseDelta, IngestionState,
-    LifecycleState, MaterializationResult, PreparedCommit, ReconciliationPlan, ReconciliationState,
-    Result, ScheduledTask, SuspendedWork, TableState, Task, TaskAssignment, TaskFailureCode,
-    TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
+    DeletionVectorReplacement, Error, ExternalDataFile, FORMAT_VERSION, IndexDelta,
+    IndexRebaseDelta, IngestionState, LifecycleState, MaterializationResult, PendingRebase,
+    PreparedCommit, ReconciliationPlan, ReconciliationState, Result, ScheduledTask, SuspendedWork,
+    TableState, Task, TaskAssignment, TaskFailureCode, TaskToken, VersionedDataFile,
+    VersionedDeletionVector, WalDeletion, WalRange,
     state::{PersistedTaskFailure, Target, TaskKind},
     tasks::{MaterializationReceipt, WalCleanupReceipt},
 };
-
-#[derive(Serialize, Deserialize)]
-pub struct GoldenFixture {
-    pub keys: BTreeMap<String, String>,
-    pub values: BTreeMap<String, String>,
-}
 
 #[derive(Serialize)]
 struct DecodedFixture {
@@ -35,10 +31,13 @@ struct DecodedFixture {
     wal_state: WalStateValue,
     receipt_prune_cursor_hex: String,
     batch_metadata: BatchMetadata,
+    wal_deletion: WalDeletion,
     table_state: TableState,
     table_state_rebasing: TableState,
     table_state_halted: TableState,
+    table_state_halted_rebase: TableState,
     table_state_deleting: TableState,
+    pending_rebase: PendingRebase,
     targets: Vec<Target>,
     task_assignments: Vec<TaskAssignment>,
     versioned_data_files: Vec<VersionedDataFile>,
@@ -62,10 +61,13 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
         wal_state: decode_hex(&fixture.values, "wal_state")?,
         receipt_prune_cursor_hex: hex::encode(&receipt_prune_cursor.key_suffix),
         batch_metadata: decode_hex(&fixture.values, "batch_metadata")?,
+        wal_deletion: decode_hex(&fixture.values, "wal_deletion")?,
         table_state: decode_hex(&fixture.values, "table_state")?,
         table_state_rebasing: decode_hex(&fixture.values, "table_state_rebasing")?,
         table_state_halted: decode_hex(&fixture.values, "table_state_halted")?,
+        table_state_halted_rebase: decode_hex(&fixture.values, "table_state_halted_rebase")?,
         table_state_deleting: decode_hex(&fixture.values, "table_state_deleting")?,
+        pending_rebase: decode_hex(&fixture.values, "pending_rebase")?,
         targets: vec![
             decode_hex(&fixture.values, "target_materialize")?,
             decode_hex(&fixture.values, "target_reconcile")?,
@@ -74,6 +76,7 @@ pub fn decode_golden_fixture(fixture: &GoldenFixture) -> Result<serde_json::Valu
         ],
         task_assignments: vec![
             decode_hex(&fixture.values, "task_assignment_materialize")?,
+            decode_hex(&fixture.values, "task_assignment_rebase_index")?,
             decode_hex(&fixture.values, "task_assignment_reconcile")?,
             decode_hex(&fixture.values, "task_assignment_delete_table")?,
             decode_hex(&fixture.values, "task_assignment_garbage_collect_wal")?,
@@ -116,6 +119,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
     let attempt_id = Uuid::from_u128(4);
     let plan_id = Uuid::from_u128(5);
     let delta_id = Uuid::from_u128(6);
+    let rebase_id = Uuid::from_u128(7);
     let secret_id = Ulid::from_bytes([
         0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32,
         0x10,
@@ -205,6 +209,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             hex::encode(table_key.task_failure(TaskKind::Materialize)),
         ),
         (
+            "pending_rebase".into(),
+            hex::encode(table_key.record(TableRecordType::PendingRebase)),
+        ),
+        (
             "data_file_revision".into(),
             hex::encode(table_key.data_file_revision(7, "data/part-0001.parquet")),
         ),
@@ -267,6 +275,15 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             schema_id: -7,
         },
     };
+    let assignment_rebase_index = TaskAssignment {
+        token: token.clone(),
+        eligible_at: Some(timestamp),
+        expires_at: timestamp,
+        task: Task::RebaseIndex {
+            epoch: 9,
+            rebase_id,
+        },
+    };
     let assignment_reconcile = TaskAssignment {
         token: token.clone(),
         eligible_at: None,
@@ -282,16 +299,17 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         expires_at: timestamp,
         task: Task::DeleteTable,
     };
+    let wal_deletion = WalDeletion {
+        sequence: 42,
+        metadata: batch_metadata.clone(),
+        queued_at: timestamp,
+    };
     let assignment_gc = TaskAssignment {
         token: token.clone(),
         eligible_at: Some(timestamp),
         expires_at: timestamp,
         task: Task::GarbageCollectWal {
-            batches: vec![WalDeletion {
-                sequence: 42,
-                metadata: batch_metadata.clone(),
-                queued_at: timestamp,
-            }],
+            batches: vec![wal_deletion.clone()],
         },
     };
 
@@ -352,6 +370,14 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         },
         ..table_state.clone()
     };
+    let table_state_halted_rebase = TableState {
+        last_index_delta: None,
+        lifecycle: LifecycleState::Halted {
+            suspended: SuspendedWork::Rebase { rebase_id },
+            wal_cleanup: None,
+        },
+        ..table_state.clone()
+    };
     let table_state_deleting = TableState {
         last_index_delta: None,
         lifecycle: LifecycleState::Deleting {
@@ -360,6 +386,24 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             },
         },
         ..table_state.clone()
+    };
+    let pending_rebase = PendingRebase {
+        id: rebase_id,
+        base_revision: 3,
+        base_snapshot_id: Some(987_654_321),
+        target_snapshot_id: 987_654_322,
+        target_schema_id: -7,
+        removed_data_files: vec!["data/part-0000.parquet".into()],
+        added_data_files: vec![ExternalDataFile {
+            metadata: data_file.clone(),
+            schema_id: -7,
+        }],
+        removed_delete_files: vec![DeletionVectorMetadata {
+            puffin_path: "dv/0000.puffin".into(),
+            cardinality: 1,
+            ..deletion_vector.clone()
+        }],
+        added_delete_files: vec![deletion_vector.clone()],
     };
 
     let materialization_receipt = MaterializationReceipt {
@@ -414,7 +458,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
                 pending_bytes: 73_728,
                 pending_deletion_batches: 1,
                 pending_deletion_bytes: 4_096,
-                last_worker_id: None,
+                last_worker_id: Some(worker_id),
             })?,
         ),
         (
@@ -424,6 +468,7 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             })?,
         ),
         ("batch_metadata".into(), encode_hex(&batch_metadata)?),
+        ("wal_deletion".into(), encode_hex(&wal_deletion)?),
         ("table_state".into(), encode_hex(&table_state)?),
         (
             "table_state_rebasing".into(),
@@ -434,9 +479,14 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
             encode_hex(&table_state_halted)?,
         ),
         (
+            "table_state_halted_rebase".into(),
+            encode_hex(&table_state_halted_rebase)?,
+        ),
+        (
             "table_state_deleting".into(),
             encode_hex(&table_state_deleting)?,
         ),
+        ("pending_rebase".into(), encode_hex(&pending_rebase)?),
         (
             "target_materialize".into(),
             encode_hex(&target_materialize)?,
@@ -465,6 +515,10 @@ pub fn build_golden_fixture() -> Result<GoldenFixture> {
         (
             "task_assignment_materialize".into(),
             encode_hex(&assignment_materialize)?,
+        ),
+        (
+            "task_assignment_rebase_index".into(),
+            encode_hex(&assignment_rebase_index)?,
         ),
         (
             "task_assignment_reconcile".into(),

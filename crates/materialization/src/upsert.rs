@@ -12,13 +12,14 @@ use iceberg::{
 };
 use object_store::ObjectStore;
 use roaring::RoaringTreemap;
-use se_common::id::IdGenerator;
+use se_common::{id::IdGenerator, rand::SeRand};
 use se_iceberg::schema::{SchemaExt, TableMode};
 use se_metadata::{
     DeletionVectorMetadata, DeletionVectorReplacement, MaterializationResult, TaskToken, WalRange,
 };
 use se_metadata_client::Heartbeat;
 use se_wal::BatchRead;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 pub(crate) use crate::sort::row_keys_from_columns;
@@ -42,13 +43,22 @@ pub async fn run(
     schema_id: i32,
     index: &TableIndex,
     heartbeat: &Heartbeat,
+    rng: Arc<SeRand>,
+    ct: CancellationToken,
 ) -> Result<MaterializationResult> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     let schema = table
         .metadata()
         .schema_by_id(schema_id)
         .ok_or(Error::SchemaMissing(schema_id))?;
 
-    let reader = index.reader().await?;
+    let reader = ct
+        .run_until_cancelled(index.reader())
+        .await
+        .ok_or(Error::Cancelled)??;
     if schema.table_mode() != TableMode::Upsert || reader.applied_through().await? != range.start {
         return Err(Error::InvalidIndexState);
     }
@@ -69,17 +79,25 @@ pub async fn run(
     reader.check_identifiers(&identifiers).await?;
 
     // Maybe recover prepared result from the previous run.
-    if let Some(result) = index.prepared(token.attempt_id).await? {
+    if let Some(result) = ct
+        .run_until_cancelled(index.prepared(token.attempt_id))
+        .await
+        .ok_or(Error::Cancelled)??
+    {
         if result.range != range || result.schema_id != schema_id {
             return Err(Error::InvalidIndexState);
         }
 
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
 
         return Ok(result);
     }
 
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     let wal_stream = read_batch_stream(
         table,
@@ -88,6 +106,7 @@ pub async fn run(
         range,
         schema_id,
         heartbeat.clone(),
+        ct.clone(),
     )?;
     let arrow_schema = wal_stream.arrow_schema.clone();
     let num_table_cols = arrow_schema.fields().len();
@@ -98,11 +117,18 @@ pub async fn run(
         table.metadata().default_sort_order(),
     )?;
 
-    let mut writer = DataFileStreamWriter::new(table, schema).await?;
+    let mut writer = ct
+        .run_until_cancelled(DataFileStreamWriter::new(table, schema, &rng))
+        .await
+        .ok_or(Error::Cancelled)??;
     let mut stager = index.stage_delta(token.attempt_id);
     let mut deleted = BTreeMap::<String, RoaringTreemap>::new();
 
-    while let Some(batch) = stream.next().await {
+    while let Some(batch) = ct
+        .run_until_cancelled(stream.next())
+        .await
+        .ok_or(Error::Cancelled)?
+    {
         let batch = batch.map_err(|err| error_slot.unwrap_err(err))?;
         if batch.num_rows() == 0 {
             continue;
@@ -118,9 +144,15 @@ pub async fn run(
             batch.columns()[..num_table_cols].to_vec(),
         )?;
 
-        let (file_path, start_row) = writer.write(data_batch).await?;
+        let (file_path, start_row) = ct
+            .run_until_cancelled(writer.write(data_batch))
+            .await
+            .ok_or(Error::Cancelled)??;
         let key_slices: Vec<&[u8]> = (0..pk_col.len()).map(|row| pk_col.value(row)).collect();
-        let previous_locations = reader.locations(&key_slices).await?;
+        let previous_locations = ct
+            .run_until_cancelled(reader.locations(&key_slices))
+            .await
+            .ok_or(Error::Cancelled)??;
 
         for (offset, (&key, previous)) in key_slices.iter().zip(previous_locations).enumerate() {
             if let Some(previous) = previous {
@@ -129,29 +161,36 @@ pub async fn run(
                     .or_default()
                     .insert(previous.row);
             }
-            stager
-                .push_row(
-                    key.to_vec(),
-                    RowLocation {
-                        file: file_path.clone(),
-                        row: start_row + offset as u64,
-                    },
-                )
-                .await?;
+            ct.run_until_cancelled(stager.push_row(
+                key.to_vec(),
+                RowLocation {
+                    file: file_path.clone(),
+                    row: start_row + offset as u64,
+                },
+            ))
+            .await
+            .ok_or(Error::Cancelled)??;
         }
 
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
-    let data_files = writer.close().await?;
-    heartbeat.beat().await?;
+    let data_files = ct
+        .run_until_cancelled(writer.close())
+        .await
+        .ok_or(Error::Cancelled)??;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     let deletion_vectors =
-        write_deletion_vectors(table, deleted, &reader, &mut stager, heartbeat).await?;
+        write_deletion_vectors(table, deleted, &reader, &mut stager, heartbeat, &rng, &ct).await?;
     drop(reader);
 
-    let result = stager
-        .finish_materialize(
+    let result = ct
+        .run_until_cancelled(stager.finish_materialize(
             MaterializationResult {
                 range,
                 schema_id,
@@ -160,10 +199,13 @@ pub async fn run(
                 index_delta: Some(token.attempt_id),
             },
             identifiers,
-        )
-        .await?;
+        ))
+        .await
+        .ok_or(Error::Cancelled)??;
 
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     Ok(result)
 }
@@ -173,6 +215,7 @@ pub(crate) async fn write_vector(
     table: &Table,
     target: &str,
     positions: &RoaringTreemap,
+    rng: &SeRand,
 ) -> Result<DeletionVectorMetadata> {
     let mut bitmap = Vec::new();
 
@@ -187,10 +230,10 @@ pub(crate) async fn write_vector(
     data.extend_from_slice(&checksum.to_be_bytes());
 
     let blob_length = data.len() as u64;
+    let file_id = rng.rng().gen_uuid();
     let path = format!(
-        "{}/data/{}.puffin",
+        "{}/data/{file_id}.puffin",
         table.metadata().location().trim_end_matches('/'),
-        rand::rng().gen_uuid()
     );
 
     let output = table.file_io().new_output(&path)?;
@@ -233,16 +276,28 @@ async fn write_deletion_vectors(
     reader: &IndexReader,
     stager: &mut DeltaStager<'_>,
     heartbeat: &Heartbeat,
+    rng: &SeRand,
+    ct: &CancellationToken,
 ) -> Result<Vec<DeletionVectorReplacement>> {
     let mut deletion_vectors = Vec::new();
 
     for (target, mut positions) in deleted {
-        let previous = reader.vector(&target).await?;
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let previous = ct
+            .run_until_cancelled(reader.vector(&target))
+            .await
+            .ok_or(Error::Cancelled)??;
         if let Some(previous) = &previous {
             positions |= RoaringTreemap::deserialize_from(previous.bitmap.as_slice())?;
         }
 
-        let metadata = write_vector(table, &target, &positions).await?;
+        let metadata = ct
+            .run_until_cancelled(write_vector(table, &target, &positions, rng))
+            .await
+            .ok_or(Error::Cancelled)??;
 
         deletion_vectors.push(DeletionVectorReplacement {
             previous: previous.map(|previous| previous.metadata),
@@ -252,8 +307,12 @@ async fn write_deletion_vectors(
         let mut bitmap = Vec::new();
         positions.serialize_into(&mut bitmap)?;
 
-        stager.push_vector(VectorState { metadata, bitmap }).await?;
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(stager.push_vector(VectorState { metadata, bitmap }))
+            .await
+            .ok_or(Error::Cancelled)??;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
     Ok(deletion_vectors)

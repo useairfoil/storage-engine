@@ -280,7 +280,7 @@ impl Metadata {
             return Err(Error::CatalogAlreadyExists(id));
         }
 
-        let secret_id = rand::rng().gen_ulid(self.clock.as_ref());
+        let secret_id = self.rng.rng().gen_ulid(self.clock.as_ref());
         let name = SecretName::new(secret_id.to_string())?;
         let value = serde_json::to_string(&config)?;
         self.secret_store.put(&name, value).await?;
@@ -377,7 +377,7 @@ impl Metadata {
             }
 
             let old_name = SecretName::new(old.secret_id.to_string())?;
-            let secret_id = rand::rng().gen_ulid(self.clock.as_ref());
+            let secret_id = self.rng.rng().gen_ulid(self.clock.as_ref());
             let name = SecretName::new(secret_id.to_string())?;
             self.secret_store
                 .put(&name, serde_json::to_string(&updated)?)

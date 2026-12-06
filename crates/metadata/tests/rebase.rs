@@ -13,7 +13,11 @@ use iceberg::{
     },
     table::Table,
 };
-use se_common::clock::SystemClock;
+use se_common::{
+    clock::{MockSystemClock, SystemClock},
+    id::IdGenerator,
+    rand::SeRand,
+};
 use se_iceberg::testing::test_table;
 use se_metadata::{
     AcceptedIndexDelta, CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask,
@@ -23,6 +27,7 @@ use se_metadata::{
     ReconciliationInput, ReconciliationOutcome, RestCatalogConfig, TaskCompletion, TaskFailureCode,
     TaskToken, WalRange,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct RebaseFixture {
@@ -503,7 +508,8 @@ impl RebaseFixture {
     }
 
     async fn append_wal_batch(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let location = format!("wal/{}.batch", Uuid::new_v4());
+        let batch_id = self.env.rng.rng().gen_uuid();
+        let location = format!("wal/{batch_id}.batch");
         self.env
             .metadata
             .wal_append(
@@ -643,6 +649,10 @@ async fn prepare_append(
                 input.plan.target_revision.to_string(),
             ),
         ]),
+        std::sync::Arc::new(MockSystemClock::with_time(
+            table.metadata().last_updated_ms() + 1,
+        )),
+        CancellationToken::new(),
     )
     .await?;
 
@@ -658,7 +668,8 @@ async fn replace_snapshot(
     live_data: Vec<DataFile>,
 ) -> Result<Table, Box<dyn std::error::Error>> {
     let metadata = table.metadata();
-    let token = Uuid::new_v4();
+    let rng = SeRand::new(metadata.next_sequence_number() as u64 + 500);
+    let token = rng.rng().gen_uuid();
     let snapshot_id = i64::from_be_bytes(token.as_bytes()[..8].try_into()?) & i64::MAX;
     let sequence = metadata.next_sequence_number();
     let root = format!(

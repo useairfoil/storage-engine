@@ -17,7 +17,7 @@ use iceberg::{
         },
     },
 };
-use se_common::id::IdGenerator;
+use se_common::{id::IdGenerator, rand::SeRand};
 use se_metadata::DataFileMetadata;
 
 use crate::Result;
@@ -35,11 +35,12 @@ type TableDataFileWriter =
 
 impl DataFileStreamWriter {
     /// Opens a rolling Parquet writer configured from the table's metadata and target schema.
-    pub(crate) async fn new(table: &Table, table_schema: &Schema) -> Result<Self> {
+    pub(crate) async fn new(table: &Table, table_schema: &Schema, rng: &SeRand) -> Result<Self> {
         let metadata = table.metadata();
         let sort_order = metadata.default_sort_order();
         let table_properties = metadata.table_properties()?;
         let file_io: FileIO = table.file_io().clone();
+        let file_prefix = rng.rng().gen_uuid().to_string();
 
         let builder = DataFileWriterBuilder::new(RollingFileWriterBuilder::new(
             ParquetWriterBuilder::from_table_properties(
@@ -52,11 +53,7 @@ impl DataFileStreamWriter {
                 "{}/data",
                 metadata.location().trim_end_matches('/')
             )),
-            DefaultFileNameGenerator::new(
-                rand::rng().gen_uuid().to_string(),
-                None,
-                DataFileFormat::Parquet,
-            ),
+            DefaultFileNameGenerator::new(file_prefix, None, DataFileFormat::Parquet),
         ));
 
         Ok(Self {

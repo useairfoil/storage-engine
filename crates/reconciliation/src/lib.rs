@@ -3,7 +3,10 @@
 #[cfg(feature = "test-util")]
 pub mod testing;
 
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use iceberg::{
     spec::{
@@ -12,7 +15,7 @@ use iceberg::{
     },
     table::Table,
 };
-use se_common::id::IdGenerator;
+use se_common::{clock::SystemClock, id::IdGenerator, rand::SeRand};
 use se_iceberg::{
     schema::{SchemaExt, TableMode},
     snapshot::{
@@ -26,6 +29,7 @@ use se_metadata::{
     ReconciliationPlan, VersionedDataFile, VersionedDeletionVector,
 };
 use se_metadata_client::Heartbeat;
+use tokio_util::sync::CancellationToken;
 
 const CONVERSION_BATCH_SIZE: usize = 128;
 
@@ -42,11 +46,15 @@ pub enum Error {
 
     #[error("invalid reconciliation input: {0}")]
     InvalidInput(String),
+
+    #[error("reconciliation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// Prepares file changes against the planned base without submitting or rebasing them.
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_reconciliation(
     table: &Table,
     plan: &ReconciliationPlan,
@@ -54,7 +62,14 @@ pub async fn prepare_reconciliation(
     added_vectors: &[VersionedDeletionVector],
     removed_vectors: &[VersionedDeletionVector],
     heartbeat: &Heartbeat,
+    rng: Arc<SeRand>,
+    clock: Arc<dyn SystemClock>,
+    ct: CancellationToken,
 ) -> Result<PreparedCommit> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     let metadata = table.metadata();
     if metadata.current_snapshot_id() != plan.base_snapshot_id {
         return Err(Error::InvalidInput("base snapshot changed".into()));
@@ -65,6 +80,10 @@ pub async fn prepare_reconciliation(
 
     let mut data_files = Vec::with_capacity(files.len());
     for chunk in files.chunks(CONVERSION_BATCH_SIZE) {
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         for file in chunk {
             if file.added_revision <= plan.base_revision
                 || file.added_revision > plan.target_revision
@@ -78,7 +97,9 @@ pub async fn prepare_reconciliation(
             }
             data_files.push(convert_data_file(metadata, file)?);
         }
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
     let properties = HashMap::from([
@@ -86,13 +107,25 @@ pub async fn prepare_reconciliation(
         (REVISION_PROPERTY.into(), plan.target_revision.to_string()),
     ]);
     // Isolate artifacts from concurrent/expired preparations of the same logical plan.
-    let artifact_id = rand::rng().gen_uuid();
+    let artifact_id = rng.rng().gen_uuid();
     let commit = if added_vectors.is_empty() && removed_vectors.is_empty() {
-        prepare_append(table, artifact_id, data_files, properties).await?
+        prepare_append(
+            table,
+            artifact_id,
+            data_files,
+            properties,
+            clock,
+            ct.clone(),
+        )
+        .await?
     } else {
         let mut vectors = [Vec::new(), Vec::new()];
         for (index, changes) in [added_vectors, removed_vectors].into_iter().enumerate() {
             for chunk in changes.chunks(CONVERSION_BATCH_SIZE) {
+                if ct.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+
                 for vector in chunk {
                     let valid = if index == 0 {
                         vector.added_revision > plan.base_revision
@@ -113,13 +146,27 @@ pub async fn prepare_reconciliation(
                     }
                     vectors[index].push(convert_deletion_vector(metadata, vector)?);
                 }
-                heartbeat.beat().await?;
+                ct.run_until_cancelled(heartbeat.beat())
+                    .await
+                    .ok_or(Error::Cancelled)??;
             }
         }
         let [added, removed] = vectors;
-        prepare_upsert(table, artifact_id, data_files, added, removed, properties).await?
+        prepare_upsert(
+            table,
+            artifact_id,
+            data_files,
+            added,
+            removed,
+            properties,
+            clock,
+            ct.clone(),
+        )
+        .await?
     };
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     Ok(PreparedCommit {
         updates: commit.updates,
@@ -133,7 +180,12 @@ pub async fn resolve_external_snapshots(
     plan: &ReconciliationPlan,
     prepared: Option<PreparedCommit>,
     heartbeat: &Heartbeat,
+    ct: CancellationToken,
 ) -> Result<ReconciliationOutcome> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     let plan_id = plan.id.to_string();
     let target_revision = plan.target_revision.to_string();
     let outcome = inspect_external_snapshots(
@@ -141,10 +193,13 @@ pub async fn resolve_external_snapshots(
         plan.base_snapshot_id,
         (RECONCILIATION_ID_PROPERTY, &plan_id),
         (REVISION_PROPERTY, &target_revision),
+        ct.clone(),
     )
     .await?;
 
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     match outcome {
         ExternalSnapshotOutcome::AlreadyPublished { .. } => {
@@ -227,6 +282,7 @@ impl From<se_iceberg::snapshot::Error> for Error {
             se_iceberg::snapshot::Error::IncompatibleTable(reason) => {
                 Self::InvalidInput(reason.into())
             }
+            se_iceberg::snapshot::Error::Cancelled => Self::Cancelled,
         }
     }
 }

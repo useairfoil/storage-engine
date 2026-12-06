@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use clap::Args;
-use se_common::clock::SystemClock;
+use se_common::{clock::SystemClock, rand::SeRand};
 use se_metadata::Metadata;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -45,6 +45,7 @@ impl MetadataArgs {
     /// Starts the metadata HTTP server and closes the database on shutdown.
     pub async fn run(
         self,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
         ct: CancellationToken,
     ) -> Result<(), Error> {
@@ -62,7 +63,8 @@ impl MetadataArgs {
                 validate_secret_store(secret_store.clone(), clock.clone()).await?;
 
                 Ok::<_, Error>(
-                    Metadata::new(METADB_PATH, object_store, secret_store, clock.clone()).await?,
+                    Metadata::new(METADB_PATH, object_store, secret_store, rng, clock.clone())
+                        .await?,
                 )
             })
             .await

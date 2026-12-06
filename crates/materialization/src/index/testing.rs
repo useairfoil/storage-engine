@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
 
 use iceberg::spec::DataFileFormat;
+use se_common::golden::GoldenFixture;
 use se_metadata::{
     DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, MaterializationResult,
     RebaseResult, WalRange,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::{
@@ -22,12 +23,6 @@ use crate::{
 };
 
 pub struct SortSpillGuard;
-
-#[derive(Serialize, Deserialize)]
-pub struct GoldenFixture {
-    pub keys: BTreeMap<String, String>,
-    pub values: BTreeMap<String, String>,
-}
 
 #[derive(Serialize)]
 struct DecodedFixture {

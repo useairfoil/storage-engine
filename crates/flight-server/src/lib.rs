@@ -11,7 +11,7 @@ use arrow_array::RecordBatch;
 use arrow_flight::{
     FlightDescriptor, FlightEndpoint, FlightInfo, Ticket,
     encode::FlightDataEncoderBuilder,
-    flight_service_server::{FlightService as ArrowFlightService, FlightServiceServer},
+    flight_service_server::FlightService as ArrowFlightService,
     sql::{
         CommandGetCatalogs, CommandGetDbSchemas, CommandGetTableTypes, CommandGetTables,
         CommandStatementQuery, SqlInfo, TicketStatementQuery,
@@ -49,36 +49,17 @@ struct QueryMetadata {
     catalog: String,
 }
 
-/// Builds a Flight SQL endpoint with WAL-backed ingestion.
-pub fn service(
-    metadata: Arc<dyn MetadataClient>,
-    storage_factory: Arc<dyn StorageFactory>,
-    object_store: Arc<dyn ObjectStore>,
-    rng: Arc<SeRand>,
-    clock: Arc<dyn SystemClock>,
-    ct: CancellationToken,
-) -> FlightServiceServer<FlightService> {
-    FlightServiceServer::new(FlightService::new(
-        metadata,
-        storage_factory,
-        object_store,
-        rng,
-        clock,
-        ct,
-    ))
-}
-
 impl FlightService {
     /// Creates a Flight SQL service using remote metadata and WAL-backed ingestion.
     pub fn new(
         metadata: Arc<dyn MetadataClient>,
         storage_factory: Arc<dyn StorageFactory>,
         object_store: Arc<dyn ObjectStore>,
+        options: IngestionOptions,
         rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
         ct: CancellationToken,
     ) -> Self {
-        let options = IngestionOptions::default();
         let catalogs = CatalogCache::new(metadata.clone(), storage_factory, clock.clone());
         let ingestor = Ingestor::new(metadata, object_store, rng, clock);
 

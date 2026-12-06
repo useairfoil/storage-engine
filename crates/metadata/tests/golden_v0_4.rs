@@ -1,8 +1,14 @@
-mod common;
+use se_common::golden::load_and_verify_golden_fixture;
+use se_metadata::testing::{build_golden_fixture, decode_golden_fixture};
 
 #[test]
 fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-    let decoded = common::load_and_verify_golden_fixture("v0.4.json")?;
+    let decoded = load_and_verify_golden_fixture(
+        env!("CARGO_MANIFEST_DIR"),
+        "v0.4.json",
+        build_golden_fixture,
+        decode_golden_fixture,
+    )?;
     insta::assert_yaml_snapshot!(decoded, @r#"
     batch_metadata:
       location: wal/0000000042.batch
@@ -83,6 +89,63 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             - prod
         table_uuid: 00000000-0000-0000-0000-000000000002
         worker_id: 00000000-0000-0000-0000-000000000003
+    pending_rebase:
+      added_data_files:
+        - metadata:
+            column_sizes:
+              "1": 8192
+              "2": 4096
+            format: parquet
+            lower_bounds:
+              "1":
+                - 0
+                - 1
+            nan_value_counts:
+              "1": 0
+              "2": 1
+            null_value_counts:
+              "1": 0
+              "2": 5
+            num_rows: 1000
+            partition:
+              "-1": ~
+              "1":
+                - 1
+                - 2
+              "2": []
+            partition_spec_id: 0
+            path: data/part-0001.parquet
+            size: 16384
+            sort_order_id: -2
+            upper_bounds:
+              "1":
+                - 254
+                - 255
+            value_counts:
+              "1": 1000
+              "2": 1000
+          schema_id: -7
+      added_delete_files:
+        - cardinality: 3
+          file_size: 256
+          length: 64
+          offset: 16
+          puffin_path: dv/0001.puffin
+          target_file: data/part-0001.parquet
+      base_revision: 3
+      base_snapshot_id: 987654321
+      id: 00000000-0000-0000-0000-000000000007
+      removed_data_files:
+        - data/part-0000.parquet
+      removed_delete_files:
+        - cardinality: 1
+          file_size: 256
+          length: 64
+          offset: 16
+          puffin_path: dv/0000.puffin
+          target_file: data/part-0001.parquet
+      target_schema_id: -7
+      target_snapshot_id: 987654322
     prepared_commit:
       requirements:
         - type: assert-table-uuid
@@ -154,6 +217,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       checkpoint_interval_sec: 15
       desired_revision: 8
       index_rebase_seq: 1
+      last_index_delta: ~
       lifecycle:
         state: deleting
         task:
@@ -171,6 +235,7 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
       checkpoint_interval_sec: 15
       desired_revision: 8
       index_rebase_seq: 1
+      last_index_delta: ~
       lifecycle:
         state: halted
         suspended:
@@ -181,6 +246,25 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             id: 00000000-0000-0000-0000-000000000005
             target_revision: 7
           prepared: true
+        wal_cleanup: ~
+      materialized_next: 25
+      reconciled_revision: 7
+      reconciled_snapshot_id: 987654321
+      table_ident:
+        name: events
+        namespace:
+          - analytics
+          - prod
+    table_state_halted_rebase:
+      checkpoint_interval_sec: 15
+      desired_revision: 8
+      index_rebase_seq: 1
+      last_index_delta: ~
+      lifecycle:
+        state: halted
+        suspended:
+          kind: rebase
+          rebase_id: 00000000-0000-0000-0000-000000000007
         wal_cleanup: ~
       materialized_next: 25
       reconciled_revision: 7
@@ -241,6 +325,22 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             start: 10
           schema_id: -7
           type: materialize
+        token:
+          attempt_id: 00000000-0000-0000-0000-000000000004
+          catalog_id: 00000000-0000-0000-0000-000000000001
+          table_ident:
+            name: events
+            namespace:
+              - analytics
+              - prod
+          table_uuid: 00000000-0000-0000-0000-000000000002
+          worker_id: 00000000-0000-0000-0000-000000000003
+      - eligible_at: "2023-11-14T22:13:20.123456789Z"
+        expires_at: "2023-11-14T22:13:20.123456789Z"
+        task:
+          epoch: 9
+          rebase_id: 00000000-0000-0000-0000-000000000007
+          type: rebase_index
         token:
           attempt_id: 00000000-0000-0000-0000-000000000004
           catalog_id: 00000000-0000-0000-0000-000000000001
@@ -451,7 +551,16 @@ fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error
             - prod
         table_uuid: 00000000-0000-0000-0000-000000000002
         worker_id: 00000000-0000-0000-0000-000000000003
+    wal_deletion:
+      metadata:
+        location: wal/0000000042.batch
+        schema_id: -7
+        timestamp: "2023-11-14T22:13:20.123456789Z"
+        wal_size_bytes: 4096
+      queued_at: "2023-11-14T22:13:20.123456789Z"
+      sequence: 42
     wal_state:
+      last_worker_id: 00000000-0000-0000-0000-000000000003
       materializer_epoch: 9
       next_sequence: 43
       pending_batches: 18

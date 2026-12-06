@@ -5,17 +5,33 @@ authors.workspace = true
 version.workspace = true
 license.workspace = true
 
+[features]
+test-util = [
+    "dep:iceberg-catalog-rest",
+    "dep:object_store",
+    "dep:se-iceberg",
+    "dep:se-secret-store",
+    "dep:slatedb",
+    "se-common/test-util",
+    "se-metadata/test-util",
+]
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
 iceberg.workspace = true
+iceberg-catalog-rest = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
 reqwest.workspace = true
 reqwest-middleware.workspace = true
 reqwest-tracing.workspace = true
 se-common.workspace = true
+se-iceberg = { workspace = true, features = ["test-util"], optional = true }
 se-metadata.workspace = true
+se-secret-store = { workspace = true, features = ["test-util"], optional = true }
 se-wal.workspace = true
 serde.workspace = true
+slatedb = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -23,6 +39,10 @@ uuid.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+chrono.workspace = true
 insta.workspace = true
 se-common = { workspace = true, features = ["test-util"] }
 se-iceberg = { workspace = true, features = ["test-util"] }
+se-metadata = { workspace = true, features = ["test-util"] }
+se-metadata-client = { path = ".", features = ["test-util"] }
+se-metadata-server.workspace = true

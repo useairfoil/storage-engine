@@ -1,4 +1,6 @@
 pub mod clock;
+#[cfg(feature = "test-util")]
+pub mod golden;
 pub mod id;
 pub mod name;
 pub mod object_store;

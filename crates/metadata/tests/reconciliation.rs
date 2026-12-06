@@ -9,7 +9,7 @@ use iceberg::{
     spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Struct},
     table::Table,
 };
-use se_common::clock::SystemClock;
+use se_common::clock::{MockSystemClock, SystemClock};
 use se_iceberg::testing::{CommitFault, test_table};
 use se_metadata::{
     CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, DataFileMetadata,
@@ -17,6 +17,7 @@ use se_metadata::{
     RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationOutcome,
     RestCatalogConfig, TaskClaim, TaskCompletion, TaskToken,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 struct ReconciliationFixture {
@@ -1189,6 +1190,10 @@ async fn prepare_append(
                 input.plan.target_revision.to_string(),
             ),
         ]),
+        std::sync::Arc::new(MockSystemClock::with_time(
+            table.metadata().last_updated_ms() + 1,
+        )),
+        CancellationToken::new(),
     )
     .await?;
 
@@ -1223,6 +1228,10 @@ async fn prepare_vectors(
                 input.plan.target_revision.to_string(),
             ),
         ]),
+        std::sync::Arc::new(MockSystemClock::with_time(
+            table.metadata().last_updated_ms() + 1,
+        )),
+        CancellationToken::new(),
     )
     .await?;
 

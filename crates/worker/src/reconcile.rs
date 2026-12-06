@@ -3,6 +3,7 @@ use se_metadata_client::{
     Heartbeat, PreparedCommit, ReconciliationInput, ReconciliationOutcome, ReconciliationPlan,
     TaskCompletion, TaskToken,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{instrument, warn};
 
 use crate::{Error, Result, Worker};
@@ -14,21 +15,25 @@ impl Worker {
         token: TaskToken,
         input: ReconciliationInput,
         heartbeat: Heartbeat,
+        ct: CancellationToken,
     ) -> Result<()> {
         let plan = input.plan;
 
         if let Some(commit) = input.prepared {
             // A persisted payload is canonical even if the catalog has advanced.
-            heartbeat.beat().await.map_err(Error::Heartbeat)?;
+            ct.run_until_cancelled(heartbeat.beat())
+                .await
+                .ok_or(Error::Cancelled)?
+                .map_err(Error::Heartbeat)?;
             return self
-                .submit_or_rebase(token, &plan, commit, &heartbeat)
+                .submit_or_rebase(token, &plan, commit, &heartbeat, ct)
                 .await;
         }
 
-        let table = self.load_table(&token).await?;
+        let table = self.load_table(&token, &ct).await?;
         if table.metadata().current_snapshot_id() != plan.base_snapshot_id {
             return self
-                .handle_external_snapshots(token, &table, &plan, None, &heartbeat)
+                .handle_external_snapshots(token, &table, &plan, None, &heartbeat, ct)
                 .await;
         }
 
@@ -39,10 +44,13 @@ impl Worker {
             &input.added_vectors,
             &input.removed_vectors,
             &heartbeat,
+            self.rng.clone(),
+            self.clock.clone(),
+            ct.clone(),
         )
         .await?;
 
-        self.submit_or_rebase(token, &plan, commit, &heartbeat)
+        self.submit_or_rebase(token, &plan, commit, &heartbeat, ct)
             .await
     }
 
@@ -52,19 +60,21 @@ impl Worker {
         plan: &ReconciliationPlan,
         commit: PreparedCommit,
         heartbeat: &Heartbeat,
+        ct: CancellationToken,
     ) -> Result<()> {
-        match self
-            .metadata
-            .complete_task(
+        let submitted = ct
+            .run_until_cancelled(self.metadata.complete_task(
                 token.clone(),
                 TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit.clone())),
-            )
+            ))
             .await
-        {
+            .ok_or(Error::Cancelled)?;
+
+        match submitted {
             Ok(()) => Ok(()),
             Err(se_metadata_client::Error::ReconciliationConflict) => {
-                let table = self.load_table(&token).await?;
-                self.handle_external_snapshots(token, &table, plan, Some(commit), heartbeat)
+                let table = self.load_table(&token, &ct).await?;
+                self.handle_external_snapshots(token, &table, plan, Some(commit), heartbeat, ct)
                     .await
             }
             Err(error) => Err(error.into()),
@@ -78,29 +88,38 @@ impl Worker {
         plan: &ReconciliationPlan,
         prepared: Option<PreparedCommit>,
         heartbeat: &Heartbeat,
+        ct: CancellationToken,
     ) -> Result<()> {
-        let outcome =
-            match se_reconciliation::resolve_external_snapshots(table, plan, prepared, heartbeat)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(se_reconciliation::Error::Conflict(reason)) => {
-                    warn!(
-                        catalog.id = %token.catalog_id,
-                        table.uuid = %token.table_uuid,
-                        reason,
-                        "external Iceberg snapshot cannot be rebased"
-                    );
-                    return Err(Error::Reconciliation(se_reconciliation::Error::Conflict(
-                        reason,
-                    )));
-                }
-                Err(error) => return Err(error.into()),
-            };
+        let outcome = match se_reconciliation::resolve_external_snapshots(
+            table,
+            plan,
+            prepared,
+            heartbeat,
+            ct.clone(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(se_reconciliation::Error::Conflict(reason)) => {
+                warn!(
+                    catalog.id = %token.catalog_id,
+                    table.uuid = %token.table_uuid,
+                    reason,
+                    "external Iceberg snapshot cannot be rebased"
+                );
+                return Err(Error::Reconciliation(se_reconciliation::Error::Conflict(
+                    reason,
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
 
-        self.metadata
-            .complete_task(token, TaskCompletion::Reconcile(outcome))
-            .await
-            .map_err(Into::into)
+        ct.run_until_cancelled(
+            self.metadata
+                .complete_task(token, TaskCompletion::Reconcile(outcome)),
+        )
+        .await
+        .ok_or(Error::Cancelled)?
+        .map_err(Into::into)
     }
 }

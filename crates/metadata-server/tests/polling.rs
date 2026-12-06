@@ -1,5 +1,6 @@
+mod common;
+
 use std::{
-    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -7,36 +8,18 @@ use std::{
     time::Duration,
 };
 
-use chrono::DateTime;
-use iceberg::{TableIdent, spec::FormatVersion};
-use object_store::memory::InMemory;
+use common::MetadataServerHarness;
 use reqwest::StatusCode;
-use se_common::clock::MockSystemClock;
-use se_iceberg::testing::{MockRestCatalog, test_table};
 use se_metadata::{
-    BatchMetadata, CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Metadata,
-    RestCatalogConfig, TaskFailureCode, WorkNotification,
-    http::{ClaimTaskRequest, ClaimTaskResponse, WalAppendRequest},
+    CatalogId, ClaimedTask, MaterializationResult, TaskCompletion, TaskFailureCode, TaskPolling,
+    WorkNotification,
 };
-use se_secret_store::testing::MockSecretStore;
-use slatedb::Db;
-use tokio::net::TcpListener;
 use uuid::Uuid;
-
-struct ServerHarness {
-    base_url: String,
-    client: reqwest::Client,
-    clock: Arc<MockSystemClock>,
-    catalog: MockRestCatalog,
-    metadata: Metadata,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-    server_task: tokio::task::JoinHandle<()>,
-}
 
 #[tokio::test]
 async fn wal_append_skips_future_wakeups_and_timer_wakes_single_poller_at_eligibility()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = ServerHarness::start(1_000).await?;
+    let mut harness = MetadataServerHarness::start_at(1_000).await?;
     let catalog_id = CatalogId::new("0195f0c0-0000-7000-8000-000000000001")?;
     let table_uuid = Uuid::from_u128(42);
     let ident = harness.register_table(&catalog_id, table_uuid, 3).await?;
@@ -54,6 +37,7 @@ async fn wal_append_skips_future_wakeups_and_timer_wakes_single_poller_at_eligib
         }
     });
     harness
+        .stack
         .metadata
         .subscribe_work_notifications(Arc::downgrade(&observer));
 
@@ -61,17 +45,17 @@ async fn wal_append_skips_future_wakeups_and_timer_wakes_single_poller_at_eligib
     let w1 = harness.spawn_claim(Uuid::from_u128(1));
     let w2 = harness.spawn_claim(Uuid::from_u128(2));
     let w3 = harness.spawn_claim(Uuid::from_u128(3));
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    settle_loopback().await;
 
     // First WAL append schedules materialization at t = 4s (future only); second is a no-op.
     harness
         .append_wal(&catalog_id, table_uuid, &ident, "wal/0", 100)
         .await?;
-    harness.clock.set(2_000);
+    harness.stack.clock.set(2_000);
     harness
         .append_wal(&catalog_id, table_uuid, &ident, "wal/1", 150)
         .await?;
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    settle_loopback().await;
 
     insta::assert_compact_debug_snapshot!(
         (
@@ -85,15 +69,14 @@ async fn wal_append_skips_future_wakeups_and_timer_wakes_single_poller_at_eligib
     );
 
     // Advancing clock to eligible_at (t = 4s) wakes exactly one poller via the timer.
-    harness.clock.set(4_000);
+    harness.stack.clock.set(4_000);
     wait_for_finished_count(&[&w1, &w2, &w3], 1).await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    settle_loopback().await;
 
-    let finished_at_4s = finished_count(&[&w1, &w2, &w3]);
-    assert_eq!(finished_at_4s, 1);
+    assert_eq!(finished_count(&[&w1, &w2, &w3]), 1);
 
     // Advance past the 5s long-poll deadline (t = 6s) so the two untouched pollers return None.
-    harness.clock.set(6_000);
+    harness.stack.clock.set(6_000);
     let results = [w1.await??, w2.await??, w3.await??];
     let claimed_ranges: Vec<_> = results
         .into_iter()
@@ -112,12 +95,11 @@ async fn wal_append_skips_future_wakeups_and_timer_wakes_single_poller_at_eligib
 #[tokio::test]
 async fn notify_one_baton_passes_when_multiple_tasks_are_immediately_ready()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = ServerHarness::start(1_000).await?;
+    let mut harness = MetadataServerHarness::start_at(1_000).await?;
     let catalog_id = CatalogId::new("0195f0c0-0000-7000-8000-000000000002")?;
     let table_uuid = Uuid::from_u128(99);
     let ident = harness.register_table(&catalog_id, table_uuid, 0).await?;
 
-    // Materialize batch 0 so desired_revision = 1 (> reconciled_revision = 0).
     harness
         .append_wal(&catalog_id, table_uuid, &ident, "wal/0", 64)
         .await?;
@@ -132,10 +114,11 @@ async fn notify_one_baton_passes_when_multiple_tasks_are_immediately_ready()
         return Err("expected materialize".into());
     };
     harness
+        .stack
         .metadata
         .complete_task(
             &first.claim.token,
-            se_metadata::TaskCompletion::Materialize(se_metadata::MaterializationResult {
+            TaskCompletion::Materialize(MaterializationResult {
                 range,
                 schema_id,
                 index_delta: None,
@@ -145,8 +128,7 @@ async fn notify_one_baton_passes_when_multiple_tasks_are_immediately_ready()
         )
         .await?;
 
-    // Append batch 1 and halt the table via a non-transient failure so both Materialize and
-    // Reconcile become immediately eligible together upon resume.
+    // Append batch 1 and halt the table so both Materialize and Reconcile resume together.
     harness
         .append_wal(&catalog_id, table_uuid, &ident, "wal/1", 64)
         .await?;
@@ -155,33 +137,30 @@ async fn notify_one_baton_passes_when_multiple_tasks_are_immediately_ready()
         .await?
         .ok_or("missing second materialization")?;
     harness
+        .stack
         .metadata
         .fail_task(&second.claim.token, TaskFailureCode::SchemaNotFound)
         .await?;
 
-    // Park three workers, then resume the table via HTTP.
     let w1 = harness.spawn_claim(Uuid::from_u128(21));
     let w2 = harness.spawn_claim(Uuid::from_u128(22));
     let w3 = harness.spawn_claim(Uuid::from_u128(23));
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    settle_loopback().await;
 
     let response = harness
-        .client
-        .post(format!(
-            "{}/catalogs/{catalog_id}/by-uuid/{table_uuid}/resume",
-            harness.base_url
-        ))
+        .raw
+        .post(harness.url(&format!(
+            "/catalogs/{catalog_id}/by-uuid/{table_uuid}/resume"
+        )))
         .send()
         .await?;
     assert_eq!(response.status(), StatusCode::NO_CONTENT);
 
-    // Two workers wake sequentially via notify_one baton-passing while MockSystemClock stays at 1s;
-    // the third worker stays parked until the 5s MockSystemClock deadline is reached.
     wait_for_finished_count(&[&w1, &w2, &w3], 2).await?;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    settle_loopback().await;
     assert_eq!(finished_count(&[&w1, &w2, &w3]), 2);
 
-    harness.clock.set(6_000);
+    harness.stack.clock.set(6_000);
     let mut kinds: Vec<&'static str> = [w1.await??, w2.await??, w3.await??]
         .into_iter()
         .flatten()
@@ -194,148 +173,146 @@ async fn notify_one_baton_passes_when_multiple_tasks_are_immediately_ready()
     Ok(())
 }
 
-impl ServerHarness {
-    async fn start(initial_ms: i64) -> Result<Self, Box<dyn std::error::Error>> {
-        let store = Arc::new(InMemory::new());
-        let db = Db::builder("metadata", store)
-            .with_settings(slatedb::config::Settings {
-                flush_interval: Some(Duration::from_millis(1)),
-                ..Default::default()
-            })
-            .build()
-            .await?;
-        let secrets = Arc::new(MockSecretStore::new());
-        let clock = Arc::new(MockSystemClock::with_time(initial_ms));
-        let catalog = MockRestCatalog::start().await?;
-        let metadata = Metadata::from_db(db, secrets, clock.clone()).await?;
-        let router = se_metadata_server::router(metadata.clone(), clock.clone());
+#[tokio::test]
+async fn sticky_handoff_grace_and_cancelled_waiter_forward_wakeup_without_losing_baton()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = MetadataServerHarness::start_at(1_000).await?;
+    let catalog_id = CatalogId::new("0195f0c0-0000-7000-8000-000000000003")?;
+    let table_uuid = Uuid::from_u128(77);
+    let ident = harness.register_table(&catalog_id, table_uuid, 0).await?;
+    let polling = TaskPolling::new(&harness.stack.metadata, harness.stack.system_clock());
 
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await;
-        });
+    let preferred_worker = Uuid::from_u128(100);
+    let other_worker = Uuid::from_u128(200);
+    let backup_worker = Uuid::from_u128(300);
 
-        Ok(Self {
-            base_url: format!("http://{addr}"),
-            client: reqwest::Client::new(),
-            clock,
-            catalog,
-            metadata,
-            shutdown: Some(tx),
-            server_task,
-        })
+    // 1. `preferred_worker` claims and completes batch 0, establishing sticky affinity.
+    harness
+        .append_wal(&catalog_id, table_uuid, &ident, "wal/0", 64)
+        .await?;
+    let first = polling
+        .claim(&harness.stack.metadata, preferred_worker)
+        .await?
+        .ok_or("expected initial claim")?;
+    let ClaimedTask::Materialize {
+        range, schema_id, ..
+    } = first.claim.task
+    else {
+        return Err("expected materialize".into());
+    };
+    let first_attempt = first.claim.token.attempt_id;
+    harness
+        .stack
+        .metadata
+        .complete_task(
+            &first.claim.token,
+            TaskCompletion::Materialize(MaterializationResult {
+                range,
+                schema_id,
+                index_delta: Some(first_attempt),
+                data_files: Vec::new(),
+                deletion_vectors: Vec::new(),
+            }),
+        )
+        .await?;
+
+    // 2. Park `other_worker`, then append batch 1 at t = 1s. Sticky 500ms grace holds back `other_worker`
+    //    at +499ms, then wakes `other_worker` via timer at +500ms.
+    let meta_other = harness.stack.metadata.clone();
+    let poll_other = polling.clone();
+    let other_task = tokio::spawn(async move { poll_other.claim(&meta_other, other_worker).await });
+    yield_many(8).await;
+
+    harness
+        .append_wal(&catalog_id, table_uuid, &ident, "wal/1", 64)
+        .await?;
+    yield_many(8).await;
+    let premature_at_1000 = other_task.is_finished();
+
+    harness.stack.advance(Duration::from_millis(499)).await;
+    yield_many(8).await;
+    let premature_at_1499 = other_task.is_finished();
+
+    harness.stack.advance(Duration::from_millis(1)).await;
+    let grace_claimed = other_task
+        .await??
+        .ok_or("expected claim after 500ms grace")?;
+    let ClaimedTask::Materialize {
+        range: r2,
+        schema_id: s2,
+        ..
+    } = grace_claimed.claim.task
+    else {
+        return Err("expected materialize".into());
+    };
+    harness
+        .stack
+        .metadata
+        .complete_task(
+            &grace_claimed.claim.token,
+            TaskCompletion::Materialize(MaterializationResult {
+                range: r2,
+                schema_id: s2,
+                index_delta: None,
+                data_files: Vec::new(),
+                deletion_vectors: Vec::new(),
+            }),
+        )
+        .await?;
+
+    // 3. Park two non-preferred workers, advance past sticky grace on a new table without affinity,
+    //    and drop the first woken future before it polls so `WaiterRegistration::drop` forwards the wakeup.
+    let fresh_uuid = Uuid::from_u128(78);
+    let fresh_ident = harness.register_table(&catalog_id, fresh_uuid, 0).await?;
+
+    let mut aborted_claim = Box::pin(polling.claim(&harness.stack.metadata, Uuid::from_u128(400)));
+    assert!(futures_poll_once(&mut aborted_claim).await.is_none());
+
+    let meta_backup = harness.stack.metadata.clone();
+    let poll_backup = polling.clone();
+    let backup_task =
+        tokio::spawn(async move { poll_backup.claim(&meta_backup, backup_worker).await });
+    yield_many(8).await;
+
+    // Trigger a single ready-now notification (waking `aborted_claim`), then drop `aborted_claim`
+    // without polling it — its Drop impl must forward the baton to `backup_task`.
+    harness
+        .append_wal(&catalog_id, fresh_uuid, &fresh_ident, "wal/0", 32)
+        .await?;
+    drop(aborted_claim);
+
+    let forwarded = backup_task.await??.is_some();
+
+    insta::assert_yaml_snapshot!(
+        (premature_at_1000, premature_at_1499, grace_claimed.claim.token.worker_id == other_worker, forwarded),
+        @"
+    - false
+    - false
+    - true
+    - true
+    "
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
+async fn settle_loopback() {
+    tokio::time::sleep(Duration::from_millis(15)).await;
+}
+
+async fn yield_many(count: usize) {
+    for _ in 0..count {
+        tokio::task::yield_now().await;
     }
+}
 
-    async fn register_table(
-        &self,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        checkpoint_interval_sec: u64,
-    ) -> Result<TableIdent, Box<dyn std::error::Error>> {
-        let ident = TableIdent::from_strs(["test", &table_uuid.to_string()])?;
-        let table = test_table(
-            ident.clone(),
-            table_uuid,
-            FormatVersion::V3,
-            HashMap::from([(
-                CHECKPOINT_INTERVAL_PROPERTY.into(),
-                checkpoint_interval_sec.to_string(),
-            )]),
-        )?;
-        self.catalog.put_table(table);
-
-        if self.metadata.get_catalog(catalog_id).await?.is_none() {
-            self.metadata
-                .create_catalog(
-                    catalog_id.clone(),
-                    CatalogConfig::Rest(RestCatalogConfig {
-                        uri: self.catalog.uri(),
-                        warehouse: None,
-                        properties: HashMap::new(),
-                    }),
-                )
-                .await?;
-        }
-        self.metadata.resolve_table(catalog_id, &ident).await?;
-        Ok(ident)
-    }
-
-    async fn append_wal(
-        &self,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        table_ident: &TableIdent,
-        location: &str,
-        wal_size_bytes: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let response = self
-            .client
-            .post(format!(
-                "{}/catalogs/{catalog_id}/by-uuid/{table_uuid}/wal",
-                self.base_url
-            ))
-            .json(&WalAppendRequest {
-                table_ident: table_ident.clone(),
-                batch: BatchMetadata {
-                    schema_id: 0,
-                    location: location.into(),
-                    timestamp: DateTime::UNIX_EPOCH,
-                    wal_size_bytes,
-                },
-            })
-            .send()
-            .await?;
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        Ok(())
-    }
-
-    fn spawn_claim(
-        &self,
-        worker_id: Uuid,
-    ) -> tokio::task::JoinHandle<Result<Option<ClaimTaskResponse>, reqwest::Error>> {
-        let client = self.client.clone();
-        let url = format!("{}/tasks/claim", self.base_url);
-        tokio::spawn(async move {
-            client
-                .post(url)
-                .json(&ClaimTaskRequest { worker_id })
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Option<ClaimTaskResponse>>()
-                .await
-        })
-    }
-
-    async fn claim_now(
-        &self,
-        worker_id: Uuid,
-    ) -> Result<Option<ClaimTaskResponse>, Box<dyn std::error::Error>> {
-        Ok(self
-            .client
-            .post(format!("{}/tasks/claim", self.base_url))
-            .json(&ClaimTaskRequest { worker_id })
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
-    }
-
-    async fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.server_task).await;
-        self.metadata.close().await?;
-        Ok(())
-    }
+async fn futures_poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+    std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *fut).poll(cx) {
+        std::task::Poll::Ready(val) => std::task::Poll::Ready(Some(val)),
+        std::task::Poll::Pending => std::task::Poll::Ready(None),
+    })
+    .await
 }
 
 fn finished_count<T>(handles: &[&tokio::task::JoinHandle<T>]) -> usize {
@@ -355,7 +332,7 @@ async fn wait_for_finished_count<T>(
             )
             .into());
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     Ok(())
 }

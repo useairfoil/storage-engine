@@ -1,44 +1,31 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
+mod common;
+
+use std::collections::HashMap;
 
 use chrono::DateTime;
+use common::MetadataServerHarness;
 use iceberg::{
     TableIdent, TableRequirement, TableUpdate,
     spec::{
-        FormatVersion, MAIN_BRANCH, Operation, Snapshot, SnapshotReference, SnapshotRetention,
-        Summary,
+        DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, MAIN_BRANCH, Operation,
+        Snapshot, SnapshotReference, SnapshotRetention, Struct, Summary,
     },
 };
-use object_store::memory::InMemory;
-use reqwest::Url;
-use se_common::clock::MockSystemClock;
-use se_iceberg::testing::{MockRestCatalog, test_table};
+use se_iceberg::testing::{commit_external_replace, test_table};
 use se_metadata::{
-    BatchMetadata, CatalogConfig, CatalogId, ClaimedTask, DataFileMetadata, MaterializationResult,
-    Metadata, PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationOutcome,
-    RestCatalogConfig, TablePatch, TaskCompletion, TaskToken, WalRange,
+    BatchMetadata, CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask,
+    DataFileMetadata, MaterializationResult, PreparedCommit, RECONCILIATION_ID_PROPERTY,
+    REVISION_PROPERTY, ReconciliationOutcome, RestCatalogConfig, TablePatch, TaskCompletion,
+    TaskFailureCode, TaskToken, WalRange,
     http::{CatalogPayload, CompleteTaskRequest, ErrorBody, WalAppendRequest},
 };
-use se_metadata_client::{HttpMetadataClient, MetadataClient};
-use se_secret_store::testing::MockSecretStore;
-use slatedb::Db;
-use tokio::net::TcpListener;
+use se_metadata_client::MetadataClient;
 use uuid::Uuid;
-
-struct ErrorHarness {
-    base_url: Url,
-    raw: reqwest::Client,
-    client: HttpMetadataClient,
-    clock: Arc<MockSystemClock>,
-    catalog: MockRestCatalog,
-    metadata: Metadata,
-    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
-    server_task: tokio::task::JoinHandle<()>,
-}
 
 #[tokio::test]
 async fn structured_http_error_codes_disambiguate_404_409_and_400_responses()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = ErrorHarness::start().await?;
+    let mut harness = MetadataServerHarness::start().await?;
     let catalog_id = CatalogId::new("0195f0c0-0000-7000-8000-000000000001")?;
     let missing_catalog = CatalogId::new("0195f0c0-0000-7000-8000-000000000002")?;
 
@@ -48,11 +35,12 @@ async fn structured_http_error_codes_disambiguate_404_409_and_400_responses()
     let invalid_catalog_id = harness.get_error("/catalogs/not-a-uuid").await?;
 
     let config = CatalogConfig::Rest(RestCatalogConfig {
-        uri: harness.catalog.uri(),
+        uri: harness.stack.server.uri(),
         warehouse: None,
         properties: HashMap::new(),
     });
     harness
+        .stack
         .metadata
         .create_catalog(catalog_id.clone(), config.clone())
         .await?;
@@ -81,19 +69,23 @@ async fn structured_http_error_codes_disambiguate_404_409_and_400_responses()
     let other_uuid = Uuid::from_u128(11);
     let ident = TableIdent::from_strs(["test", "events"])?;
     let other_ident = TableIdent::from_strs(["test", "other"])?;
-    harness.catalog.put_table(test_table(
+    harness.stack.server.put_table(test_table(
         ident.clone(),
         table_uuid,
         FormatVersion::V3,
         HashMap::new(),
     )?);
-    harness.catalog.put_table(test_table(
+    harness.stack.server.put_table(test_table(
         other_ident.clone(),
         other_uuid,
         FormatVersion::V3,
         HashMap::new(),
     )?);
-    harness.metadata.resolve_table(&catalog_id, &ident).await?;
+    harness
+        .stack
+        .metadata
+        .resolve_table(&catalog_id, &ident)
+        .await?;
 
     let ident_mismatch = harness
         .post_error(
@@ -144,6 +136,7 @@ async fn structured_http_error_codes_disambiguate_404_409_and_400_responses()
         .await?;
 
     harness
+        .stack
         .metadata
         .delete_table(&catalog_id, table_uuid)
         .await?;
@@ -214,26 +207,330 @@ async fn structured_http_error_codes_disambiguate_404_409_and_400_responses()
 }
 
 #[tokio::test]
+async fn remaining_http_error_codes_and_internal_500_redaction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut harness = MetadataServerHarness::start().await?;
+    let catalog_id = CatalogId::new("0195f0c0-0000-7000-8000-000000000010")?;
+    harness
+        .stack
+        .metadata
+        .create_catalog(
+            catalog_id.clone(),
+            CatalogConfig::Rest(RestCatalogConfig {
+                uri: harness.stack.server.uri(),
+                warehouse: None,
+                properties: HashMap::new(),
+            }),
+        )
+        .await?;
+
+    // 400 reserved_catalog_property
+    let reserved_prop = harness
+        .post_error(
+            "/catalogs",
+            &CatalogPayload {
+                id: "0195f0c0-0000-7000-8000-000000000011".into(),
+                config: CatalogConfig::Rest(RestCatalogConfig {
+                    uri: harness.stack.server.uri(),
+                    warehouse: None,
+                    properties: HashMap::from([("uri".into(), "http://evil".into())]),
+                }),
+            },
+        )
+        .await?;
+
+    // 422 catalog_probe_failed
+    harness
+        .stack
+        .server
+        .require_header("x-auth", "required-token");
+    let probe_failed = harness
+        .post_error(
+            "/catalogs",
+            &CatalogPayload {
+                id: "0195f0c0-0000-7000-8000-000000000012".into(),
+                config: CatalogConfig::Rest(RestCatalogConfig {
+                    uri: harness.stack.server.uri(),
+                    warehouse: None,
+                    properties: HashMap::new(),
+                }),
+            },
+        )
+        .await?;
+    harness.stack.server.clear_required_header();
+
+    // 400 invalid_checkpoint_interval
+    let bad_interval_ident = TableIdent::from_strs(["test", "bad_interval"])?;
+    harness.stack.server.put_table(test_table(
+        bad_interval_ident,
+        Uuid::from_u128(50),
+        FormatVersion::V3,
+        HashMap::from([(CHECKPOINT_INTERVAL_PROPERTY.into(), "9999".into())]),
+    )?);
+    let invalid_checkpoint = harness
+        .get_error(&format!("/catalogs/{catalog_id}/tables/test/bad_interval"))
+        .await?;
+
+    // 400 invalid_request & 422 unsupported_reconciliation wire mappings
+    let (invalid_req_status, invalid_req_body) =
+        ErrorBody::from_metadata_error(&se_metadata::Error::Iceberg(iceberg::Error::new(
+            iceberg::ErrorKind::DataInvalid,
+            "invalid table identifier",
+        )));
+    let invalid_request = (invalid_req_status, invalid_req_body.code);
+    let (unsup_status, unsup_body) =
+        ErrorBody::from_metadata_error(&se_metadata::Error::UnsupportedReconciliation);
+    let unsupported_reconciliation = (unsup_status, unsup_body.code);
+
+    // Drive a table into an active Reconcile claim to test `400 invalid_prepared_commit`,
+    // `412 reconciliation_conflict`, and `409 table_halted`.
+    let table_uuid = Uuid::from_u128(51);
+    let ident = harness.register_table(&catalog_id, table_uuid, 0).await?;
+    let base_table = harness.stack.server.table(&ident).ok_or("missing table")?;
+    harness
+        .append_wal(&catalog_id, table_uuid, &ident, "wal/0", 64)
+        .await?;
+
+    let mat = harness
+        .claim_now(Uuid::from_u128(1))
+        .await?
+        .ok_or("missing mat claim")?
+        .claim;
+    harness
+        .client
+        .complete_task(
+            mat.token,
+            TaskCompletion::Materialize(MaterializationResult {
+                range: WalRange { start: 0, end: 1 },
+                schema_id: 0,
+                index_delta: None,
+                data_files: vec![DataFileMetadata {
+                    path: "memory://51/data/0.parquet".into(),
+                    format: DataFileFormat::Parquet,
+                    size: 64,
+                    num_rows: 1,
+                    partition_spec_id: 0,
+                    partition: Default::default(),
+                    sort_order_id: None,
+                    column_sizes: Default::default(),
+                    value_counts: Default::default(),
+                    null_value_counts: Default::default(),
+                    nan_value_counts: Default::default(),
+                    lower_bounds: Default::default(),
+                    upper_bounds: Default::default(),
+                }],
+                deletion_vectors: Vec::new(),
+            }),
+        )
+        .await?;
+
+    harness.stack.clock.set(7_000);
+    let rec = harness
+        .claim_now(Uuid::from_u128(1))
+        .await?
+        .ok_or("missing rec claim")?
+        .claim;
+    let ClaimedTask::Reconcile(rec_input) = rec.task else {
+        return Err("expected reconcile".into());
+    };
+
+    let invalid_prepared = harness
+        .post_error(
+            "/tasks/complete",
+            &CompleteTaskRequest {
+                token: rec.token.clone(),
+                completion: TaskCompletion::Reconcile(ReconciliationOutcome::Commit(
+                    PreparedCommit {
+                        updates: Vec::new(),
+                        requirements: Vec::new(),
+                    },
+                )),
+            },
+        )
+        .await?;
+
+    // Advance the external Iceberg snapshot so `complete_reconciliation` sees a base mismatch -> 412.
+    let ext_file = DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path("memory://51/data/ext.parquet".to_owned())
+        .file_format(DataFileFormat::Parquet)
+        .partition(Struct::empty())
+        .partition_spec_id(0)
+        .record_count(1)
+        .file_size_in_bytes(64)
+        .build()?;
+    commit_external_replace(
+        &harness.stack.catalog,
+        &base_table,
+        vec![ext_file],
+        Vec::new(),
+        harness.stack.rng.clone(),
+    )
+    .await?;
+
+    let valid_snapshot = Snapshot::builder()
+        .with_snapshot_id(77)
+        .with_sequence_number(1)
+        .with_timestamp_ms(7_000)
+        .with_manifest_list("memory://51/metadata/list.avro")
+        .with_row_range(0, 1)
+        .with_summary(Summary {
+            operation: Operation::Append,
+            additional_properties: HashMap::from([
+                (
+                    RECONCILIATION_ID_PROPERTY.into(),
+                    rec_input.plan.id.to_string(),
+                ),
+                (
+                    REVISION_PROPERTY.into(),
+                    rec_input.plan.target_revision.to_string(),
+                ),
+            ]),
+        })
+        .with_schema_id(0)
+        .build();
+    let valid_commit = PreparedCommit {
+        updates: vec![
+            TableUpdate::AddSnapshot {
+                snapshot: valid_snapshot,
+            },
+            TableUpdate::SetSnapshotRef {
+                ref_name: MAIN_BRANCH.into(),
+                reference: SnapshotReference::new(77, SnapshotRetention::branch(None, None, None)),
+            },
+        ],
+        requirements: vec![
+            TableRequirement::UuidMatch { uuid: table_uuid },
+            TableRequirement::RefSnapshotIdMatch {
+                r#ref: MAIN_BRANCH.into(),
+                snapshot_id: None,
+            },
+            TableRequirement::CurrentSchemaIdMatch {
+                current_schema_id: 0,
+            },
+        ],
+    };
+    let reconciliation_conflict = harness
+        .post_error(
+            "/tasks/complete",
+            &CompleteTaskRequest {
+                token: rec.token.clone(),
+                completion: TaskCompletion::Reconcile(ReconciliationOutcome::Commit(valid_commit)),
+            },
+        )
+        .await?;
+
+    // Halt the table via non-transient failure -> WAL append returns `409 table_halted`.
+    harness
+        .client
+        .fail_task(rec.token, TaskFailureCode::SchemaNotFound)
+        .await?;
+    let table_halted = harness
+        .post_error(
+            &format!("/catalogs/{catalog_id}/by-uuid/{table_uuid}/wal"),
+            &WalAppendRequest {
+                table_ident: ident,
+                batch: BatchMetadata {
+                    schema_id: 0,
+                    location: "wal/2".into(),
+                    timestamp: DateTime::UNIX_EPOCH,
+                    wal_size_bytes: 64,
+                },
+            },
+        )
+        .await?;
+
+    // Backend secret store write failure -> 500 InternalError with redacted body message.
+    harness.stack.secrets.fail_puts(true);
+    let raw_500 = harness
+        .raw
+        .post(harness.url("/catalogs"))
+        .json(&CatalogPayload {
+            id: "0195f0c0-0000-7000-8000-000000000099".into(),
+            config: CatalogConfig::Rest(RestCatalogConfig {
+                uri: harness.stack.server.uri(),
+                warehouse: None,
+                properties: HashMap::from([("credential".into(), "super-secret-value".into())]),
+            }),
+        })
+        .send()
+        .await?;
+    harness.stack.secrets.fail_puts(false);
+    let status_500 = raw_500.status().as_u16();
+    let body_500: ErrorBody = raw_500.json().await?;
+
+    insta::assert_yaml_snapshot!(
+        (
+            vec![
+                ("reserved_prop", reserved_prop),
+                ("probe_failed", probe_failed),
+                ("invalid_checkpoint", invalid_checkpoint),
+                ("invalid_request", invalid_request),
+                ("unsupported_reconciliation", unsupported_reconciliation),
+                ("invalid_prepared", invalid_prepared),
+                ("reconciliation_conflict", reconciliation_conflict),
+                ("table_halted", table_halted),
+            ],
+            status_500,
+            body_500,
+        ),
+        @"
+    - - - reserved_prop
+        - - 400
+          - reserved_catalog_property
+      - - probe_failed
+        - - 422
+          - catalog_probe_failed
+      - - invalid_checkpoint
+        - - 400
+          - invalid_checkpoint_interval
+      - - invalid_request
+        - - 400
+          - invalid_request
+      - - unsupported_reconciliation
+        - - 422
+          - unsupported_reconciliation
+      - - invalid_prepared
+        - - 400
+          - invalid_prepared_commit
+      - - reconciliation_conflict
+        - - 412
+          - reconciliation_conflict
+      - - table_halted
+        - - 409
+          - table_halted
+    - 500
+    - code: internal_error
+      error: internal server error
+    "
+    );
+
+    harness.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_reconcile()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = ErrorHarness::start().await?;
+    let mut harness = MetadataServerHarness::start().await?;
     let catalog_id = CatalogId::new("0195f0c0-0000-7000-8000-000000000001")?;
     let missing_catalog = CatalogId::new("0195f0c0-0000-7000-8000-000000000002")?;
     let ident = TableIdent::from_strs(["test", "orders"])?;
     let table_uuid = Uuid::from_u128(42);
 
-    harness.catalog.put_table(test_table(
+    harness.stack.server.put_table(test_table(
         ident.clone(),
         table_uuid,
         FormatVersion::V3,
         HashMap::new(),
     )?);
     harness
+        .stack
         .metadata
         .create_catalog(
             catalog_id.clone(),
             CatalogConfig::Rest(RestCatalogConfig {
-                uri: harness.catalog.uri(),
+                uri: harness.stack.server.uri(),
                 warehouse: None,
                 properties: HashMap::new(),
             }),
@@ -264,6 +561,7 @@ async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_r
 
     harness.client.resolve_table(&catalog_id, &ident).await?;
     harness
+        .stack
         .metadata
         .wal_append(
             &catalog_id,
@@ -276,7 +574,7 @@ async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_r
         )
         .await?;
 
-    harness.clock.set(61_000);
+    harness.stack.clock.set(61_000);
     let mat_claim = harness
         .client
         .claim_task(Uuid::from_u128(1))
@@ -293,7 +591,7 @@ async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_r
                 index_delta: None,
                 data_files: vec![DataFileMetadata {
                     path: "s3://bucket/data/0.parquet".into(),
-                    format: iceberg::spec::DataFileFormat::Parquet,
+                    format: DataFileFormat::Parquet,
                     size: 128,
                     num_rows: 1,
                     partition_spec_id: 0,
@@ -311,7 +609,7 @@ async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_r
         )
         .await?;
 
-    harness.clock.set(67_000);
+    harness.stack.clock.set(67_000);
     let rec_claim = harness
         .client
         .claim_task(Uuid::from_u128(1))
@@ -323,7 +621,7 @@ async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_r
         panic!("expected reconcile claim");
     };
 
-    harness.metadata.delete_catalog(&catalog_id).await?;
+    harness.stack.metadata.delete_catalog(&catalog_id).await?;
 
     let snapshot = Snapshot::builder()
         .with_snapshot_id(1)
@@ -392,90 +690,4 @@ async fn metadata_client_preserves_catalog_not_found_across_resolve_update_and_r
 
     harness.shutdown().await?;
     Ok(())
-}
-
-impl ErrorHarness {
-    async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-        let store = Arc::new(InMemory::new());
-        let db = Db::builder("metadata", store)
-            .with_settings(slatedb::config::Settings {
-                flush_interval: Some(Duration::from_millis(1)),
-                ..Default::default()
-            })
-            .build()
-            .await?;
-        let secrets = Arc::new(MockSecretStore::new());
-        let clock = Arc::new(MockSystemClock::with_time(1_000));
-        let catalog = MockRestCatalog::start().await?;
-        let metadata = Metadata::from_db(db, secrets, clock.clone()).await?;
-        let router = se_metadata_server::router(metadata.clone(), clock.clone());
-
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    let _ = rx.await;
-                })
-                .await;
-        });
-
-        let base_url = Url::parse(&format!("http://{addr}"))?;
-        Ok(Self {
-            client: HttpMetadataClient::new(base_url.clone()),
-            base_url,
-            raw: reqwest::Client::new(),
-            clock,
-            catalog,
-            metadata,
-            shutdown: Some(tx),
-            server_task,
-        })
-    }
-
-    async fn get_error(
-        &self,
-        path: &str,
-    ) -> Result<(u16, se_metadata::http::ErrorCode), Box<dyn std::error::Error>> {
-        let response = self.raw.get(self.url(path)).send().await?;
-        let status = response.status().as_u16();
-        let body: ErrorBody = response.json().await?;
-        Ok((status, body.code))
-    }
-
-    async fn post_error<B: serde::Serialize>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<(u16, se_metadata::http::ErrorCode), Box<dyn std::error::Error>> {
-        let response = self.raw.post(self.url(path)).json(body).send().await?;
-        let status = response.status().as_u16();
-        let parsed: ErrorBody = response.json().await?;
-        Ok((status, parsed.code))
-    }
-
-    async fn patch_error<B: serde::Serialize>(
-        &self,
-        path: &str,
-        body: &B,
-    ) -> Result<(u16, se_metadata::http::ErrorCode), Box<dyn std::error::Error>> {
-        let response = self.raw.patch(self.url(path)).json(body).send().await?;
-        let status = response.status().as_u16();
-        let parsed: ErrorBody = response.json().await?;
-        Ok((status, parsed.code))
-    }
-
-    fn url(&self, path: &str) -> String {
-        format!("{}{path}", self.base_url.as_str().trim_end_matches('/'))
-    }
-
-    async fn shutdown(&mut self) -> Result<(), Box<dyn std::error::Error>> {
-        if let Some(tx) = self.shutdown.take() {
-            let _ = tx.send(());
-        }
-        let _ = (&mut self.server_task).await;
-        self.metadata.close().await?;
-        Ok(())
-    }
 }

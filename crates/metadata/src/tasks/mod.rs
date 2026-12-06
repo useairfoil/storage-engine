@@ -96,13 +96,11 @@ pub enum ClaimedTask {
         epoch: u64,
         range: WalRange,
         schema_id: i32,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         last_index_delta: Option<AcceptedIndexDelta>,
     },
     RebaseIndex {
         epoch: u64,
         applied_through: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         last_index_delta: Option<AcceptedIndexDelta>,
         rebase: PendingRebase,
     },
@@ -118,13 +116,13 @@ pub struct TaskClaim {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TaskClaimAttempt {
-    pub claim: TaskClaim,
-    pub has_more_ready: bool,
+pub(crate) struct TaskClaimAttempt {
+    pub(crate) claim: TaskClaim,
+    pub(crate) has_more_ready: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub enum PollClaimOutcome {
+pub(crate) enum PollClaimOutcome {
     Claimed(Box<TaskClaimAttempt>),
     Idle {
         next_grace_at: Option<DateTime<Utc>>,
@@ -139,11 +137,11 @@ pub struct WorkNotification {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReadyWorkSchedule {
-    pub has_ready_now: bool,
-    pub first_ready_at: Option<DateTime<Utc>>,
-    pub next_eligible_at: Option<DateTime<Utc>>,
-    pub preferred_worker: Option<Uuid>,
+pub(crate) struct ReadyWorkSchedule {
+    pub(crate) has_ready_now: bool,
+    pub(crate) first_ready_at: Option<DateTime<Utc>>,
+    pub(crate) next_eligible_at: Option<DateTime<Utc>>,
+    pub(crate) preferred_worker: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,25 +183,17 @@ enum SelectedTarget {
 impl Metadata {
     /// Claims eligible work with its task input, returning any existing live claim on repeated calls.
     pub async fn claim_task(&self, worker_id: Uuid) -> Result<Option<TaskClaim>> {
-        Ok(self
-            .try_claim_task(worker_id)
-            .await?
-            .map(|attempt| attempt.claim))
-    }
-
-    /// Claims eligible work up to `now` and reports whether additional ready entries remain queued.
-    pub async fn try_claim_task(&self, worker_id: Uuid) -> Result<Option<TaskClaimAttempt>> {
         match self
             .try_claim_task_with_grace(worker_id, TimeDelta::zero())
             .await?
         {
-            PollClaimOutcome::Claimed(attempt) => Ok(Some(*attempt)),
+            PollClaimOutcome::Claimed(attempt) => Ok(Some(attempt.claim)),
             PollClaimOutcome::Idle { .. } => Ok(None),
         }
     }
 
     /// Claims eligible work while giving sticky materializer workers `sticky_grace` before stealing.
-    pub async fn try_claim_task_with_grace(
+    pub(crate) async fn try_claim_task_with_grace(
         &self,
         worker_id: Uuid,
         sticky_grace: TimeDelta,
@@ -266,7 +256,7 @@ impl Metadata {
                 .await?
                 .ok_or(Error::InvalidTaskState)?;
             let Some(inspection) =
-                machine.inspect_claim(target.kind, now, || rand::rng().gen_uuid())?
+                machine.inspect_claim(target.kind, now, || self.rng.rng().gen_uuid())?
             else {
                 return Ok(TxOutcome::Abort(PollClaimOutcome::Idle {
                     next_grace_at: None,
@@ -326,12 +316,13 @@ impl Metadata {
                             )
                         }
                         Err(Error::UnsupportedReconciliation) => {
+                            let attempt_id = self.rng.rng().gen_uuid();
                             let token = TaskToken {
                                 worker_id,
                                 catalog_id: target.catalog_id.clone(),
                                 table_uuid: target.table_uuid,
                                 table_ident: machine.state().table_ident.clone(),
-                                attempt_id: rand::rng().gen_uuid(),
+                                attempt_id,
                             };
                             machine.assign(
                                 target.kind,
@@ -399,12 +390,13 @@ impl Metadata {
                 }
             };
 
+            let attempt_id = self.rng.rng().gen_uuid();
             let token = TaskToken {
                 worker_id,
                 catalog_id: target.catalog_id.clone(),
                 table_uuid: target.table_uuid,
                 table_ident: machine.state().table_ident.clone(),
-                attempt_id: rand::rng().gen_uuid(),
+                attempt_id,
             };
             let expires_at = now + LEASE_DURATION;
             let assignment = TaskAssignment {
@@ -436,7 +428,7 @@ impl Metadata {
     }
 
     /// Inspects the head of the ready-work index on a read-only snapshot without loading table state.
-    pub async fn peek_ready_work(&self) -> Result<ReadyWorkSchedule> {
+    pub(crate) async fn peek_ready_work(&self) -> Result<ReadyWorkSchedule> {
         let snapshot = self.db.snapshot().await?;
         let now = self.clock.now();
         let scan = ReadyWorkKey::scan();
@@ -492,6 +484,43 @@ impl Metadata {
             next_eligible_at,
             preferred_worker,
         })
+    }
+
+    /// Returns the next virtual timestamp to advance to when no live worker holds an active lease.
+    #[cfg(feature = "test-util")]
+    pub async fn next_idle_wakeup(
+        &self,
+        live_workers: &[Uuid],
+        sticky_grace: TimeDelta,
+    ) -> Result<Option<DateTime<Utc>>> {
+        let snapshot = self.db.snapshot().await?;
+        let now = self.clock.now();
+
+        for &worker_id in live_workers {
+            let key = WorkerAssignmentKey { worker_id }.encode();
+            if let Some(bytes) = snapshot.get(&key).await? {
+                let assignment: TaskAssignment = decode(&bytes)?;
+                if assignment.expires_at > now {
+                    return Ok(None);
+                }
+            }
+        }
+
+        let scan = ReadyWorkKey::scan();
+        let mut entries = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let Some(first) = entries.next().await? else {
+            return Ok(None);
+        };
+
+        let first_at = ReadyWorkKey::decode_timestamp(&first.key)?;
+        if first_at > now {
+            return Ok(Some(first_at));
+        }
+        if first_at + sticky_grace > now {
+            return Ok(Some(first_at + sticky_grace));
+        }
+
+        Ok(Some(now + TimeDelta::seconds(1)))
     }
 
     /// Renews the current attempt without allowing an expired worker to regain ownership.

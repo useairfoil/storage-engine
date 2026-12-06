@@ -5,7 +5,7 @@ use se::{
     cmd::{DbgWalArgs, DevArgs, FlightArgs, MetadataArgs, SqlArgs, WorkerArgs},
     handle_shutdown_signal,
 };
-use se_common::clock::DefaultSystemClock;
+use se_common::{clock::DefaultSystemClock, rand::SeRand};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
@@ -35,6 +35,7 @@ enum Command {
 
 #[tokio::main]
 pub async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rng = Arc::new(SeRand::default());
     let clock: Arc<_> = DefaultSystemClock::default().into();
 
     se_observability::init_observability(
@@ -53,11 +54,11 @@ pub async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Metadata(args) => args.run(clock, ct).await?,
-        Command::Flight(args) => args.run(clock, ct).await?,
-        Command::Dev(args) => args.run(clock, ct).await?,
-        Command::Worker(args) => args.run(clock, ct).await?,
-        Command::DbgWal(args) => args.run(clock.as_ref(), ct).await?,
+        Command::Metadata(args) => args.run(rng, clock, ct).await?,
+        Command::Flight(args) => args.run(rng, clock, ct).await?,
+        Command::Dev(args) => args.run(rng, clock, ct).await?,
+        Command::Worker(args) => args.run(rng, clock, ct).await?,
+        Command::DbgWal(args) => args.run(clock, ct).await?,
         Command::Sql(args) => args.run(ct).await?,
     }
 

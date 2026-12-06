@@ -14,7 +14,7 @@ use std::{sync::Arc, time::Duration};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, path::Path};
-use se_common::clock::SystemClock;
+use se_common::{clock::SystemClock, rand::SeRand};
 use se_metadata::{
     AcceptedIndexDelta, DeletionVectorMetadata, IndexDelta, IndexRebaseDelta,
     MaterializationResult, RebaseResult,
@@ -104,6 +104,7 @@ impl TableIndex {
         path: impl Into<Path>,
         store: Arc<dyn ObjectStore>,
         epoch: u64,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
     ) -> Result<Self> {
         let path = path.into();
@@ -122,6 +123,7 @@ impl TableIndex {
                 }),
                 ..Default::default()
             })
+            .with_seed(rng.seed())
             .with_system_clock(clock)
             .build()
             .await?;
@@ -164,7 +166,7 @@ impl TableIndex {
 
         if epoch > previous {
             tx.put(key, encode(&EpochValue { epoch }))?;
-            commit(tx).await?;
+            commit(&self.db, tx).await?;
         }
         self.epoch = epoch;
         Ok(())
@@ -212,7 +214,7 @@ impl TableIndex {
         state.identifiers = Some(delta.identifiers);
         state.applied_through = accepted.range.end;
         tx.put(state_key(), encode(&state))?;
-        commit(tx).await
+        commit(&self.db, tx).await
     }
 
     /// Atomically applies an accepted external rewrite rebase delta and advances the rebase sequence.
@@ -243,7 +245,7 @@ impl TableIndex {
         tx.delete(header_key)?;
         state.rebase_seq = accepted.seq;
         tx.put(state_key(), encode(&state))?;
-        commit(tx).await
+        commit(&self.db, tx).await
     }
 
     /// Closes the table writer without discarding prepared or accepted state.
@@ -256,6 +258,7 @@ impl TableIndex {
     pub async fn fence_for_delete(
         path: impl Into<Path>,
         store: Arc<dyn ObjectStore>,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
     ) {
         let path = path.into();
@@ -272,6 +275,7 @@ impl TableIndex {
         }
 
         if let Ok(db) = Db::builder(path, store)
+            .with_seed(rng.seed())
             .with_system_clock(clock)
             .build()
             .await
@@ -353,7 +357,7 @@ impl TableIndex {
         }
 
         tx.put(key, encode(&EpochValue { epoch: self.epoch }))?;
-        commit(tx).await
+        commit(&self.db, tx).await
     }
 
     async fn transaction(&self) -> Result<DbTransaction> {
@@ -518,7 +522,7 @@ impl DeltaStager<'_> {
         }
 
         tx.put(key, encode(&header))?;
-        commit(tx).await?;
+        commit(&self.index.db, tx).await?;
         // TODO: Reclaim rejected deltas and orphan files once metadata proves they cannot commit.
         Ok(header.result)
     }
@@ -564,7 +568,7 @@ impl DeltaStager<'_> {
         }
 
         tx.put(key, encode(&header))?;
-        commit(tx).await?;
+        commit(&self.index.db, tx).await?;
         Ok(header.result)
     }
 
@@ -635,8 +639,9 @@ async fn read_snapshot<T: ProtoValue>(snapshot: &DbSnapshot, key: &[u8]) -> Resu
         .transpose()
 }
 
-async fn commit(tx: DbTransaction) -> Result<()> {
+async fn commit(db: &Db, tx: DbTransaction) -> Result<()> {
     if let Some(handle) = tx.commit().await? {
+        db.flush().await?;
         handle.await_durable().await?;
     }
     Ok(())

@@ -6,10 +6,12 @@ use std::sync::{
 };
 
 use iceberg::{spec::DataFile, table::Table};
+use se_common::{clock::SystemClock, rand::SeRand};
 use se_metadata::{
     DataFileMetadata, DeletionVectorMetadata, ReconciliationInput, ReconciliationOutcome,
 };
 use se_metadata_client::Heartbeat;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, Result, extract_data_file_metadata, extract_deletion_vector_metadata,
@@ -20,6 +22,9 @@ use crate::{
 pub async fn reconcile_once(
     table: &Table,
     input: &ReconciliationInput,
+    rng: Arc<SeRand>,
+    clock: Arc<dyn SystemClock>,
+    ct: CancellationToken,
 ) -> Result<ReconciliationOutcome> {
     let heartbeat = noop_heartbeat();
 
@@ -28,7 +33,7 @@ pub async fn reconcile_once(
     }
 
     if table.metadata().current_snapshot_id() != input.plan.base_snapshot_id {
-        return resolve_external_snapshots(table, &input.plan, None, &heartbeat).await;
+        return resolve_external_snapshots(table, &input.plan, None, &heartbeat, ct).await;
     }
 
     let commit = prepare_reconciliation(
@@ -38,6 +43,9 @@ pub async fn reconcile_once(
         &input.added_vectors,
         &input.removed_vectors,
         &heartbeat,
+        rng,
+        clock,
+        ct,
     )
     .await?;
 

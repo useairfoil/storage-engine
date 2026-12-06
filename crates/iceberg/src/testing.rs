@@ -26,6 +26,7 @@ use iceberg::{
     table::Table,
 };
 use roaring::RoaringTreemap;
+use se_common::{id::IdGenerator, rand::SeRand};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -143,17 +144,20 @@ pub fn test_table_with_schema(
 ) -> iceberg::Result<Table> {
     let location = format!("memory://{}", ident.name);
     let metadata_location = format!("{location}/metadata/00000-{uuid}.metadata.json");
-    let metadata = TableMetadataBuilder::new(
-        schema,
-        UnboundPartitionSpec::default(),
-        sort_order,
-        location,
-        format_version,
-        properties,
-    )?
-    .assign_uuid(uuid)
-    .build()?
-    .metadata;
+    let metadata = with_last_updated_ms(
+        &TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::default(),
+            sort_order,
+            location,
+            format_version,
+            properties,
+        )?
+        .assign_uuid(uuid)
+        .build()?
+        .metadata,
+        0,
+    )?;
 
     Table::builder()
         .runtime(iceberg::Runtime::try_current()?)
@@ -162,6 +166,27 @@ pub fn test_table_with_schema(
         .metadata_location(metadata_location)
         .file_io(file_io)
         .build()
+}
+
+/// Rewrites `last-updated-ms` on an Iceberg `TableMetadata` instance for deterministic tests.
+pub fn with_last_updated_ms(
+    metadata: &iceberg::spec::TableMetadata,
+    last_updated_ms: i64,
+) -> iceberg::Result<iceberg::spec::TableMetadata> {
+    let mut value = serde_json::to_value(metadata).map_err(|err| {
+        iceberg::Error::new(ErrorKind::DataInvalid, "failed to serialize table metadata")
+            .with_source(err)
+    })?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("last-updated-ms".to_owned(), json!(last_updated_ms));
+    }
+    serde_json::from_value(value).map_err(|err| {
+        iceberg::Error::new(
+            ErrorKind::DataInvalid,
+            "failed to deserialize table metadata",
+        )
+        .with_source(err)
+    })
 }
 
 /// Loads all live data files and delete files from a table's current snapshot.
@@ -293,9 +318,10 @@ pub async fn commit_external_replace(
     table: &Table,
     live_data: Vec<DataFile>,
     live_deletes: Vec<DataFile>,
+    rng: Arc<SeRand>,
 ) -> iceberg::Result<()> {
     let metadata = table.metadata();
-    let token = Uuid::new_v4();
+    let token = rng.rng().gen_uuid();
     // PANIC: UUID bytes always have length 16, so the first 8 bytes fit `[u8; 8]`.
     let snapshot_id = i64::from_be_bytes(token.as_bytes()[..8].try_into().unwrap()) & i64::MAX;
     let sequence = metadata.next_sequence_number();
@@ -892,6 +918,11 @@ fn handle_commit_table(
         );
     };
 
+    let previous_last_updated = current.metadata().last_updated_ms();
+    let has_snapshot = request
+        .updates
+        .iter()
+        .any(|update| matches!(update, TableUpdate::AddSnapshot { .. }));
     let commit = TableCommit::builder()
         .ident(current.identifier().clone())
         .updates(request.updates)
@@ -899,7 +930,13 @@ fn handle_commit_table(
         .build();
 
     match commit.apply(current) {
-        Ok(updated) => {
+        Ok(mut updated) => {
+            if !has_snapshot
+                && let Ok(rewritten) =
+                    reload_table_with_last_updated_ms(&updated, previous_last_updated + 1)
+            {
+                updated = rewritten;
+            }
             inner.commits += 1;
             inner.requests.push(RecordedRequest::CommitTable {
                 prefix,
@@ -954,6 +991,22 @@ fn table_response(table: &Table) -> Response {
         "config": {},
     }))
     .into_response()
+}
+
+fn reload_table_with_last_updated_ms(
+    table: &Table,
+    last_updated_ms: i64,
+) -> iceberg::Result<Table> {
+    let metadata = with_last_updated_ms(table.metadata(), last_updated_ms)?;
+    let mut builder = Table::builder()
+        .runtime(iceberg::Runtime::try_current()?)
+        .identifier(table.identifier().clone())
+        .metadata(metadata)
+        .file_io(table.file_io().clone());
+    if let Some(location) = table.metadata_location() {
+        builder = builder.metadata_location(location);
+    }
+    builder.build()
 }
 
 fn error_response(status: StatusCode, error_type: &str, message: impl Into<String>) -> Response {

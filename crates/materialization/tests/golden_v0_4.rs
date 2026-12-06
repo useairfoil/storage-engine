@@ -1,8 +1,14 @@
-mod common;
+use se_common::golden::load_and_verify_golden_fixture;
+use se_materialization::testing::{build_golden_fixture, decode_golden_fixture};
 
 #[test]
 fn v0_4_golden_fixture_decodes_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-    let decoded = common::load_and_verify_golden_fixture("v0.4.json")?;
+    let decoded = load_and_verify_golden_fixture(
+        env!("CARGO_MANIFEST_DIR"),
+        "v0.4.json",
+        build_golden_fixture,
+        decode_golden_fixture,
+    )?;
     insta::assert_yaml_snapshot!(decoded, @r#"
     epoch:
       epoch: 9

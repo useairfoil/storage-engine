@@ -102,7 +102,11 @@ pub enum Error {
 
 impl DbgWalArgs {
     /// Inspects or exports a table's retained WAL batches.
-    pub async fn run(self, clock: &dyn SystemClock, ct: CancellationToken) -> Result<(), Error> {
+    pub async fn run(
+        self,
+        clock: Arc<dyn SystemClock>,
+        ct: CancellationToken,
+    ) -> Result<(), Error> {
         match self.command {
             DbgWalCommand::Tail(args) => ct
                 .run_until_cancelled(args.run(clock))
@@ -116,7 +120,7 @@ impl DbgWalArgs {
 }
 
 impl TailArgs {
-    async fn run(self, clock: &dyn SystemClock) -> Result<(), Error> {
+    async fn run(self, clock: Arc<dyn SystemClock>) -> Result<(), Error> {
         let mut consumer = self.target.consumer(None).await?;
         let fetch = consumer.fetch_handle();
 

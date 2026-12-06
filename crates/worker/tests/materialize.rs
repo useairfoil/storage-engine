@@ -21,6 +21,7 @@ use iceberg::{
 };
 use iceberg_catalog_rest::RestCatalog;
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use se_common::id::IdGenerator;
 use se_iceberg::testing::live_manifest_files;
 use se_materialization::TableIndex;
 use se_metadata::{
@@ -29,6 +30,7 @@ use se_metadata::{
 };
 use se_metadata_client::{Heartbeat, MetadataClient};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const TENANTS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
@@ -110,7 +112,7 @@ struct CrashDriver<'a> {
     table_uuid: Uuid,
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn upsert_table_matches_oracle_across_rollovers_restarts_and_compactions()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -252,7 +254,7 @@ async fn upsert_table_matches_oracle_across_rollovers_restarts_and_compactions()
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn append_table_preserves_multiset_and_sort_order_across_compaction()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -347,7 +349,7 @@ async fn append_table_preserves_multiset_and_sort_order_across_compaction()
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boundary()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -392,7 +394,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
 
         // Fail attempt 1 so attempt 2 gets a higher epoch; verify stale epoch 1 is fenced.
         harness
-            .metadata_client
+            .client
             .fail_task(tok1, TaskFailureCode::InternalError)
             .await?;
         let (tok2, e2, r2, s2, delta2) = driver.claim_materialize().await?;
@@ -407,7 +409,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
         // Boundary 2: Complete in metadata, then CRASH BEFORE TableIndex::apply.
         let res2 = driver.prepare_upsert(&tok2, e2, r2, s2).await?;
         harness
-            .metadata_client
+            .client
             .complete_task(tok2, TaskCompletion::Materialize(res2))
             .await?;
         let idx = driver.open_index(e2).await?;
@@ -456,11 +458,13 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
             s3,
             &idx3,
             &Heartbeat::new(|| async { Ok(()) }),
+            harness.rng.clone(),
+            CancellationToken::new(),
         )
         .await?;
         assert!(res3.index_delta.is_some());
         harness
-            .metadata_client
+            .client
             .complete_task(tok3, TaskCompletion::Materialize(res3))
             .await?;
         // Crash before applying d3 locally so the upcoming RebaseIndex must recover a Materialize delta.
@@ -486,7 +490,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
 
         // Boundary 4: Complete rebase 1 in metadata, then CRASH BEFORE TableIndex::apply_rebase.
         harness
-            .metadata_client
+            .client
             .fail_task(rtok1, TaskFailureCode::InternalError)
             .await?;
         let (rtok2, re2, applied2, rdelta2, rebase2) = driver.claim_rebase().await?;
@@ -496,7 +500,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
             .prepare_rebase(&rtok2, re2, applied2, rdelta2.as_ref(), &rebase2)
             .await?;
         harness
-            .metadata_client
+            .client
             .complete_task(rtok2, TaskCompletion::RebaseIndex(rb_res2))
             .await?;
         let idx = driver.open_index(re2).await?;
@@ -514,7 +518,7 @@ async fn two_phase_materialization_and_rebase_recover_from_crashes_at_every_boun
             .prepare_rebase(&rtok3, re3, applied3, rdelta3.as_ref(), &rebase3)
             .await?;
         harness
-            .metadata_client
+            .client
             .complete_task(rtok3, TaskCompletion::RebaseIndex(rb_res3))
             .await?;
         let idx = driver.open_index(re3).await?;
@@ -712,7 +716,8 @@ impl CrashDriver<'_> {
             self.harness.index_path(self.table_uuid),
             self.harness.store.clone(),
             epoch,
-            self.harness.clock.clone(),
+            self.harness.rng.clone(),
+            self.harness.system_clock(),
         )
         .await
     }
@@ -723,7 +728,8 @@ impl CrashDriver<'_> {
         (TaskToken, u64, WalRange, i32, Option<AcceptedIndexDelta>),
         Box<dyn std::error::Error>,
     > {
-        let claim = self.harness.claim_foreground(Uuid::new_v4()).await?;
+        let worker_id = self.harness.rng.rng().gen_uuid();
+        let claim = self.harness.claim_foreground(worker_id).await?;
         let ClaimedTask::Materialize {
             epoch,
             range,
@@ -748,7 +754,8 @@ impl CrashDriver<'_> {
         ),
         Box<dyn std::error::Error>,
     > {
-        let claim = self.harness.claim_foreground(Uuid::new_v4()).await?;
+        let worker_id = self.harness.rng.rng().gen_uuid();
+        let claim = self.harness.claim_foreground(worker_id).await?;
         let ClaimedTask::RebaseIndex {
             epoch,
             applied_through,
@@ -785,6 +792,8 @@ impl CrashDriver<'_> {
             schema_id,
             &idx,
             &Heartbeat::new(|| async { Ok(()) }),
+            self.harness.rng.clone(),
+            CancellationToken::new(),
         )
         .await?;
         idx.close().await?;
@@ -811,6 +820,8 @@ impl CrashDriver<'_> {
             applied_through,
             &idx,
             &Heartbeat::new(|| async { Ok(()) }),
+            self.harness.rng.clone(),
+            CancellationToken::new(),
         )
         .await?;
         idx.close().await?;

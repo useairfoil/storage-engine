@@ -34,7 +34,6 @@ pub struct TableDebugState {
     pub files: Vec<VersionedDataFile>,
     pub deletion_vectors: Vec<VersionedDeletionVector>,
     pub prepared_commit: Option<PreparedCommit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_rebase: Option<PendingRebase>,
 }
 

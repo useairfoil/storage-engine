@@ -18,12 +18,14 @@ use parquet::arrow::{
     PARQUET_FIELD_ID_META_KEY, ProjectionMask, arrow_reader::ParquetRecordBatchReaderBuilder,
 };
 use roaring::RoaringTreemap;
+use se_common::rand::SeRand;
 use se_iceberg::schema::{SchemaExt, TableMode};
 use se_metadata::{
     DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile, PendingRebase,
     RebaseResult, TaskToken,
 };
 use se_metadata_client::Heartbeat;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::{
@@ -61,6 +63,7 @@ struct IdentifierProjector {
 }
 
 /// Remaps index pointers and builds rebased deletion vectors for an external Iceberg rewrite.
+#[allow(clippy::too_many_arguments)]
 #[instrument(skip_all)]
 pub async fn run(
     table: &Table,
@@ -69,24 +72,42 @@ pub async fn run(
     applied_through: u64,
     index: &TableIndex,
     heartbeat: &Heartbeat,
+    rng: Arc<SeRand>,
+    ct: CancellationToken,
 ) -> Result<RebaseResult> {
-    let reader = index.reader().await?;
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
+    let reader = ct
+        .run_until_cancelled(index.reader())
+        .await
+        .ok_or(Error::Cancelled)??;
     let (schema, ids) = validate_rebase_table(table, rebase, applied_through, &reader).await?;
 
     // Recover an already-prepared rebase payload on exact attempt retry.
-    if let Some(result) = index.prepared_rebase(token.attempt_id).await? {
+    if let Some(result) = ct
+        .run_until_cancelled(index.prepared_rebase(token.attempt_id))
+        .await
+        .ok_or(Error::Cancelled)??
+    {
         if result.rebase_id != rebase.id {
             return Err(Error::InvalidIndexState);
         }
 
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
         return Ok(result);
     }
 
     let expected_rebase_seq = reader.rebase_seq().await?;
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
-    let external_dvs = load_external_vectors(table, &rebase.added_delete_files, heartbeat).await?;
+    let external_dvs =
+        load_external_vectors(table, &rebase.added_delete_files, heartbeat, &ct).await?;
     let expected_types = expected_identifier_types(schema, &ids)?;
     let removed_files: HashSet<&str> = rebase
         .removed_data_files
@@ -118,6 +139,8 @@ pub async fn run(
             external_dvs.get(added.metadata.path.as_str()),
             &mut staging,
             heartbeat,
+            &rng,
+            &ct,
         )
         .await?;
     }
@@ -129,14 +152,15 @@ pub async fn run(
         &reader,
         &mut staging,
         heartbeat,
+        &rng,
+        &ct,
     )
     .await?;
 
     drop(reader);
 
-    let result = staging
-        .stager
-        .finish_rebase(
+    let result = ct
+        .run_until_cancelled(staging.stager.finish_rebase(
             RebaseResult {
                 rebase_id: rebase.id,
                 index_delta: token.attempt_id,
@@ -145,10 +169,13 @@ pub async fn run(
             applied_through,
             expected_rebase_seq,
             rebase.removed_data_files.clone(),
-        )
-        .await?;
+        ))
+        .await
+        .ok_or(Error::Cancelled)??;
 
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
     Ok(result)
 }
 
@@ -159,13 +186,20 @@ impl RebaseStaging<'_> {
         target: &str,
         previous: Option<DeletionVectorMetadata>,
         bitmap: &RoaringTreemap,
+        rng: &SeRand,
+        ct: &CancellationToken,
     ) -> Result<()> {
-        let current = write_vector(table, target, bitmap).await?;
+        let current = ct
+            .run_until_cancelled(write_vector(table, target, bitmap, rng))
+            .await
+            .ok_or(Error::Cancelled)??;
         self.deletion_vectors.push(DeletionVectorReplacement {
             previous,
             current: current.clone(),
         });
-        self.record_vector(current, bitmap).await
+        ct.run_until_cancelled(self.record_vector(current, bitmap))
+            .await
+            .ok_or(Error::Cancelled)?
     }
 
     async fn record_vector(
@@ -256,21 +290,28 @@ async fn load_external_vectors<'a>(
     table: &Table,
     vectors: &'a [DeletionVectorMetadata],
     heartbeat: &Heartbeat,
+    ct: &CancellationToken,
 ) -> Result<HashMap<&'a str, ExternalVector<'a>>> {
     let mut loaded = HashMap::with_capacity(vectors.len());
 
     for metadata in vectors {
-        let bitmap = read_vector(table, metadata).await?;
+        let bitmap = ct
+            .run_until_cancelled(read_vector(table, metadata))
+            .await
+            .ok_or(Error::Cancelled)??;
         loaded.insert(
             metadata.target_file.as_str(),
             ExternalVector { metadata, bitmap },
         );
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
     Ok(loaded)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remap_compacted_file(
     table: &Table,
     added: &ExternalDataFile,
@@ -278,15 +319,21 @@ async fn remap_compacted_file(
     ext_dv: Option<&ExternalVector<'_>>,
     staging: &mut RebaseStaging<'_>,
     heartbeat: &Heartbeat,
+    rng: &SeRand,
+    ct: &CancellationToken,
 ) -> Result<()> {
     let path = added.metadata.path.as_str();
     let batches =
-        read_identifier_batches(table, path, ctx.ids, ctx.expected_types, heartbeat).await?;
+        read_identifier_batches(table, path, ctx.ids, ctx.expected_types, heartbeat, ct).await?;
 
     let mut new_deleted = RoaringTreemap::new();
     let mut row_idx = 0_u64;
 
     for columns in batches {
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         let keys = row_keys_from_columns(&columns)?;
         let mut live_rows = Vec::with_capacity(keys.len());
         for key in keys {
@@ -299,21 +346,23 @@ async fn remap_compacted_file(
         }
 
         let lookup_keys: Vec<&[u8]> = live_rows.iter().map(|(_, key)| key.as_slice()).collect();
-        let locations = ctx.reader.locations(&lookup_keys).await?;
+        let locations = ct
+            .run_until_cancelled(ctx.reader.locations(&lookup_keys))
+            .await
+            .ok_or(Error::Cancelled)??;
 
         for ((pos, key), location) in live_rows.into_iter().zip(locations) {
             match location {
                 Some(previous) if ctx.removed_files.contains(previous.file.as_str()) => {
-                    staging
-                        .stager
-                        .push_row(
-                            key,
-                            RowLocation {
-                                file: added.metadata.path.clone(),
-                                row: pos,
-                            },
-                        )
-                        .await?;
+                    ct.run_until_cancelled(staging.stager.push_row(
+                        key,
+                        RowLocation {
+                            file: added.metadata.path.clone(),
+                            row: pos,
+                        },
+                    ))
+                    .await
+                    .ok_or(Error::Cancelled)??;
                 }
                 _ => {
                     // Overwritten or deleted by unreconciled revisions after base_snapshot_id.
@@ -322,7 +371,9 @@ async fn remap_compacted_file(
             }
         }
 
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
     if row_idx != added.metadata.num_rows {
@@ -335,17 +386,18 @@ async fn remap_compacted_file(
             dv.metadata.clone()
         });
         staging
-            .write_replacement_vector(table, path, previous, &new_deleted)
+            .write_replacement_vector(table, path, previous, &new_deleted, rng, ct)
             .await?;
     } else if let Some(dv) = ext_dv {
-        staging
-            .record_vector(dv.metadata.clone(), &dv.bitmap)
-            .await?;
+        ct.run_until_cancelled(staging.record_vector(dv.metadata.clone(), &dv.bitmap))
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_untouched_vectors(
     table: &Table,
     external_dvs: &HashMap<&str, ExternalVector<'_>>,
@@ -353,28 +405,48 @@ async fn reconcile_untouched_vectors(
     reader: &IndexReader,
     staging: &mut RebaseStaging<'_>,
     heartbeat: &Heartbeat,
+    rng: &SeRand,
+    ct: &CancellationToken,
 ) -> Result<()> {
     for (&target, ext) in external_dvs {
         if added_files.contains(target) {
             continue;
         }
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
 
-        if let Some(local) = reader.vector(target).await? {
+        if let Some(local) = ct
+            .run_until_cancelled(reader.vector(target))
+            .await
+            .ok_or(Error::Cancelled)??
+        {
             let local_bitmap = RoaringTreemap::deserialize_from(local.bitmap.as_slice())?;
             if local_bitmap != ext.bitmap {
                 let merged = &ext.bitmap | &local_bitmap;
                 staging
-                    .write_replacement_vector(table, target, Some(ext.metadata.clone()), &merged)
+                    .write_replacement_vector(
+                        table,
+                        target,
+                        Some(ext.metadata.clone()),
+                        &merged,
+                        rng,
+                        ct,
+                    )
                     .await?;
-                heartbeat.beat().await?;
+                ct.run_until_cancelled(heartbeat.beat())
+                    .await
+                    .ok_or(Error::Cancelled)??;
                 continue;
             }
         }
 
-        staging
-            .record_vector(ext.metadata.clone(), &ext.bitmap)
-            .await?;
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(staging.record_vector(ext.metadata.clone(), &ext.bitmap))
+            .await
+            .ok_or(Error::Cancelled)??;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
     Ok(())
@@ -400,9 +472,15 @@ async fn read_identifier_batches(
     ids: &[i32],
     expected_types: &[DataType],
     heartbeat: &Heartbeat,
+    ct: &CancellationToken,
 ) -> Result<Vec<Vec<ArrayRef>>> {
-    let bytes = table.file_io().new_input(path)?.read().await?;
-    heartbeat.beat().await?;
+    let bytes = ct
+        .run_until_cancelled(table.file_io().new_input(path)?.read())
+        .await
+        .ok_or(Error::Cancelled)??;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
     let parquet_schema = builder.parquet_schema();

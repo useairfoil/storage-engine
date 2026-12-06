@@ -5,6 +5,7 @@ mod encoding;
 mod files;
 pub mod http;
 mod index;
+pub mod polling;
 mod state;
 mod status;
 mod table;
@@ -31,7 +32,8 @@ pub use files::{
 };
 pub use index::{AcceptedIndexDelta, IndexDelta, IndexRebaseDelta};
 use object_store::{ObjectStore, path::Path};
-use se_common::clock::SystemClock;
+pub use polling::{STICKY_HANDOFF_GRACE, TaskPolling};
+use se_common::{clock::SystemClock, rand::SeRand};
 use se_secret_store::SecretStore;
 use slatedb::{
     Db, DbTransaction, ErrorKind, IsolationLevel,
@@ -48,10 +50,10 @@ pub use status::{
 };
 pub use table::{TableDebugState, TablePatch};
 pub use tasks::{
-    ClaimedTask, MaterializationResult, PendingRebase, PollClaimOutcome, PreparedCommit,
-    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReadyWorkSchedule, RebaseRequest, RebaseResult,
-    ReconciliationInput, ReconciliationOutcome, ReconciliationPlan, Task, TaskAssignment,
-    TaskClaim, TaskClaimAttempt, TaskCompletion, TaskFailureCode, TaskToken, WorkNotification,
+    ClaimedTask, MaterializationResult, PendingRebase, PreparedCommit, RECONCILIATION_ID_PROPERTY,
+    REVISION_PROPERTY, RebaseRequest, RebaseResult, ReconciliationInput, ReconciliationOutcome,
+    ReconciliationPlan, Task, TaskAssignment, TaskClaim, TaskCompletion, TaskFailureCode,
+    TaskToken, WorkNotification,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -66,6 +68,7 @@ pub const FORMAT_VERSION: u32 = 2;
 pub struct Metadata {
     db: Db,
     secret_store: Arc<dyn SecretStore>,
+    rng: Arc<SeRand>,
     clock: Arc<dyn SystemClock>,
     catalogs: Arc<catalog::MetadataCatalogCache>,
     work_listeners: Arc<Mutex<Vec<Weak<WorkListener>>>>,
@@ -204,6 +207,7 @@ impl Metadata {
         path: impl Into<Path>,
         object_store: Arc<dyn ObjectStore>,
         secret_store: Arc<dyn SecretStore>,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
     ) -> Result<Self> {
         let db = Db::builder(path, object_store)
@@ -219,11 +223,12 @@ impl Metadata {
                 }),
                 ..Default::default()
             })
+            .with_seed(rng.seed())
             .with_system_clock(clock.clone())
             .build()
             .await?;
 
-        Self::from_db(db, secret_store, clock).await
+        Self::from_db(db, secret_store, rng, clock).await
     }
 
     /// Takes ownership of a pre-built database after verifying or initializing its format version.
@@ -231,6 +236,7 @@ impl Metadata {
     pub async fn from_db(
         db: Db,
         secret_store: Arc<dyn SecretStore>,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
     ) -> Result<Self> {
         if let Err(err) = ensure_format_version(&db).await {
@@ -241,6 +247,7 @@ impl Metadata {
         Ok(Self {
             db,
             secret_store,
+            rng,
             clock,
             catalogs: Arc::new(catalog::MetadataCatalogCache::new(
                 DEFAULT_CATALOG_CACHE_TTL,

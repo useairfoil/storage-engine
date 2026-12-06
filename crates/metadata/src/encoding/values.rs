@@ -34,7 +34,6 @@ pub(crate) struct WalStateValue {
     pub pending_bytes: u64,
     pub pending_deletion_batches: u64,
     pub pending_deletion_bytes: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_worker_id: Option<Uuid>,
 }
 

@@ -14,10 +14,11 @@ use iceberg::{
     transaction::Transaction,
 };
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use se_common::id::IdGenerator;
 use se_iceberg::testing::{live_manifest_files, read_and_verify_dv};
 use uuid::Uuid;
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn worker_rebases_upsert_table_across_external_compaction_and_subsequent_upserts()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -158,7 +159,7 @@ async fn worker_rebases_upsert_table_across_external_compaction_and_subsequent_u
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn worker_halts_table_on_external_non_replace_snapshot_conflict()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;
@@ -192,9 +193,10 @@ async fn worker_halts_table_on_external_non_replace_snapshot_conflict()
         .record_count(1)
         .file_size_in_bytes(64)
         .build()?;
+    let commit_uuid = harness.rng.rng().gen_uuid();
     let mut action = Transaction::new(&s1)
         .fast_append()
-        .set_commit_uuid(Uuid::new_v4())
+        .set_commit_uuid(commit_uuid)
         .add_data_files(vec![ext_file])
         .prepare(&s1)
         .await?;
@@ -235,7 +237,7 @@ async fn worker_halts_table_on_external_non_replace_snapshot_conflict()
     Ok(())
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn worker_rebases_append_table_directly_across_external_compaction()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut harness = WorkerHarness::start().await?;

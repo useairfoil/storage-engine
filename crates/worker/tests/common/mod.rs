@@ -2,518 +2,40 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
+    ops::Deref,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use arrow_array::RecordBatch;
 use futures::TryStreamExt;
 use iceberg::{
-    Catalog, CatalogBuilder, TableCommit, TableIdent, TableRequirement, TableUpdate,
-    spec::{
-        DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, FormatVersion, Schema,
-        SortOrder, Struct,
-    },
+    Catalog, TableCommit, TableIdent, TableRequirement, TableUpdate,
+    spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, Schema, Struct},
     table::Table,
 };
-use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalog, RestCatalogBuilder};
-use object_store::{ObjectStore, memory::InMemory, path::Path};
+use iceberg_catalog_rest::RestCatalog;
+use object_store::{ObjectStore, path::Path};
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
-use reqwest::Url;
 use roaring::RoaringTreemap;
-use se_common::{
-    clock::{DefaultSystemClock, SystemClock},
-    rand::SeRand,
-};
-use se_iceberg::testing::{
-    MockRestCatalog, SharedMemoryStorageFactory, commit_external_replace, live_manifest_files,
-    read_and_verify_dv, test_table_with_schema,
-};
-use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Metadata,
-    RestCatalogConfig, TaskClaim, TaskCompletion,
-};
-use se_metadata_client::{HttpMetadataClient, MetadataClient, WalClient};
+use se_common::{clock::SystemClock, id::IdGenerator};
+use se_iceberg::testing::{commit_external_replace, live_manifest_files, read_and_verify_dv};
+use se_metadata::{ClaimedTask, STICKY_HANDOFF_GRACE, TaskClaim, TaskCompletion, WorkNotification};
+use se_metadata_client::{MetadataClient, testing::TestMetadataStack};
 use se_reconciliation::testing::reconcile_once;
-use se_secret_store::testing::MockSecretStore;
 use se_wal::{Producer, ProducerOptions};
 use se_worker::{Worker, WorkerOptions};
-use slatedb::Db;
-use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub struct WorkerHarness {
-    pub store: Arc<InMemory>,
-    pub clock: Arc<dyn SystemClock>,
-    pub metadata: Metadata,
-    pub metadata_client: Arc<HttpMetadataClient>,
-    pub server: MockRestCatalog,
-    pub catalog_id: CatalogId,
-    pub catalog: RestCatalog,
-    pub storage_factory: Arc<SharedMemoryStorageFactory>,
+    pub stack: TestMetadataStack,
+    state_notify: Arc<Notify>,
+    _listener: Arc<dyn Fn(WorkNotification) + Send + Sync>,
     ct: CancellationToken,
-    server_task: tokio::task::JoinHandle<()>,
-    workers: Vec<tokio::task::JoinHandle<se_worker::Result<()>>>,
-}
-
-impl WorkerHarness {
-    /// Starts an in-memory metadata server, mock REST catalog, and shared storage for worker tests.
-    pub async fn start() -> Result<Self, Box<dyn std::error::Error>> {
-        let store = Arc::new(InMemory::new());
-        let clock: Arc<dyn SystemClock> = Arc::new(DefaultSystemClock::new());
-        let db = Db::open("metadata", store.clone()).await?;
-        let secrets = Arc::new(MockSecretStore::new());
-        let metadata = Metadata::from_db(db, secrets, clock.clone()).await?;
-        let server = MockRestCatalog::start().await?;
-        let catalog_id = CatalogId::from(Uuid::from_u128(1));
-
-        metadata
-            .create_catalog(
-                catalog_id.clone(),
-                CatalogConfig::Rest(RestCatalogConfig {
-                    uri: server.uri(),
-                    warehouse: None,
-                    properties: HashMap::new(),
-                }),
-            )
-            .await?;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let router = se_metadata_server::router(metadata.clone(), clock.clone());
-        let ct = CancellationToken::new();
-        let server_ct = ct.clone();
-        let server_task = tokio::spawn(async move {
-            let _ = axum::serve(listener, router)
-                .with_graceful_shutdown(async move { server_ct.cancelled().await })
-                .await;
-        });
-
-        let metadata_client = Arc::new(HttpMetadataClient::new(Url::parse(&format!(
-            "http://{addr}"
-        ))?));
-        let storage_factory = SharedMemoryStorageFactory::new()?;
-        let catalog = RestCatalogBuilder::default()
-            .with_storage_factory(storage_factory.clone())
-            .load(
-                "test",
-                HashMap::from([(REST_CATALOG_PROP_URI.into(), server.uri())]),
-            )
-            .await?;
-
-        Ok(Self {
-            store,
-            clock,
-            metadata,
-            metadata_client,
-            server,
-            catalog_id,
-            catalog,
-            storage_factory,
-            ct,
-            server_task,
-            workers: Vec::new(),
-        })
-    }
-
-    /// Registers an Iceberg v3 table in the mock catalog and resolves it in metadata.
-    pub async fn create_table(
-        &self,
-        ident: TableIdent,
-        uuid: Uuid,
-        schema: Schema,
-        sort_order: SortOrder,
-        properties: HashMap<String, String>,
-    ) -> Result<Table, Box<dyn std::error::Error>> {
-        self.create_table_with_version(
-            ident,
-            uuid,
-            schema,
-            sort_order,
-            FormatVersion::V3,
-            properties,
-        )
-        .await
-    }
-
-    /// Registers an Iceberg table with an explicit format version and resolves it in metadata.
-    pub async fn create_table_with_version(
-        &self,
-        ident: TableIdent,
-        uuid: Uuid,
-        schema: Schema,
-        sort_order: SortOrder,
-        format_version: FormatVersion,
-        mut properties: HashMap<String, String>,
-    ) -> Result<Table, Box<dyn std::error::Error>> {
-        properties
-            .entry(CHECKPOINT_INTERVAL_PROPERTY.into())
-            .or_insert_with(|| "0".into());
-        let table = test_table_with_schema(
-            ident.clone(),
-            uuid,
-            schema,
-            sort_order,
-            format_version,
-            properties,
-            self.storage_factory.file_io(),
-        )?;
-        self.server.put_table(table.clone());
-        self.metadata
-            .resolve_table(&self.catalog_id, &ident)
-            .await?;
-        Ok(table)
-    }
-
-    /// Writes a single Arrow batch with schema ID 0 to the table WAL and flushes it durably.
-    pub async fn ingest_batch(
-        &self,
-        table_uuid: Uuid,
-        ident: &TableIdent,
-        batch: RecordBatch,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.ingest_batch_with_schema(table_uuid, ident, 0, batch)
-            .await
-    }
-
-    /// Writes a single Arrow batch with an explicit Iceberg schema ID to the table WAL.
-    pub async fn ingest_batch_with_schema(
-        &self,
-        table_uuid: Uuid,
-        ident: &TableIdent,
-        schema_id: i32,
-        batch: RecordBatch,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let options = ProducerOptions {
-            data_path_prefix: self.table_prefix(table_uuid).join("wal").to_string(),
-            ..Default::default()
-        };
-        let producer = Producer::new(
-            options,
-            self.catalog_id.clone(),
-            table_uuid,
-            self.store.clone(),
-            self.wal_client(table_uuid, ident),
-            batch.schema(),
-            schema_id,
-            Arc::new(SeRand::new(42)),
-            self.clock.clone(),
-        )?;
-        producer.produce(batch).await?;
-        producer.flush().await?;
-        producer.close().await?;
-        Ok(())
-    }
-
-    /// Returns the object-store prefix containing all internal objects for a table.
-    pub fn table_prefix(&self, table_uuid: Uuid) -> Path {
-        Path::from("catalogs")
-            .join(self.catalog_id.to_string())
-            .join("tables")
-            .join(table_uuid.to_string())
-    }
-
-    /// Lists all object paths currently stored under `prefix`.
-    pub async fn list_objects(
-        &self,
-        prefix: &Path,
-    ) -> Result<Vec<Path>, Box<dyn std::error::Error>> {
-        let metas: Vec<_> = self.store.list(Some(prefix)).try_collect().await?;
-        Ok(metas.into_iter().map(|m| m.location).collect())
-    }
-
-    /// Builds a WAL client for the given table.
-    pub fn wal_client(&self, table_uuid: Uuid, ident: &TableIdent) -> Arc<WalClient> {
-        Arc::new(WalClient::new(
-            self.metadata_client.clone(),
-            self.catalog_id.clone(),
-            table_uuid,
-            ident.clone(),
-        ))
-    }
-
-    /// Returns the object-store path for a table's primary-key index.
-    pub fn index_path(&self, table_uuid: Uuid) -> Path {
-        Path::from("catalogs")
-            .join(self.catalog_id.to_string())
-            .join("tables")
-            .join(table_uuid.to_string())
-            .join("pk-index")
-    }
-
-    /// Spawns `count` concurrent background workers against this harness.
-    pub fn start_workers(&mut self, count: usize) {
-        for _ in 0..count {
-            let worker_ct = self.ct.child_token();
-            let worker = Worker::new(
-                Uuid::new_v4(),
-                self.metadata_client.clone(),
-                self.store.clone(),
-                self.storage_factory.clone(),
-                WorkerOptions::default(),
-                self.clock.clone(),
-            );
-            self.workers
-                .push(tokio::spawn(async move { worker.run(worker_ct).await }));
-        }
-    }
-
-    /// Aborts all running workers immediately to simulate worker shutdown or restart.
-    pub async fn stop_workers(&mut self) {
-        for handle in self.workers.drain(..) {
-            handle.abort();
-            let _ = handle.await;
-        }
-    }
-
-    /// Polls until the table's desired revision reaches at least `revision`.
-    pub async fn wait_for_desired(
-        &self,
-        table_uuid: Uuid,
-        revision: u64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let state = self
-                .metadata
-                .debug_table(&self.catalog_id, table_uuid)
-                .await?;
-            if state.state.desired_revision >= revision {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err(format!(
-                    "timed out waiting for desired_revision >= {revision}, got {}",
-                    state.state.desired_revision
-                )
-                .into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Polls until reconciliation reaches at least `revision` and catches up with desired work.
-    pub async fn wait_for_reconciled(
-        &self,
-        table_uuid: Uuid,
-        revision: u64,
-    ) -> Result<u64, Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let state = self
-                .metadata
-                .debug_table(&self.catalog_id, table_uuid)
-                .await?;
-            if state.state.is_halted() {
-                let status = self
-                    .metadata
-                    .table_status(&self.catalog_id, table_uuid)
-                    .await?;
-                return Err(format!("table halted unexpectedly: {status:?}").into());
-            }
-            if state.state.reconciled_revision >= revision
-                && state.state.reconciled_revision == state.state.desired_revision
-                && state.pending_rebase.is_none()
-            {
-                return Ok(state.state.reconciled_revision);
-            }
-            if tokio::time::Instant::now() > deadline {
-                let status = self
-                    .metadata
-                    .table_status(&self.catalog_id, table_uuid)
-                    .await?;
-                return Err(format!(
-                    "timed out waiting for reconciled >= {revision} (reconciled={}, desired={}, pending_rebase={:?}, status={status:?})",
-                    state.state.reconciled_revision,
-                    state.state.desired_revision,
-                    state.pending_rebase.as_ref().map(|r| r.id),
-                )
-                .into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Polls until all queued WAL deletions for the table have been garbage collected.
-    pub async fn wait_for_wal_gc(
-        &self,
-        table_uuid: Uuid,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let status = self
-                .metadata
-                .table_status(&self.catalog_id, table_uuid)
-                .await?;
-            let state = self
-                .metadata
-                .debug_table(&self.catalog_id, table_uuid)
-                .await?;
-            if status.maintenance.wal_gc.pending_batches == 0 && state.state.wal_cleanup().is_none()
-            {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err(format!(
-                    "timed out waiting for WAL GC (pending={})",
-                    status.maintenance.wal_gc.pending_batches
-                )
-                .into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Polls until a table marked for deletion has been completely removed from metadata.
-    pub async fn wait_for_deleted(
-        &self,
-        table_uuid: Uuid,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            match self
-                .metadata
-                .debug_table(&self.catalog_id, table_uuid)
-                .await
-            {
-                Err(se_metadata::Error::TableNotResolved(_)) => return Ok(()),
-                Ok(_) => {}
-                Err(err) => return Err(err.into()),
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err("timed out waiting for table deletion".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Polls until a materialization failure is recorded in table status.
-    pub async fn wait_for_materialization_failure(
-        &self,
-        table_uuid: Uuid,
-    ) -> Result<se_metadata::TableStatus, Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let status = self
-                .metadata
-                .table_status(&self.catalog_id, table_uuid)
-                .await?;
-            if status.ingestion.materialization.failure.is_some() {
-                return Ok(status);
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err("timed out waiting for materialization failure".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Polls until the table is marked halted in metadata.
-    pub async fn wait_for_halted(
-        &self,
-        table_uuid: Uuid,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let state = self
-                .metadata
-                .debug_table(&self.catalog_id, table_uuid)
-                .await?;
-            if state.state.is_halted() {
-                return Ok(());
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err("timed out waiting for table to halt".into());
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Claims the next non-WAL-GC task claim, completing any background GC tasks encountered.
-    pub async fn claim_foreground(
-        &self,
-        worker_id: Uuid,
-    ) -> Result<TaskClaim, Box<dyn std::error::Error>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(claimed) = self.metadata_client.claim_task(worker_id).await? {
-                let claim = claimed.claim;
-                if matches!(claim.task, ClaimedTask::GarbageCollectWal { .. }) {
-                    self.metadata_client
-                        .complete_task(claim.token, TaskCompletion::GarbageCollectWal)
-                        .await?;
-                    continue;
-                }
-                return Ok(claim);
-            }
-            if tokio::time::Instant::now() > deadline {
-                return Err("timed out claiming foreground task".into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    }
-
-    /// Drives one foreground reconciliation task, committing or requesting a rebase on external rewrites.
-    pub async fn drive_reconcile_once(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let claim = self.claim_foreground(Uuid::new_v4()).await?;
-        let ClaimedTask::Reconcile(input) = claim.task else {
-            return Err(format!("expected Reconcile task, got {:?}", claim.task).into());
-        };
-        let table = self.catalog.load_table(&claim.token.table_ident).await?;
-        let outcome = reconcile_once(&table, &input).await?;
-        self.metadata_client
-            .complete_task(claim.token, TaskCompletion::Reconcile(outcome))
-            .await?;
-        Ok(())
-    }
-
-    /// Commits a schema evolution (`AddSchema` + `SetCurrentSchema`) against the catalog.
-    pub async fn evolve_schema(
-        &self,
-        ident: &TableIdent,
-        schema: Schema,
-    ) -> Result<Table, Box<dyn std::error::Error>> {
-        let table = self.catalog.load_table(ident).await?;
-        let schema_id = schema.schema_id();
-        self.catalog
-            .update_table(
-                TableCommit::builder()
-                    .ident(ident.clone())
-                    .requirements(vec![TableRequirement::UuidMatch {
-                        uuid: table.metadata().uuid(),
-                    }])
-                    .updates(vec![
-                        TableUpdate::AddSchema { schema },
-                        TableUpdate::SetCurrentSchema { schema_id },
-                    ])
-                    .build(),
-            )
-            .await?;
-        Ok(self.catalog.load_table(ident).await?)
-    }
-
-    /// Commits an external `Operation::Replace` snapshot and returns the updated table.
-    pub async fn commit_external_replace(
-        &self,
-        table: &Table,
-        live_data: Vec<DataFile>,
-        live_deletes: Vec<DataFile>,
-    ) -> Result<Table, Box<dyn std::error::Error>> {
-        commit_external_replace(&self.catalog, table, live_data, live_deletes).await?;
-        Ok(self.catalog.load_table(table.identifier()).await?)
-    }
-
-    /// Shuts down workers, the metadata server, and the metadata database cleanly.
-    pub async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        self.ct.cancel();
-        for handle in self.workers.drain(..) {
-            let _ = handle.await;
-        }
-        let _ = self.server_task.await;
-        self.metadata.close().await?;
-        Ok(())
-    }
+    workers: Vec<(Uuid, tokio::task::JoinHandle<se_worker::Result<()>>)>,
 }
 
 /// Writes an Arrow batch to a Parquet file in the table's FileIO and returns its `DataFile` metadata.
@@ -697,4 +219,453 @@ where
         actual.len(),
         expected.len()
     );
+}
+
+impl Deref for WorkerHarness {
+    type Target = TestMetadataStack;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stack
+    }
+}
+
+impl WorkerHarness {
+    /// Starts a deterministic in-process metadata stack, mock REST catalog, and shared storage.
+    pub async fn start() -> Result<Self, Box<dyn std::error::Error>> {
+        let stack = TestMetadataStack::start().await?;
+        let state_notify = Arc::new(Notify::new());
+        let notify_clone = state_notify.clone();
+        let listener: Arc<dyn Fn(WorkNotification) + Send + Sync> = Arc::new(move |_| {
+            notify_clone.notify_waiters();
+        });
+        stack
+            .metadata
+            .subscribe_work_notifications(Arc::downgrade(&listener));
+
+        Ok(Self {
+            stack,
+            state_notify,
+            _listener: listener,
+            ct: CancellationToken::new(),
+            workers: Vec::new(),
+        })
+    }
+
+    /// Writes a single Arrow batch with schema ID 0 to the table WAL and flushes it durably.
+    pub async fn ingest_batch(
+        &self,
+        table_uuid: Uuid,
+        ident: &TableIdent,
+        batch: RecordBatch,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.ingest_batch_with_schema(table_uuid, ident, 0, batch)
+            .await
+    }
+
+    /// Writes a single Arrow batch with an explicit Iceberg schema ID to the table WAL.
+    pub async fn ingest_batch_with_schema(
+        &self,
+        table_uuid: Uuid,
+        ident: &TableIdent,
+        schema_id: i32,
+        batch: RecordBatch,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let options = ProducerOptions {
+            data_path_prefix: self.table_prefix(table_uuid).join("wal").to_string(),
+            ..Default::default()
+        };
+        let producer = Producer::new(
+            options,
+            self.catalog_id.clone(),
+            table_uuid,
+            self.store.clone(),
+            self.wal_client(table_uuid, ident),
+            batch.schema(),
+            schema_id,
+            self.rng.clone(),
+            self.system_clock(),
+        )?;
+        producer.produce(batch).await?;
+        producer.flush().await?;
+        producer.close().await?;
+        Ok(())
+    }
+
+    /// Lists all object paths currently stored under `prefix`.
+    pub async fn list_objects(
+        &self,
+        prefix: &Path,
+    ) -> Result<Vec<Path>, Box<dyn std::error::Error>> {
+        let metas: Vec<_> = self.store.list(Some(prefix)).try_collect().await?;
+        Ok(metas.into_iter().map(|m| m.location).collect())
+    }
+
+    /// Spawns `count` concurrent background workers against this harness.
+    pub fn start_workers(&mut self, count: usize) {
+        for _ in 0..count {
+            let worker_ct = self.ct.child_token();
+            let worker_id = self.rng.rng().gen_uuid();
+            let worker = Worker::new(
+                worker_id,
+                self.client.clone(),
+                self.store.clone(),
+                self.storage_factory.clone(),
+                WorkerOptions::default(),
+                self.rng.clone(),
+                self.system_clock(),
+            );
+            self.workers.push((
+                worker_id,
+                tokio::spawn(async move { worker.run(worker_ct).await }),
+            ));
+        }
+    }
+
+    /// Aborts all running workers immediately to simulate worker crash or restart.
+    pub async fn stop_workers(&mut self) {
+        for (_, handle) in self.workers.drain(..) {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Drives deterministic simulation until `desired_revision` reaches at least `revision`.
+    pub async fn wait_for_desired(
+        &self,
+        table_uuid: Uuid,
+        revision: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.wait_until(
+            || async {
+                let state = self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok((state.state.desired_revision >= revision).then_some(()))
+            },
+            || async {
+                let state = self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok(format!(
+                    "timed out waiting for desired_revision >= {revision}, got {}",
+                    state.state.desired_revision
+                ))
+            },
+        )
+        .await
+    }
+
+    /// Drives deterministic simulation until reconciliation reaches `revision` and catches up.
+    pub async fn wait_for_reconciled(
+        &self,
+        table_uuid: Uuid,
+        revision: u64,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        self.wait_until(
+            || async {
+                let state = self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await?;
+                if state.state.is_halted() {
+                    let status = self
+                        .metadata
+                        .table_status(&self.catalog_id, table_uuid)
+                        .await?;
+                    return Err(format!("table halted unexpectedly: {status:?}").into());
+                }
+                Ok((state.state.reconciled_revision >= revision
+                    && state.state.reconciled_revision == state.state.desired_revision
+                    && state.pending_rebase.is_none())
+                .then_some(state.state.reconciled_revision))
+            },
+            || async {
+                let state = self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await?;
+                let status = self
+                    .metadata
+                    .table_status(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok(format!(
+                    "timed out waiting for reconciled >= {revision} (reconciled={}, desired={}, pending_rebase={:?}, status={status:?})",
+                    state.state.reconciled_revision,
+                    state.state.desired_revision,
+                    state.pending_rebase.as_ref().map(|r| r.id),
+                ))
+            },
+        )
+        .await
+    }
+
+    /// Drives deterministic simulation until all queued WAL deletions have been garbage collected.
+    pub async fn wait_for_wal_gc(
+        &self,
+        table_uuid: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.wait_until(
+            || async {
+                let status = self
+                    .metadata
+                    .table_status(&self.catalog_id, table_uuid)
+                    .await?;
+                let state = self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok((status.maintenance.wal_gc.pending_batches == 0
+                    && state.state.wal_cleanup().is_none())
+                .then_some(()))
+            },
+            || async {
+                let status = self
+                    .metadata
+                    .table_status(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok(format!(
+                    "timed out waiting for WAL GC (pending={})",
+                    status.maintenance.wal_gc.pending_batches
+                ))
+            },
+        )
+        .await
+    }
+
+    /// Drives deterministic simulation until a table marked for deletion is removed from metadata.
+    pub async fn wait_for_deleted(
+        &self,
+        table_uuid: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.wait_until(
+            || async {
+                match self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await
+                {
+                    Err(se_metadata::Error::TableNotResolved(_)) => Ok(Some(())),
+                    Ok(_) => Ok(None),
+                    Err(err) => Err(err.into()),
+                }
+            },
+            || async { Ok("timed out waiting for table deletion".to_owned()) },
+        )
+        .await
+    }
+
+    /// Drives deterministic simulation until a materialization failure is recorded in table status.
+    pub async fn wait_for_materialization_failure(
+        &self,
+        table_uuid: Uuid,
+    ) -> Result<se_metadata::TableStatus, Box<dyn std::error::Error>> {
+        self.wait_until(
+            || async {
+                let status = self
+                    .metadata
+                    .table_status(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok(status
+                    .ingestion
+                    .materialization
+                    .failure
+                    .is_some()
+                    .then_some(status))
+            },
+            || async { Ok("timed out waiting for materialization failure".to_owned()) },
+        )
+        .await
+    }
+
+    /// Drives deterministic simulation until the table is marked halted in metadata.
+    pub async fn wait_for_halted(
+        &self,
+        table_uuid: Uuid,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.wait_until(
+            || async {
+                let state = self
+                    .metadata
+                    .debug_table(&self.catalog_id, table_uuid)
+                    .await?;
+                Ok(state.state.is_halted().then_some(()))
+            },
+            || async { Ok("timed out waiting for table to halt".to_owned()) },
+        )
+        .await
+    }
+
+    /// Claims the next non-WAL-GC task claim, advancing the mock clock when work is scheduled in the future.
+    pub async fn claim_foreground(
+        &self,
+        worker_id: Uuid,
+    ) -> Result<TaskClaim, Box<dyn std::error::Error>> {
+        for _ in 0..64 {
+            if let Some(claim) = self.metadata.claim_task(worker_id).await? {
+                if matches!(claim.task, ClaimedTask::GarbageCollectWal { .. }) {
+                    self.client
+                        .complete_task(claim.token, TaskCompletion::GarbageCollectWal)
+                        .await?;
+                    continue;
+                }
+                return Ok(claim);
+            }
+
+            let Some(wakeup_at) = self
+                .metadata
+                .next_idle_wakeup(&[], STICKY_HANDOFF_GRACE)
+                .await?
+            else {
+                break;
+            };
+            let now = self.clock.now();
+            if wakeup_at > now {
+                let delta = (wakeup_at - now)
+                    .to_std()
+                    .unwrap_or(Duration::from_millis(1))
+                    .max(Duration::from_millis(1));
+                self.advance(delta).await;
+            }
+        }
+
+        Err("no foreground task available to claim".into())
+    }
+
+    /// Drives one foreground reconciliation task, committing or requesting a rebase on external rewrites.
+    pub async fn drive_reconcile_once(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let worker_id = self.rng.rng().gen_uuid();
+        let claim = self.claim_foreground(worker_id).await?;
+        let ClaimedTask::Reconcile(input) = claim.task else {
+            return Err(format!("expected Reconcile task, got {:?}", claim.task).into());
+        };
+        let table = self.catalog.load_table(&claim.token.table_ident).await?;
+        let outcome = reconcile_once(
+            &table,
+            &input,
+            self.rng.clone(),
+            self.system_clock(),
+            CancellationToken::new(),
+        )
+        .await?;
+        self.client
+            .complete_task(claim.token, TaskCompletion::Reconcile(outcome))
+            .await?;
+        Ok(())
+    }
+
+    /// Commits a schema evolution (`AddSchema` + `SetCurrentSchema`) against the catalog.
+    pub async fn evolve_schema(
+        &self,
+        ident: &TableIdent,
+        schema: Schema,
+    ) -> Result<Table, Box<dyn std::error::Error>> {
+        let table = self.catalog.load_table(ident).await?;
+        let schema_id = schema.schema_id();
+        self.catalog
+            .update_table(
+                TableCommit::builder()
+                    .ident(ident.clone())
+                    .requirements(vec![TableRequirement::UuidMatch {
+                        uuid: table.metadata().uuid(),
+                    }])
+                    .updates(vec![
+                        TableUpdate::AddSchema { schema },
+                        TableUpdate::SetCurrentSchema { schema_id },
+                    ])
+                    .build(),
+            )
+            .await?;
+        Ok(self.catalog.load_table(ident).await?)
+    }
+
+    /// Commits an external `Operation::Replace` snapshot and returns the updated table.
+    pub async fn commit_external_replace(
+        &self,
+        table: &Table,
+        live_data: Vec<DataFile>,
+        live_deletes: Vec<DataFile>,
+    ) -> Result<Table, Box<dyn std::error::Error>> {
+        commit_external_replace(
+            &self.catalog,
+            table,
+            live_data,
+            live_deletes,
+            self.rng.clone(),
+        )
+        .await?;
+        Ok(self.catalog.load_table(table.identifier()).await?)
+    }
+
+    /// Shuts down workers and closes the metadata database cleanly.
+    pub async fn shutdown(mut self) -> Result<(), Box<dyn std::error::Error>> {
+        self.ct.cancel();
+        for (_, handle) in self.workers.drain(..) {
+            handle.await??;
+        }
+        self.stack.close().await?;
+        Ok(())
+    }
+
+    async fn wait_until<T, Check, CheckFut, Msg, MsgFut>(
+        &self,
+        mut check: Check,
+        timeout_message: Msg,
+    ) -> Result<T, Box<dyn std::error::Error>>
+    where
+        Check: FnMut() -> CheckFut,
+        CheckFut: Future<Output = Result<Option<T>, Box<dyn std::error::Error>>>,
+        Msg: FnOnce() -> MsgFut,
+        MsgFut: Future<Output = Result<String, Box<dyn std::error::Error>>>,
+    {
+        let deadline = Instant::now() + Duration::from_secs(15);
+
+        loop {
+            let notified = self.state_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if let Some(value) = check().await? {
+                return Ok(value);
+            }
+
+            tokio::select! {
+                _ = &mut notified => continue,
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+
+            if let Some(value) = check().await? {
+                return Ok(value);
+            }
+
+            let live_workers: Vec<Uuid> = self
+                .workers
+                .iter()
+                .filter(|(_, handle)| !handle.is_finished())
+                .map(|(id, _)| *id)
+                .collect();
+
+            if let Some(wakeup_at) = self
+                .metadata
+                .next_idle_wakeup(&live_workers, STICKY_HANDOFF_GRACE)
+                .await?
+            {
+                let now = self.clock.now();
+                let delta = if wakeup_at > now {
+                    (wakeup_at - now)
+                        .to_std()
+                        .unwrap_or(Duration::from_millis(1))
+                        .max(Duration::from_millis(1))
+                } else {
+                    Duration::from_millis(1)
+                };
+                self.advance(delta).await;
+            }
+
+            if Instant::now() > deadline {
+                return Err(timeout_message().await?.into());
+            }
+        }
+    }
 }

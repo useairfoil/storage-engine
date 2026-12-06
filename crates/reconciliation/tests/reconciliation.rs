@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::atomic::Ordering,
+    sync::{Arc, atomic::Ordering},
 };
 
 use iceberg::{
@@ -14,8 +14,13 @@ use iceberg::{
     table::Table,
 };
 use iceberg_catalog_rest::{REST_CATALOG_PROP_URI, RestCatalog, RestCatalogBuilder};
+use se_common::{
+    clock::{MockSystemClock, SystemClock},
+    rand::SeRand,
+};
 use se_iceberg::testing::{
     MockRestCatalog, SharedMemoryStorageFactory, commit_external_replace, live_manifest_files,
+    with_last_updated_ms,
 };
 use se_metadata::{
     PreparedCommit, RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
@@ -30,6 +35,7 @@ use se_reconciliation::{
     },
 };
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Serialize)]
@@ -82,7 +88,20 @@ async fn prepares_partitioned_append_with_bounds_and_batched_heartbeats()
         base_snapshot_id: None,
     };
     let (heartbeat, beats) = recording_heartbeat();
-    let commit = prepare_reconciliation(&table, &plan, &files, &[], &[], &heartbeat).await?;
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let commit = prepare_reconciliation(
+        &table,
+        &plan,
+        &files,
+        &[],
+        &[],
+        &heartbeat,
+        rng,
+        clock,
+        CancellationToken::new(),
+    )
+    .await?;
 
     let published = apply_commit(&catalog, &ident, commit).await?;
     let snapshot = published
@@ -225,16 +244,28 @@ async fn resolves_upsert_commits_and_external_rewrites() -> Result<(), Box<dyn s
         removed_vectors: Vec::new(),
     };
 
-    let ReconciliationOutcome::Commit(commit1) = reconcile_once(&initial, &input1).await? else {
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+    let ReconciliationOutcome::Commit(commit1) =
+        reconcile_once(&initial, &input1, rng.clone(), clock.clone(), ct.clone()).await?
+    else {
         return Err("expected Commit outcome".into());
     };
     let s1 = apply_commit(&catalog, &ident, commit1.clone()).await?;
 
     // AlreadyPublished returns Commit when a prepared commit is supplied and Conflict otherwise.
-    let recovered =
-        resolve_external_snapshots(&s1, &plan1, Some(commit1.clone()), &noop_heartbeat()).await?;
+    let recovered = resolve_external_snapshots(
+        &s1,
+        &plan1,
+        Some(commit1.clone()),
+        &noop_heartbeat(),
+        ct.clone(),
+    )
+    .await?;
     assert!(matches!(recovered, ReconciliationOutcome::Commit(c) if c == commit1));
-    let missing_prepared = resolve_external_snapshots(&s1, &plan1, None, &noop_heartbeat()).await;
+    let missing_prepared =
+        resolve_external_snapshots(&s1, &plan1, None, &noop_heartbeat(), ct.clone()).await;
     assert!(matches!(missing_prepared, Err(Error::Conflict(_))));
 
     // Replace dv1 with dv2 alongside a new data file in revision 2.
@@ -270,7 +301,9 @@ async fn resolves_upsert_commits_and_external_rewrites() -> Result<(), Box<dyn s
             removed_revision: Some(2),
         }],
     };
-    let ReconciliationOutcome::Commit(commit2) = reconcile_once(&s1, &input2).await? else {
+    let ReconciliationOutcome::Commit(commit2) =
+        reconcile_once(&s1, &input2, rng.clone(), clock.clone(), ct.clone()).await?
+    else {
         return Err("expected Commit outcome".into());
     };
     let s2 = apply_commit(&catalog, &ident, commit2).await?;
@@ -282,7 +315,14 @@ async fn resolves_upsert_commits_and_external_rewrites() -> Result<(), Box<dyn s
         "memory://upsert/data/f2.parquet",
         1,
     )?;
-    commit_external_replace(&catalog, &s2, vec![compacted, f2, f3], vec![ext_dv]).await?;
+    commit_external_replace(
+        &catalog,
+        &s2,
+        vec![compacted, f2, f3],
+        vec![ext_dv],
+        rng.clone(),
+    )
+    .await?;
     let s3 = catalog.load_table(&ident).await?;
 
     let stale_input = ReconciliationInput {
@@ -297,7 +337,9 @@ async fn resolves_upsert_commits_and_external_rewrites() -> Result<(), Box<dyn s
         added_vectors: Vec::new(),
         removed_vectors: Vec::new(),
     };
-    let ReconciliationOutcome::Rebase(rebase) = reconcile_once(&s3, &stale_input).await? else {
+    let ReconciliationOutcome::Rebase(rebase) =
+        reconcile_once(&s3, &stale_input, rng, clock, ct).await?
+    else {
         return Err("expected Rebase outcome".into());
     };
 
@@ -394,6 +436,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
     bad_bounds.metadata.lower_bounds.insert(99, vec![1, 2]);
 
     let fenced_hb = Heartbeat::new(|| async { Err(se_metadata_client::Error::TaskFenced) });
+    let rng = Arc::new(SeRand::new(7));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
 
     let outcomes = vec![
         (
@@ -409,6 +454,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
                     &[],
                     &[],
                     &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
                 )
                 .await,
             )?,
@@ -427,6 +475,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
                     &[],
                     &[],
                     &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
                 )
                 .await,
             )?,
@@ -444,6 +495,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
                     &[],
                     &[],
                     &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
                 )
                 .await,
             )?,
@@ -461,6 +515,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
                     }],
                     &[],
                     &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
                 )
                 .await,
             )?,
@@ -468,7 +525,18 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
         (
             "removed_vector_out_of_range",
             expect_err(
-                prepare_reconciliation(&table, &base_plan, &[], &[], &[valid_dv], &hb).await,
+                prepare_reconciliation(
+                    &table,
+                    &base_plan,
+                    &[],
+                    &[],
+                    &[valid_dv],
+                    &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
+                )
+                .await,
             )?,
         ),
         (
@@ -484,6 +552,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
                     &[],
                     &[],
                     &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
                 )
                 .await,
             )?,
@@ -491,19 +562,52 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
         (
             "missing_partition_spec",
             expect_err(
-                prepare_reconciliation(&table, &base_plan, &[bad_spec], &[], &[], &hb).await,
+                prepare_reconciliation(
+                    &table,
+                    &base_plan,
+                    &[bad_spec],
+                    &[],
+                    &[],
+                    &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
+                )
+                .await,
             )?,
         ),
         (
             "mismatched_partition_fields",
             expect_err(
-                prepare_reconciliation(&table, &base_plan, &[bad_partition], &[], &[], &hb).await,
+                prepare_reconciliation(
+                    &table,
+                    &base_plan,
+                    &[bad_partition],
+                    &[],
+                    &[],
+                    &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
+                )
+                .await,
             )?,
         ),
         (
             "unknown_bound_field",
             expect_err(
-                prepare_reconciliation(&table, &base_plan, &[bad_bounds], &[], &[], &hb).await,
+                prepare_reconciliation(
+                    &table,
+                    &base_plan,
+                    &[bad_bounds],
+                    &[],
+                    &[],
+                    &hb,
+                    rng.clone(),
+                    clock.clone(),
+                    ct.clone(),
+                )
+                .await,
             )?,
         ),
         (
@@ -516,6 +620,9 @@ async fn rejects_invalid_inputs_and_propagates_fenced_heartbeat()
                     &[],
                     &[],
                     &fenced_hb,
+                    rng,
+                    clock,
+                    ct,
                 )
                 .await,
             )?,
@@ -603,17 +710,20 @@ fn partitioned_append_table(ident: &TableIdent, file_io: FileIO) -> iceberg::Res
     let uuid = Uuid::from_u128(0x5001);
     let location = "memory://part".to_owned();
     let metadata_location = format!("{location}/metadata/00000-{uuid}.metadata.json");
-    let metadata = TableMetadataBuilder::new(
-        schema,
-        spec,
-        sort_order,
-        location,
-        FormatVersion::V3,
-        HashMap::new(),
-    )?
-    .assign_uuid(uuid)
-    .build()?
-    .metadata;
+    let metadata = with_last_updated_ms(
+        &TableMetadataBuilder::new(
+            schema,
+            spec,
+            sort_order,
+            location,
+            FormatVersion::V3,
+            HashMap::new(),
+        )?
+        .assign_uuid(uuid)
+        .build()?
+        .metadata,
+        0,
+    )?;
 
     Table::builder()
         .runtime(iceberg::Runtime::try_current()?)
@@ -636,17 +746,20 @@ fn upsert_table(ident: &TableIdent, file_io: FileIO) -> iceberg::Result<Table> {
     let uuid = Uuid::from_u128(0x5002);
     let location = "memory://upsert".to_owned();
     let metadata_location = format!("{location}/metadata/00000-{uuid}.metadata.json");
-    let metadata = TableMetadataBuilder::new(
-        schema,
-        UnboundPartitionSpec::default(),
-        SortOrder::unsorted_order(),
-        location,
-        FormatVersion::V3,
-        HashMap::new(),
-    )?
-    .assign_uuid(uuid)
-    .build()?
-    .metadata;
+    let metadata = with_last_updated_ms(
+        &TableMetadataBuilder::new(
+            schema,
+            UnboundPartitionSpec::default(),
+            SortOrder::unsorted_order(),
+            location,
+            FormatVersion::V3,
+            HashMap::new(),
+        )?
+        .assign_uuid(uuid)
+        .build()?
+        .metadata,
+        0,
+    )?;
 
     Table::builder()
         .runtime(iceberg::Runtime::try_current()?)

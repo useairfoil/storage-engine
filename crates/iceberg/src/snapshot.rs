@@ -1,6 +1,9 @@
 //! Iceberg snapshot preparation, ancestry inspection, and file diffing.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use futures::future::try_join_all;
 use iceberg::{
@@ -13,8 +16,9 @@ use iceberg::{
     table::Table,
     transaction::Transaction,
 };
-use se_common::clock::{DefaultSystemClock, SystemClock};
+use se_common::clock::SystemClock;
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const CONCURRENT_MANIFEST_LOADS: usize = 16;
@@ -63,6 +67,9 @@ pub enum Error {
 
     #[error("incompatible table state: {0}")]
     IncompatibleTable(&'static str),
+
+    #[error("snapshot operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -94,6 +101,7 @@ enum AncestryWalk {
 enum InspectionError {
     Iceberg(iceberg::Error),
     Conflict(&'static str),
+    Cancelled,
 }
 
 /// Prepares a fast-append snapshot and guarded base requirements without catalog submission.
@@ -102,7 +110,13 @@ pub async fn prepare_append(
     commit_id: Uuid,
     data_files: Vec<DataFile>,
     snapshot_properties: HashMap<String, String>,
+    clock: Arc<dyn SystemClock>,
+    ct: CancellationToken,
 ) -> Result<PreparedSnapshot> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     let metadata = table.metadata();
     if metadata.table_properties()?.encryption_key_id.is_some() {
         return Err(Error::IncompatibleTable(
@@ -110,21 +124,38 @@ pub async fn prepare_append(
         ));
     }
 
-    let mut action = Transaction::new(table)
-        .fast_append()
-        .set_commit_uuid(commit_id)
-        .set_snapshot_properties(snapshot_properties)
-        .add_data_files(data_files)
-        .prepare(table)
-        .await?;
+    let mut action = ct
+        .run_until_cancelled(
+            Transaction::new(table)
+                .fast_append()
+                .set_commit_uuid(commit_id)
+                .set_snapshot_properties(snapshot_properties)
+                .add_data_files(data_files)
+                .prepare(table),
+        )
+        .await
+        .ok_or(Error::Cancelled)??;
+
+    let timestamp_ms = clock.now().timestamp_millis();
+    let updates = action
+        .take_updates()
+        .into_iter()
+        .map(|update| match update {
+            TableUpdate::AddSnapshot { snapshot } => TableUpdate::AddSnapshot {
+                snapshot: rebuild_snapshot_with_timestamp(snapshot, timestamp_ms),
+            },
+            other => other,
+        })
+        .collect();
 
     Ok(PreparedSnapshot {
-        updates: action.take_updates(),
+        updates,
         requirements: base_requirements(metadata),
     })
 }
 
 /// Prepares an unpartitioned v3 upsert snapshot replacing cumulative deletion vectors.
+#[allow(clippy::too_many_arguments)]
 pub async fn prepare_upsert(
     table: &Table,
     commit_id: Uuid,
@@ -132,7 +163,13 @@ pub async fn prepare_upsert(
     added_vectors: Vec<DataFile>,
     removed_vectors: Vec<DataFile>,
     mut snapshot_properties: HashMap<String, String>,
+    clock: Arc<dyn SystemClock>,
+    ct: CancellationToken,
 ) -> Result<PreparedSnapshot> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     let metadata = table.metadata();
     if metadata.format_version() != FormatVersion::V3
         || !metadata.default_partition_spec().is_unpartitioned()
@@ -178,6 +215,7 @@ pub async fn prepare_upsert(
                 &mut removed,
                 &targets,
                 &data_files,
+                &ct,
             )
             .await?
         }
@@ -186,6 +224,9 @@ pub async fn prepare_upsert(
     for (files, deletes) in [(&data_files, false), (&added_vectors, true)] {
         if files.is_empty() {
             continue;
+        }
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
         }
 
         let builder = ManifestWriterBuilder::new(
@@ -205,12 +246,20 @@ pub async fn prepare_upsert(
             accumulate_file(&mut totals, file);
         }
 
-        manifests.push(writer.write_manifest_file().await?);
+        manifests.push(
+            ct.run_until_cancelled(writer.write_manifest_file())
+                .await
+                .ok_or(Error::Cancelled)??,
+        );
     }
 
     let manifest_list = format!("{root}-list.avro");
+    let list_output = ct
+        .run_until_cancelled(table.file_io().new_output(&manifest_list)?.writer())
+        .await
+        .ok_or(Error::Cancelled)??;
     let mut writer = ManifestListWriter::v3(
-        table.file_io().new_output(&manifest_list)?.writer().await?,
+        list_output,
         snapshot_id,
         metadata.current_snapshot_id(),
         sequence,
@@ -221,7 +270,9 @@ pub async fn prepare_upsert(
         .next_row_id()
         .ok_or(Error::IncompatibleTable("missing v3 row IDs"))?
         - metadata.next_row_id();
-    writer.close().await?;
+    ct.run_until_cancelled(writer.close())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     for (key, value) in SUMMARY_KEYS.into_iter().zip(totals) {
         snapshot_properties.insert(key.to_owned(), value.to_string());
@@ -233,7 +284,7 @@ pub async fn prepare_upsert(
         .with_sequence_number(sequence)
         .with_schema_id(metadata.current_schema_id())
         .with_manifest_list(manifest_list)
-        .with_timestamp_ms(DefaultSystemClock::default().now().timestamp_millis())
+        .with_timestamp_ms(clock.now().timestamp_millis())
         .with_row_range(metadata.next_row_id(), assigned_rows)
         .with_summary(Summary {
             operation: Operation::Overwrite,
@@ -262,18 +313,25 @@ pub async fn inspect_external_snapshots(
     base_snapshot_id: Option<i64>,
     reconciliation_property: (&str, &str),
     revision_property: (&str, &str),
+    ct: CancellationToken,
 ) -> Result<ExternalSnapshotOutcome> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     match inspect_inner(
         table,
         base_snapshot_id,
         reconciliation_property,
         revision_property,
+        &ct,
     )
     .await
     {
         Ok(outcome) => Ok(outcome),
         Err(InspectionError::Conflict(reason)) => Ok(ExternalSnapshotOutcome::Conflict(reason)),
         Err(InspectionError::Iceberg(error)) => Err(Error::Iceberg(error)),
+        Err(InspectionError::Cancelled) => Err(Error::Cancelled),
     }
 }
 
@@ -378,8 +436,12 @@ async fn prepare_base_manifests(
     removed: &mut RemovedVectors<'_>,
     targets: &HashSet<String>,
     data_files: &[DataFile],
+    ct: &CancellationToken,
 ) -> Result<(Vec<ManifestFile>, [u64; 5])> {
-    let mut manifests = live_manifest_entries(table, snapshot).await?;
+    let mut manifests = ct
+        .run_until_cancelled(live_manifest_entries(table, snapshot))
+        .await
+        .ok_or(Error::Cancelled)??;
     let mut removed_totals = [0u64; 5];
 
     if !removed.is_empty() {
@@ -393,25 +455,29 @@ async fn prepare_base_manifests(
                 break;
             }
 
-            let loaded = try_join_all(
-                chunk
-                    .iter()
-                    .map(|&idx| manifests[idx].load_manifest(table.file_io())),
-            )
-            .await?;
+            let loaded = ct
+                .run_until_cancelled(try_join_all(
+                    chunk
+                        .iter()
+                        .map(|&idx| manifests[idx].load_manifest(table.file_io())),
+                ))
+                .await
+                .ok_or(Error::Cancelled)??;
 
             for (&idx, entries) in chunk.iter().zip(&loaded) {
                 if inspect_delete_manifest(entries, removed, targets)? {
-                    manifests[idx] = rewrite_delete_manifest(
-                        table,
-                        snapshot_id,
-                        root,
-                        next_manifest_index,
-                        entries,
-                        removed,
-                        &mut removed_totals,
-                    )
-                    .await?;
+                    manifests[idx] = ct
+                        .run_until_cancelled(rewrite_delete_manifest(
+                            table,
+                            snapshot_id,
+                            root,
+                            next_manifest_index,
+                            entries,
+                            removed,
+                            &mut removed_totals,
+                        ))
+                        .await
+                        .ok_or(Error::Cancelled)??;
                 }
             }
         }
@@ -429,7 +495,7 @@ async fn prepare_base_manifests(
         return Ok((manifests, totals));
     }
 
-    let totals = recompute_totals_and_validate(table, &manifests, targets, data_files).await?;
+    let totals = recompute_totals_and_validate(table, &manifests, targets, data_files, ct).await?;
     Ok((manifests, totals))
 }
 
@@ -449,16 +515,19 @@ async fn live_manifest_entries(
 async fn load_manifests_concurrently<'a>(
     table: &Table,
     manifests: &'a [ManifestFile],
-) -> iceberg::Result<Vec<(&'a ManifestFile, Manifest)>> {
+    ct: &CancellationToken,
+) -> Result<Vec<(&'a ManifestFile, Manifest)>> {
     let mut out = Vec::with_capacity(manifests.len());
 
     for chunk in manifests.chunks(CONCURRENT_MANIFEST_LOADS) {
-        let loaded = try_join_all(
-            chunk
-                .iter()
-                .map(|manifest| manifest.load_manifest(table.file_io())),
-        )
-        .await?;
+        let loaded = ct
+            .run_until_cancelled(try_join_all(
+                chunk
+                    .iter()
+                    .map(|manifest| manifest.load_manifest(table.file_io())),
+            ))
+            .await
+            .ok_or(Error::Cancelled)??;
         out.extend(chunk.iter().zip(loaded));
     }
 
@@ -537,6 +606,7 @@ async fn recompute_totals_and_validate(
     manifests: &[ManifestFile],
     targets: &HashSet<String>,
     data_files: &[DataFile],
+    ct: &CancellationToken,
 ) -> Result<[u64; 5]> {
     let mut totals = [0u64; 5];
     let mut missing_targets: HashSet<&str> = targets.iter().map(String::as_str).collect();
@@ -545,7 +615,7 @@ async fn recompute_totals_and_validate(
     }
 
     let empty_removed = RemovedVectors::default();
-    for (manifest, entries) in load_manifests_concurrently(table, manifests).await? {
+    for (manifest, entries) in load_manifests_concurrently(table, manifests, ct).await? {
         if manifest.content == ManifestContentType::Deletes {
             inspect_delete_manifest(&entries, &empty_removed, targets)?;
         }
@@ -621,11 +691,32 @@ fn accumulate_file(totals: &mut [u64; 5], file: &DataFile) {
     }
 }
 
+fn rebuild_snapshot_with_timestamp(snapshot: Snapshot, timestamp_ms: i64) -> Snapshot {
+    let summary = snapshot.summary().clone();
+    let manifest_list = snapshot.manifest_list().to_owned();
+    let builder = Snapshot::builder()
+        .with_snapshot_id(snapshot.snapshot_id())
+        .with_parent_snapshot_id(snapshot.parent_snapshot_id())
+        .with_sequence_number(snapshot.sequence_number())
+        .schema_id_opt(snapshot.schema_id())
+        .with_manifest_list(manifest_list)
+        .with_timestamp_ms(timestamp_ms)
+        .with_summary(summary);
+
+    match (snapshot.first_row_id(), snapshot.added_rows_count()) {
+        (Some(first_row_id), Some(added_rows)) => {
+            builder.with_row_range(first_row_id, added_rows).build()
+        }
+        _ => builder.build(),
+    }
+}
+
 async fn inspect_inner(
     table: &Table,
     base_snapshot_id: Option<i64>,
     reconciliation_property: (&str, &str),
     revision_property: (&str, &str),
+    ct: &CancellationToken,
 ) -> std::result::Result<ExternalSnapshotOutcome, InspectionError> {
     let metadata = table.metadata();
     let head = metadata
@@ -653,14 +744,14 @@ async fn inspect_inner(
                 .ok_or(InspectionError::Conflict(
                     "base snapshot metadata is missing",
                 ))?;
-            load_live_files(table, base).await?
+            load_live_files(table, base, ct).await?
         }
         None => LiveFiles {
             data: HashMap::new(),
             deletes: HashMap::new(),
         },
     };
-    let head_files = load_live_files(table, head).await?;
+    let head_files = load_live_files(table, head, ct).await?;
 
     validate_head_vectors(&head_files)?;
 
@@ -742,12 +833,23 @@ fn matches_properties(
 async fn load_live_files(
     table: &Table,
     snapshot: &SnapshotRef,
+    ct: &CancellationToken,
 ) -> std::result::Result<LiveFiles, InspectionError> {
     let mut data = HashMap::new();
     let mut deletes = HashMap::new();
 
-    let manifests = live_manifest_entries(table, snapshot).await?;
-    for (manifest, entries) in load_manifests_concurrently(table, &manifests).await? {
+    let manifests = ct
+        .run_until_cancelled(live_manifest_entries(table, snapshot))
+        .await
+        .ok_or(InspectionError::Cancelled)??;
+    for (manifest, entries) in load_manifests_concurrently(table, &manifests, ct)
+        .await
+        .map_err(|err| match err {
+            Error::Cancelled => InspectionError::Cancelled,
+            Error::Iceberg(err) => InspectionError::Iceberg(err),
+            Error::IncompatibleTable(reason) => InspectionError::Conflict(reason),
+        })?
+    {
         for entry in entries.entries().iter().filter(|entry| entry.is_alive()) {
             let file = &entry.data_file;
 

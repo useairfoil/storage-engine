@@ -1,13 +1,17 @@
 mod catalog;
 mod heartbeat;
+mod in_process;
+#[cfg(feature = "test-util")]
+pub mod testing;
 mod wal;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 pub use catalog::{CatalogCache, CatalogCacheError, DEFAULT_CATALOG_CACHE_TTL};
 pub use heartbeat::Heartbeat;
 use iceberg::TableIdent;
+pub use in_process::InProcessMetadataClient;
 use reqwest::{Client, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_tracing::TracingMiddleware;
@@ -233,17 +237,7 @@ impl MetadataClient for HttpMetadataClient {
         }
 
         let (status, body) = read_error(response).await?;
-        Err(match body.code {
-            ErrorCode::CatalogNotFound => Error::CatalogNotFound,
-            ErrorCode::TableNotFound | ErrorCode::TableNotResolved => {
-                Error::TableNotFound(table.clone())
-            }
-            ErrorCode::TableDeleting
-            | ErrorCode::TableHalted
-            | ErrorCode::TableUuidMismatch
-            | ErrorCode::TableIdentMismatch => Error::TableUnavailable(table.clone()),
-            _ => map_error(status, body),
-        })
+        Err(map_resolve_error(table, status, body))
     }
 
     #[instrument(name = "metadata_client.update_table", skip_all, fields(catalog.id = %catalog_id, table.uuid = %table_uuid, table.ident = %patch.table_ident), err)]
@@ -283,38 +277,9 @@ impl MetadataClient for HttpMetadataClient {
         clock: Arc<dyn SystemClock>,
     ) -> Heartbeat {
         let client = self.clone();
-        let last_beat = Arc::new(tokio::sync::Mutex::new(clock.now()));
-        Heartbeat::new(move || {
+        throttled_heartbeat(token, timeout, clock, move |token| {
             let client = client.clone();
-            let token = token.clone();
-            let clock = clock.clone();
-            let last_beat = last_beat.clone();
-
-            async move {
-                let mut last_beat = last_beat.lock().await;
-                let now = clock.now();
-                if (now - *last_beat).to_std().unwrap_or_default() <= timeout / 2 {
-                    return Ok(());
-                }
-                let span = info_span!(
-                    "metadata_client.heartbeat_task",
-                    catalog.id = %token.catalog_id,
-                    table.uuid = %token.table_uuid,
-                    table.ident = %token.table_ident,
-                    worker.id = %token.worker_id,
-                    attempt.id = %token.attempt_id,
-                );
-                async move {
-                    client
-                        .post_task("heartbeat", &token)
-                        .await
-                        .inspect_err(|error| tracing::error!(%error))
-                }
-                .instrument(span)
-                .await?;
-                *last_beat = now;
-                Ok(())
-            }
+            async move { client.post_task("heartbeat", &token).await.map(|_| ()) }
         })
     }
 
@@ -429,13 +394,72 @@ impl MetadataClient for HttpMetadataClient {
     }
 }
 
+pub(crate) fn throttled_heartbeat<F, Fut>(
+    token: TaskToken,
+    timeout: Duration,
+    clock: Arc<dyn SystemClock>,
+    send: F,
+) -> Heartbeat
+where
+    F: Fn(TaskToken) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let send = Arc::new(send);
+    let last_beat = Arc::new(tokio::sync::Mutex::new(clock.now()));
+    Heartbeat::new(move || {
+        let send = send.clone();
+        let token = token.clone();
+        let clock = clock.clone();
+        let last_beat = last_beat.clone();
+
+        async move {
+            let mut last_beat = last_beat.lock().await;
+            let now = clock.now();
+            if (now - *last_beat).to_std().unwrap_or_default() <= timeout / 2 {
+                return Ok(());
+            }
+            let span = info_span!(
+                "metadata_client.heartbeat_task",
+                catalog.id = %token.catalog_id,
+                table.uuid = %token.table_uuid,
+                table.ident = %token.table_ident,
+                worker.id = %token.worker_id,
+                attempt.id = %token.attempt_id,
+            );
+            async move {
+                send(token)
+                    .await
+                    .inspect_err(|error| tracing::error!(%error))
+            }
+            .instrument(span)
+            .await?;
+            *last_beat = now;
+            Ok(())
+        }
+    })
+}
+
 async fn read_error(response: Response) -> Result<(StatusCode, ErrorBody)> {
     let status = response.status();
     let body = response.json().await?;
     Ok((status, body))
 }
 
-fn map_error(status: StatusCode, body: ErrorBody) -> Error {
+pub(crate) fn map_resolve_error(table: &TableIdent, status: StatusCode, body: ErrorBody) -> Error {
+    match body.code {
+        ErrorCode::CatalogNotFound => Error::CatalogNotFound,
+        ErrorCode::TableNotFound | ErrorCode::TableNotResolved => {
+            Error::TableNotFound(table.clone())
+        }
+        ErrorCode::TableDeleting
+        | ErrorCode::TableHalted
+        | ErrorCode::TableUuidMismatch
+        | ErrorCode::TableIdentMismatch => Error::TableUnavailable(table.clone()),
+        _ => map_error(status, body),
+    }
+}
+
+pub(crate) fn map_error(status: StatusCode, body: ErrorBody) -> Error {
     match body.code {
         ErrorCode::TaskFenced => Error::TaskFenced,
         ErrorCode::ReconciliationConflict => Error::ReconciliationConflict,
@@ -460,6 +484,20 @@ async fn map_metadata_response(response: Response) -> Result<Response> {
     Err(map_error(status, body))
 }
 
+pub(crate) fn map_wal_error(body: ErrorBody) -> se_wal::Error {
+    match body.code {
+        ErrorCode::TableDeleting
+        | ErrorCode::TableHalted
+        | ErrorCode::TableIdentMismatch
+        | ErrorCode::TableUuidMismatch
+        | ErrorCode::TableNotResolved
+        | ErrorCode::TableNotFound
+        | ErrorCode::CatalogNotFound
+        | ErrorCode::TaskFenced => se_wal::Error::Fenced,
+        _ => se_wal::Error::Commit(body.error),
+    }
+}
+
 async fn map_wal_response(response: Response) -> se_wal::Result<Response> {
     if response.status().is_success() {
         return Ok(response);
@@ -470,15 +508,5 @@ async fn map_wal_response(response: Response) -> se_wal::Result<Response> {
         .await
         .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
 
-    match body.code {
-        ErrorCode::TableDeleting
-        | ErrorCode::TableHalted
-        | ErrorCode::TableIdentMismatch
-        | ErrorCode::TableUuidMismatch
-        | ErrorCode::TableNotResolved
-        | ErrorCode::TableNotFound
-        | ErrorCode::CatalogNotFound
-        | ErrorCode::TaskFenced => Err(se_wal::Error::Fenced),
-        _ => Err(se_wal::Error::Commit(body.error)),
-    }
+    Err(map_wal_error(body))
 }

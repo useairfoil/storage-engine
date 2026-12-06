@@ -4,11 +4,13 @@ use se_iceberg::schema::{SchemaExt, TableMode};
 use se_metadata_client::{
     AcceptedIndexDelta, Heartbeat, IndexDelta, TaskCompletion, TaskToken, WalClient, WalRange,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, info_span, instrument};
 
 use crate::{Error, Result, Worker};
 
 impl Worker {
+    #[allow(clippy::too_many_arguments)]
     #[instrument(name = "worker.materialize", skip_all)]
     pub(super) async fn materialize(
         &self,
@@ -18,8 +20,9 @@ impl Worker {
         epoch: u64,
         last_index_delta: Option<AcceptedIndexDelta>,
         heartbeat: Heartbeat,
+        ct: CancellationToken,
     ) -> Result<()> {
-        let table = self.load_table(&token).await?;
+        let table = self.load_table(&token, &ct).await?;
         let wal: Arc<_> = WalClient::new(
             self.metadata.clone(),
             token.catalog_id.clone(),
@@ -34,14 +37,20 @@ impl Worker {
             .ok_or(se_materialization::Error::SchemaMissing(schema_id))?;
 
         let (result, index) = if schema.table_mode() == TableMode::Upsert {
-            let index = self.open_index(&token, epoch).await?;
+            let index = self.open_index(&token, epoch, &ct).await?;
             let result = async {
                 if let Some(delta) = &last_index_delta {
-                    index
-                        .recover(delta)
-                        .instrument(info_span!("materialize.index_recover"))
-                        .await?;
-                    heartbeat.beat().await.map_err(Error::Heartbeat)?;
+                    ct.run_until_cancelled(
+                        index
+                            .recover(delta)
+                            .instrument(info_span!("materialize.index_recover")),
+                    )
+                    .await
+                    .ok_or(Error::Cancelled)??;
+                    ct.run_until_cancelled(heartbeat.beat())
+                        .await
+                        .ok_or(Error::Cancelled)?
+                        .map_err(Error::Heartbeat)?;
                 }
 
                 Ok::<_, Error>(
@@ -54,6 +63,8 @@ impl Worker {
                         schema_id,
                         &index,
                         &heartbeat,
+                        self.rng.clone(),
+                        ct.clone(),
                     )
                     .instrument(info_span!(
                         "materialize.materialization",
@@ -79,6 +90,8 @@ impl Worker {
                 range,
                 schema_id,
                 heartbeat,
+                self.rng.clone(),
+                ct.clone(),
             )
             .instrument(info_span!(
                 "materialize.materialization",
@@ -93,10 +106,18 @@ impl Worker {
             id,
             range: result.range,
         });
-        let completion = self
-            .metadata
-            .complete_task(token.clone(), TaskCompletion::Materialize(result))
-            .await;
+        let Some(completion) = ct
+            .run_until_cancelled(
+                self.metadata
+                    .complete_task(token.clone(), TaskCompletion::Materialize(result)),
+            )
+            .await
+        else {
+            if let Some(index) = index {
+                let _ = index.close().await;
+            }
+            return Err(Error::Cancelled);
+        };
 
         if let Some(index) = index {
             let applied = match (&completion, delta) {

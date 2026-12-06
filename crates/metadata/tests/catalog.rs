@@ -484,6 +484,7 @@ async fn database_failure_cleans_up_staged_secret_and_preserves_original_error()
             store,
             db,
             secrets,
+            rng,
             clock,
             server,
             metadata: setup_metadata,
@@ -502,7 +503,7 @@ async fn database_failure_cleans_up_staged_secret_and_preserves_original_error()
             inner: secrets.clone(),
             db: db.clone(),
         });
-        let metadata = Metadata::from_db(db, faulty, clock.clone()).await?;
+        let metadata = Metadata::from_db(db, faulty, rng.clone(), clock.clone()).await?;
 
         let result = if update {
             metadata
@@ -524,7 +525,7 @@ async fn database_failure_cleans_up_staged_secret_and_preserves_original_error()
         );
 
         let reopened =
-            Metadata::from_db(Db::open("metadata", store).await?, secrets, clock).await?;
+            Metadata::from_db(Db::open("metadata", store).await?, secrets, rng, clock).await?;
         assert_eq!(reopened.get_catalog(&id).await?, update.then_some(original));
         reopened.close().await?;
     }

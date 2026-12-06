@@ -23,9 +23,7 @@ pub struct TableState {
     pub desired_revision: u64,
     pub reconciled_revision: u64,
     pub reconciled_snapshot_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub index_rebase_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_index_delta: Option<AcceptedIndexDelta>,
     pub lifecycle: LifecycleState,
 }
@@ -304,8 +302,4 @@ impl TaskKind {
             Self::GarbageCollectWal => 3,
         }
     }
-}
-
-fn is_zero(value: &u64) -> bool {
-    *value == 0
 }

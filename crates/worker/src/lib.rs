@@ -14,7 +14,7 @@ use std::{
 
 use iceberg::{io::StorageFactory, table::Table};
 use object_store::{ObjectStore, path::Path};
-use se_common::clock::SystemClock;
+use se_common::{clock::SystemClock, rand::SeRand};
 use se_materialization::TableIndex;
 use se_metadata_client::{
     CatalogCache, CatalogCacheError, CatalogId, ClaimedTask, MetadataClient, TaskClaim,
@@ -37,6 +37,7 @@ pub struct Worker {
     worker_id: Uuid,
     metadata: Arc<dyn MetadataClient>,
     catalogs: CatalogCache,
+    rng: Arc<SeRand>,
     clock: Arc<dyn SystemClock>,
     object_store: Arc<dyn ObjectStore>,
     index_cache: Mutex<IndexCache<TableIndex>>,
@@ -67,6 +68,9 @@ pub enum Error {
 
     #[error("progress heartbeat failed: {0}")]
     Heartbeat(se_metadata_client::Error),
+
+    #[error("worker task cancelled")]
+    Cancelled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -92,6 +96,7 @@ impl Worker {
         object_store: Arc<dyn ObjectStore>,
         storage_factory: Arc<dyn StorageFactory>,
         options: WorkerOptions,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
     ) -> Self {
         let catalogs = CatalogCache::new(metadata.clone(), storage_factory, clock.clone());
@@ -100,13 +105,14 @@ impl Worker {
             worker_id,
             metadata,
             catalogs,
+            rng,
             clock,
             object_store,
             index_cache: Mutex::new(IndexCache::new(options.index_cache_size)),
         }
     }
 
-    /// Executes and supervises one task at a time, finishing the current task before cancellation.
+    /// Executes and supervises one task at a time until cancelled, closing cached indexes on exit.
     pub async fn run(self, ct: CancellationToken) -> Result<()> {
         let outcome = self.run_loop(ct).await;
         self.close_cached_indexes().await;
@@ -130,9 +136,12 @@ impl Worker {
                     let task_kind = claim.task.task_kind();
                     info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task assigned");
 
-                    match self.run_task(claim, timeout).await {
+                    match Box::pin(self.run_task(claim, timeout, ct.clone())).await {
                         Ok(()) => {
                             info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task completed");
+                        }
+                        Err(error) if error.is_cancelled() || ct.is_cancelled() => {
+                            return Ok(());
                         }
                         Err(error) if error.is_fenced() => {
                             info!(worker.id = %self.worker_id, attempt.id = %token.attempt_id, catalog.id = %token.catalog_id, table.ident = %token.table_ident, table.uuid = %token.table_uuid, task.kind = task_kind, "task fenced");
@@ -145,7 +154,15 @@ impl Worker {
                             }
 
                             // Release only the attempt; accepted progress and prepared commits survive.
-                            match self.metadata.fail_task(token, error.failure_code()).await {
+                            let Some(failed) = ct
+                                .run_until_cancelled(
+                                    self.metadata.fail_task(token, error.failure_code()),
+                                )
+                                .await
+                            else {
+                                return Ok(());
+                            };
+                            match failed {
                                 Ok(()) | Err(se_metadata_client::Error::TaskFenced) => {}
                                 Err(error) => return Err(error.into()),
                             }
@@ -179,7 +196,16 @@ impl Worker {
         ),
         err
     )]
-    async fn run_task(&self, claim: TaskClaim, timeout: Duration) -> Result<()> {
+    async fn run_task(
+        &self,
+        claim: TaskClaim,
+        timeout: Duration,
+        ct: CancellationToken,
+    ) -> Result<()> {
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         if let Some(eligible_at) = claim.eligible_at {
             let delay = (self.clock.now() - eligible_at)
                 .to_std()
@@ -204,6 +230,7 @@ impl Worker {
                     epoch,
                     last_index_delta,
                     heartbeat,
+                    ct,
                 )
                 .await
             }
@@ -220,30 +247,41 @@ impl Worker {
                     last_index_delta,
                     rebase,
                     heartbeat,
+                    ct,
                 )
                 .await
             }
-            ClaimedTask::Reconcile(input) => self.reconcile(claim.token, input, heartbeat).await,
-            ClaimedTask::DeleteTable => self.delete_table(claim.token, heartbeat).await,
+            ClaimedTask::Reconcile(input) => {
+                self.reconcile(claim.token, input, heartbeat, ct).await
+            }
+            ClaimedTask::DeleteTable => self.delete_table(claim.token, heartbeat, ct).await,
             ClaimedTask::GarbageCollectWal { batches } => {
-                self.garbage_collect_wal(claim.token, batches, heartbeat)
+                self.garbage_collect_wal(claim.token, batches, heartbeat, ct)
                     .await
             }
         }
     }
 
-    async fn load_table(&self, token: &TaskToken) -> Result<Table> {
-        let (catalog, from_cache) = self
-            .catalogs
-            .get_with_status(&token.catalog_id)
+    pub(crate) async fn load_table(
+        &self,
+        token: &TaskToken,
+        ct: &CancellationToken,
+    ) -> Result<Table> {
+        let (catalog, from_cache) = ct
+            .run_until_cancelled(self.catalogs.get_with_status(&token.catalog_id))
             .await
+            .ok_or(Error::Cancelled)?
             .map_err(|error| match error {
                 CatalogCacheError::Metadata(error) => Error::Metadata(error),
                 CatalogCacheError::Iceberg(error) => Error::Iceberg(error),
             })?
             .ok_or(Error::CatalogNotFound)?;
 
-        let table = match catalog.load_table(&token.table_ident).await {
+        let table = match ct
+            .run_until_cancelled(catalog.load_table(&token.table_ident))
+            .await
+            .ok_or(Error::Cancelled)?
+        {
             Ok(table) => table,
             Err(error)
                 if from_cache
@@ -252,10 +290,13 @@ impl Worker {
                         iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
                     ) =>
             {
-                let (refreshed, config_changed) = self
-                    .catalogs
-                    .refresh_after_error(&token.catalog_id, &catalog)
+                let (refreshed, config_changed) = ct
+                    .run_until_cancelled(
+                        self.catalogs
+                            .refresh_after_error(&token.catalog_id, &catalog),
+                    )
                     .await
+                    .ok_or(Error::Cancelled)?
                     .map_err(|refresh_error| match refresh_error {
                         CatalogCacheError::Metadata(err) => Error::Metadata(err),
                         CatalogCacheError::Iceberg(err) => Error::Iceberg(err),
@@ -263,7 +304,9 @@ impl Worker {
                     .ok_or(Error::CatalogNotFound)?;
 
                 if config_changed {
-                    refreshed.load_table(&token.table_ident).await?
+                    ct.run_until_cancelled(refreshed.load_table(&token.table_ident))
+                        .await
+                        .ok_or(Error::Cancelled)??
                 } else {
                     return Err(error.into());
                 }
@@ -291,7 +334,16 @@ impl Worker {
             .join("pk-index")
     }
 
-    async fn open_index(&self, token: &TaskToken, epoch: u64) -> Result<TableIndex> {
+    pub(crate) async fn open_index(
+        &self,
+        token: &TaskToken,
+        epoch: u64,
+        ct: &CancellationToken,
+    ) -> Result<TableIndex> {
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         let key = (token.catalog_id.clone(), token.table_uuid);
         let cached = self.take_cached_index(&key);
 
@@ -303,21 +355,28 @@ impl Worker {
                 return Err(se_materialization::Error::IndexFenced.into());
             }
 
-            match index.acquire_epoch(epoch).await {
-                Ok(()) => return Ok(index),
-                Err(_) => {
+            match ct.run_until_cancelled(index.acquire_epoch(epoch)).await {
+                Some(Ok(())) => return Ok(index),
+                Some(Err(_)) => {
                     let _ = index.close().await;
+                }
+                None => {
+                    let _ = index.close().await;
+                    return Err(Error::Cancelled);
                 }
             }
         }
 
-        Ok(TableIndex::open(
-            Self::index_path(token),
-            self.object_store.clone(),
-            epoch,
-            self.clock.clone(),
-        )
-        .await?)
+        Ok(ct
+            .run_until_cancelled(TableIndex::open(
+                Self::index_path(token),
+                self.object_store.clone(),
+                epoch,
+                self.rng.clone(),
+                self.clock.clone(),
+            ))
+            .await
+            .ok_or(Error::Cancelled)??)
     }
 
     pub(crate) async fn release_index(
@@ -370,6 +429,16 @@ impl Worker {
 }
 
 impl Error {
+    /// Returns whether the task stopped due to cooperative cancellation.
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::Materialization(se_materialization::Error::Cancelled)
+                | Self::Reconciliation(se_reconciliation::Error::Cancelled)
+        )
+    }
+
     /// Returns whether metadata fenced the task attempt.
     pub fn is_fenced(&self) -> bool {
         matches!(
@@ -429,7 +498,7 @@ impl Error {
                 | se_metadata_client::Error::TableNotFound(_) => TaskFailureCode::TableNotFound,
                 _ => TaskFailureCode::InternalError,
             },
-            Self::Heartbeat(_) => TaskFailureCode::InternalError,
+            Self::Heartbeat(_) | Self::Cancelled => TaskFailureCode::InternalError,
         }
     }
 }
