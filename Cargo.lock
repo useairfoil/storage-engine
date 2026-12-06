@@ -4933,20 +4933,15 @@ dependencies = [
 name = "se-common"
 version = "0.0.0-dev"
 dependencies = [
- "async-trait",
  "backon",
- "bytes",
  "chrono",
  "object_store 0.14.1",
  "opendata-common",
- "paste",
  "rand 0.10.2",
  "rand_xoshiro 0.8.1",
  "serde",
  "serde_json",
  "slatedb-common 0.16.0",
- "slatedb-txn-obj 0.16.0",
- "thiserror 2.0.20",
  "thread_local",
  "tokio",
  "ulid",

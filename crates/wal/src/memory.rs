@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::RwLock;
 
-use crate::{BatchAck, BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, Error, Result};
+use crate::{BatchCommit, BatchDescriptor, BatchMetadata, BatchRead, Result};
 
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryWal {
@@ -13,7 +13,6 @@ pub struct InMemoryWal {
 #[derive(Debug, Default)]
 struct State {
     next_sequence: u64,
-    epoch: u64,
     batches: Vec<BatchDescriptor>,
 }
 
@@ -52,33 +51,5 @@ impl BatchRead for InMemoryWal {
             .take(max)
             .cloned()
             .collect())
-    }
-}
-
-#[async_trait]
-impl BatchAck for InMemoryWal {
-    async fn claim_reader(&self) -> Result<u64> {
-        let mut state = self.state.write().await;
-        state.epoch += 1;
-
-        Ok(state.epoch)
-    }
-
-    async fn ack_through(&self, epoch: u64, sequence: u64) -> Result<()> {
-        let mut state = self.state.write().await;
-        if epoch == 0 || epoch != state.epoch {
-            return Err(Error::Fenced);
-        }
-
-        if sequence >= state.next_sequence {
-            return Err(Error::InvalidInput(format!(
-                "cannot acknowledge sequence {sequence}: next WAL sequence is {}",
-                state.next_sequence
-            )));
-        }
-
-        state.batches.retain(|entry| entry.sequence > sequence);
-
-        Ok(())
     }
 }

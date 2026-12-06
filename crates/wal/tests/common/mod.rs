@@ -74,10 +74,12 @@ pub async fn read_batches(store: &dyn ObjectStore, entry: &BatchDescriptor) -> V
         .unwrap()
 }
 
+#[allow(dead_code)]
 pub async fn object_count(store: &dyn ObjectStore) -> usize {
     object_list(store).await.len()
 }
 
+#[allow(dead_code)]
 pub async fn object_list(store: &dyn ObjectStore) -> Vec<String> {
     let mut paths = store
         .list(None)

@@ -13,20 +13,15 @@ path = "src/lib.rs"
 test-util = ["slatedb-common/test-util", "dep:serde_json"]
 
 [dependencies]
-async-trait.workspace = true
 backon.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 object_store.workspace = true
 opendata-common.workspace = true
-paste.workspace = true
 rand.workspace = true
 rand_xoshiro.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 slatedb-common.workspace = true
-slatedb-txn-obj.workspace = true
-thiserror.workspace = true
 thread_local.workspace = true
 tokio.workspace = true
 ulid.workspace = true

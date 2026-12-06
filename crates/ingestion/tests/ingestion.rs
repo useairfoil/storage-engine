@@ -10,7 +10,7 @@ use iceberg::spec::{
 };
 use se_common::{clock::SystemClock, rand::SeRand};
 use se_ingestion::{DEFAULT_SCHEMA_CACHE_TTL, Ingestor};
-use se_wal::{Consumer, test_util::BlockedCommit};
+use se_wal::{ReadOnlyConsumer, test_util::BlockedCommit};
 use uuid::Uuid;
 
 #[tokio::test]
@@ -63,9 +63,7 @@ async fn should_load_current_schema_share_producers_and_commit_before_acknowledg
             ctx.metadata.uuid()
         )
     );
-    let consumer = Consumer::new(Arc::new(wal), ctx.store.clone(), None)
-        .await
-        .unwrap();
+    let consumer = ReadOnlyConsumer::new(Arc::new(wal), ctx.store.clone(), None);
     let consumed = consumer
         .fetch_handle()
         .fetch(entries[0].clone())

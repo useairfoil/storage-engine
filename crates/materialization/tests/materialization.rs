@@ -31,7 +31,7 @@ use se_metadata::{
     IndexRebaseDelta, MaterializationResult, PendingRebase, TaskToken, WalRange,
 };
 use se_metadata_client::{Error as MetadataError, Heartbeat};
-use se_wal::{BatchAck, BatchCommit, InMemoryWal, Producer, ProducerOptions};
+use se_wal::{BatchCommit, InMemoryWal, Producer, ProducerOptions};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -78,7 +78,6 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
     }
     producer.close().await?;
     let before = wal.batches().await;
-    let epoch = wal.claim_reader().await?;
     for sorted in [false, true] {
         for target_size in [1, 536870912] {
             let table = table(sorted, false, target_size)?;
@@ -177,8 +176,6 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
     .ok_or("materialization ignored a fenced heartbeat")?;
     insta::assert_snapshot!(error, @"task heartbeat failed: task attempt is no longer active");
     assert_eq!(wal.batches().await, before);
-    // A materializer must not claim ownership or fence an existing reader either.
-    wal.ack_through(epoch, 0).await?;
     Ok(())
 }
 
