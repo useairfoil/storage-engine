@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -210,26 +210,23 @@ pub async fn run(
     Ok(result)
 }
 
-/// Serializes a RoaringTreemap into an Iceberg V3 Puffin deletion-vector file.
-pub(crate) async fn write_vector(
+/// Serializes deletion vectors into a single Iceberg V3 multi-blob Puffin file.
+pub(crate) async fn write_vectors(
     table: &Table,
-    target: &str,
-    positions: &RoaringTreemap,
+    vectors: &[(&str, &RoaringTreemap)],
     rng: &SeRand,
-) -> Result<DeletionVectorMetadata> {
-    let mut bitmap = Vec::new();
+) -> Result<Vec<DeletionVectorMetadata>> {
+    if vectors.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    bitmap.extend_from_slice(&[0xd1, 0xd3, 0x39, 0x64]);
-    positions.serialize_into(&mut bitmap)?;
+    let mut targets = HashSet::with_capacity(vectors.len());
+    for &(target, _) in vectors {
+        if !targets.insert(target) {
+            return Err(Error::InvalidIndexState);
+        }
+    }
 
-    let length = u32::try_from(bitmap.len()).map_err(|_| Error::InvalidIndexState)?;
-    let checksum = crc32fast::hash(&bitmap);
-
-    let mut data = length.to_be_bytes().to_vec();
-    data.extend_from_slice(&bitmap);
-    data.extend_from_slice(&checksum.to_be_bytes());
-
-    let blob_length = data.len() as u64;
     let file_id = rng.rng().gen_uuid();
     let path = format!(
         "{}/data/{file_id}.puffin",
@@ -238,37 +235,65 @@ pub(crate) async fn write_vector(
 
     let output = table.file_io().new_output(&path)?;
     let mut writer = PuffinWriter::new(&output, HashMap::new(), false).await?;
+    let mut entries = Vec::with_capacity(vectors.len());
+    let mut offset = 4_u64;
 
-    writer
-        .add(
-            Blob::builder()
-                .r#type(DELETION_VECTOR_V1.into())
-                .fields(Vec::new())
-                .snapshot_id(-1)
-                .sequence_number(-1)
-                .data(data)
-                .properties(HashMap::from([
-                    ("referenced-data-file".into(), target.into()),
-                    ("cardinality".into(), positions.len().to_string()),
-                ]))
-                .build(),
-            CompressionCodec::None,
-        )
-        .await?;
+    for &(target, positions) in vectors {
+        let mut bitmap = Vec::new();
+        bitmap.extend_from_slice(&[0xd1, 0xd3, 0x39, 0x64]);
+        positions.serialize_into(&mut bitmap)?;
+
+        let length = u32::try_from(bitmap.len()).map_err(|_| Error::InvalidIndexState)?;
+        let checksum = crc32fast::hash(&bitmap);
+
+        let mut data = length.to_be_bytes().to_vec();
+        data.extend_from_slice(&bitmap);
+        data.extend_from_slice(&checksum.to_be_bytes());
+
+        let blob_length = data.len() as u64;
+        writer
+            .add(
+                Blob::builder()
+                    .r#type(DELETION_VECTOR_V1.into())
+                    .fields(Vec::new())
+                    .snapshot_id(-1)
+                    .sequence_number(-1)
+                    .data(data)
+                    .properties(HashMap::from([
+                        ("referenced-data-file".into(), target.into()),
+                        ("cardinality".into(), positions.len().to_string()),
+                    ]))
+                    .build(),
+                CompressionCodec::None,
+            )
+            .await?;
+
+        entries.push((target.to_owned(), positions.len(), offset, blob_length));
+        offset = offset
+            .checked_add(blob_length)
+            .ok_or(Error::InvalidIndexState)?;
+    }
 
     writer.close().await?;
 
-    Ok(DeletionVectorMetadata {
-        puffin_path: path.clone(),
-        target_file: target.into(),
-        cardinality: positions.len(),
-        file_size: table.file_io().new_input(&path)?.metadata().await?.size,
-        offset: 4,
-        length: blob_length,
-    })
+    let file_size = table.file_io().new_input(&path)?.metadata().await?.size;
+
+    Ok(entries
+        .into_iter()
+        .map(
+            |(target_file, cardinality, offset, length)| DeletionVectorMetadata {
+                puffin_path: path.clone(),
+                target_file,
+                cardinality,
+                file_size,
+                offset,
+                length,
+            },
+        )
+        .collect())
 }
 
-/// Writes cumulative deletion vectors and stages their updated index state.
+/// Writes cumulative deletion vectors into a single Puffin file and stages their updated index state.
 #[instrument(skip_all)]
 async fn write_deletion_vectors(
     table: &Table,
@@ -279,7 +304,11 @@ async fn write_deletion_vectors(
     rng: &SeRand,
     ct: &CancellationToken,
 ) -> Result<Vec<DeletionVectorReplacement>> {
-    let mut deletion_vectors = Vec::new();
+    if deleted.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut merged = Vec::with_capacity(deleted.len());
 
     for (target, mut positions) in deleted {
         if ct.is_cancelled() {
@@ -294,13 +323,29 @@ async fn write_deletion_vectors(
             positions |= RoaringTreemap::deserialize_from(previous.bitmap.as_slice())?;
         }
 
-        let metadata = ct
-            .run_until_cancelled(write_vector(table, &target, &positions, rng))
-            .await
-            .ok_or(Error::Cancelled)??;
+        merged.push((
+            target,
+            previous.map(|previous| previous.metadata),
+            positions,
+        ));
+    }
 
+    let inputs: Vec<(&str, &RoaringTreemap)> = merged
+        .iter()
+        .map(|(target, _, positions)| (target.as_str(), positions))
+        .collect();
+    let written = ct
+        .run_until_cancelled(write_vectors(table, &inputs, rng))
+        .await
+        .ok_or(Error::Cancelled)??;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
+
+    let mut deletion_vectors = Vec::with_capacity(written.len());
+    for ((_, previous, positions), metadata) in merged.into_iter().zip(written) {
         deletion_vectors.push(DeletionVectorReplacement {
-            previous: previous.map(|previous| previous.metadata),
+            previous,
             current: metadata.clone(),
         });
 

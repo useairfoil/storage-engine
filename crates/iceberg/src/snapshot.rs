@@ -444,14 +444,14 @@ async fn prepare_base_manifests(
         .ok_or(Error::Cancelled)??;
     let mut removed_totals = [0u64; 5];
 
-    if !removed.is_empty() {
+    if !removed.is_empty() || !targets.is_empty() {
         let delete_indices: Vec<usize> = (0..manifests.len())
             .rev()
             .filter(|&idx| manifests[idx].content == ManifestContentType::Deletes)
             .collect();
 
         for chunk in delete_indices.chunks(CONCURRENT_MANIFEST_LOADS) {
-            if removed.is_empty() {
+            if removed.is_empty() && targets.is_empty() {
                 break;
             }
 

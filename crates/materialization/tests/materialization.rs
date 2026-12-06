@@ -433,6 +433,15 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         .find(|v| v.current.target_file == second.data_files[0].path)
         .ok_or("missing second target")?;
     assert_eq!(
+        first_vector.current.puffin_path,
+        second_vector.current.puffin_path
+    );
+    assert_eq!(
+        first_vector.current.file_size,
+        second_vector.current.file_size
+    );
+    assert_ne!(first_vector.current.offset, second_vector.current.offset);
+    assert_eq!(
         vector_positions(&table, &second_vector.current).await?,
         vec![1]
     );
@@ -819,11 +828,23 @@ async fn vector_positions(
     let input = table.file_io().new_input(&vector.puffin_path)?;
     assert_eq!(input.metadata().await?.size, vector.file_size);
     let reader = PuffinReader::new(input);
-    let metadata = &reader.file_metadata().await?.blobs()[0];
-    assert_eq!(
-        (metadata.offset(), metadata.length()),
-        (vector.offset, vector.length)
-    );
+    let file_metadata = reader.file_metadata().await?;
+    let mut seen_targets = std::collections::HashSet::new();
+    for blob in file_metadata.blobs() {
+        let target = blob
+            .properties()
+            .get("referenced-data-file")
+            .ok_or("blob missing referenced-data-file")?;
+        assert!(
+            seen_targets.insert(target.as_str()),
+            "duplicate referenced-data-file in Puffin file: {target}"
+        );
+    }
+    let metadata = file_metadata
+        .blobs()
+        .iter()
+        .find(|blob| blob.offset() == vector.offset && blob.length() == vector.length)
+        .ok_or("matching blob not found in Puffin file")?;
     assert_eq!(metadata.compression_codec(), CompressionCodec::None);
     let blob = reader.blob(metadata).await?;
     assert_eq!(

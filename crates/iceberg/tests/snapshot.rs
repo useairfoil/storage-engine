@@ -222,6 +222,89 @@ async fn rejects_external_data_modifications_and_unsafe_replace_snapshots()
     Ok(())
 }
 
+#[tokio::test]
+async fn rejects_duplicate_deletion_vectors_for_same_data_file()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (server, catalog, ident) = setup_table("duplicate_dvs", Uuid::from_u128(19)).await?;
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+
+    let t0 = server.table(&ident).ok_or("missing table")?;
+    let f1 = data_file("memory://duplicate_dvs/data/f1.parquet", 10, 250)?;
+    let t1 = append_files(&catalog, &server, &t0, vec![f1], HashMap::new()).await?;
+
+    let dv_a = dv_file(
+        "memory://duplicate_dvs/data/dv.puffin",
+        "memory://duplicate_dvs/data/f1.parquet",
+        1,
+        128,
+        4,
+    )?;
+    let dv_b = dv_file(
+        "memory://duplicate_dvs/data/dv.puffin",
+        "memory://duplicate_dvs/data/f1.parquet",
+        2,
+        128,
+        36,
+    )?;
+
+    let duplicate_in_batch = prepare_upsert(
+        &t1,
+        Uuid::from_u128(700),
+        vec![],
+        vec![dv_a.clone(), dv_b],
+        vec![],
+        HashMap::new(),
+        clock.clone(),
+        ct.clone(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+
+    let t2 = upsert_commit(
+        &catalog,
+        &server,
+        &t1,
+        vec![],
+        vec![dv_a],
+        vec![],
+        HashMap::new(),
+    )
+    .await?;
+
+    let dv_unreplaced = dv_file(
+        "memory://duplicate_dvs/data/dv2.puffin",
+        "memory://duplicate_dvs/data/f1.parquet",
+        2,
+        128,
+        4,
+    )?;
+    let duplicate_across_snapshots = prepare_upsert(
+        &t2,
+        Uuid::from_u128(701),
+        vec![],
+        vec![dv_unreplaced],
+        vec![],
+        HashMap::new(),
+        clock,
+        ct,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+
+    insta::assert_yaml_snapshot!(
+        (duplicate_in_batch, duplicate_across_snapshots),
+        @r#"
+    - "incompatible table state: multiple deletion vectors target the same data file"
+    - "incompatible table state: existing vector differs from the materialized base"
+    "#
+    );
+
+    Ok(())
+}
+
 async fn setup_table(
     name: &str,
     uuid: Uuid,

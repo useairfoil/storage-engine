@@ -234,6 +234,27 @@ pub async fn read_and_verify_dv(table: &Table, dv: &DataFile) -> iceberg::Result
 
     let reader = PuffinReader::new(input);
     let meta = reader.file_metadata().await?;
+    let mut seen_targets = BTreeSet::new();
+    for blob in meta.blobs() {
+        if blob.blob_type() == DELETION_VECTOR_V1 {
+            let target = blob
+                .properties()
+                .get("referenced-data-file")
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    iceberg::Error::new(
+                        ErrorKind::DataInvalid,
+                        "Puffin deletion vector blob missing referenced-data-file",
+                    )
+                })?;
+            if !seen_targets.insert(target) {
+                return Err(iceberg::Error::new(
+                    ErrorKind::DataInvalid,
+                    format!("duplicate deletion vector blob for {target} in Puffin file"),
+                ));
+            }
+        }
+    }
     let blob_meta = meta
         .blobs()
         .iter()
