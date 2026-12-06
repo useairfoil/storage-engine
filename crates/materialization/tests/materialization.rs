@@ -859,33 +859,16 @@ fn upsert_table(target_size: u64) -> iceberg::Result<Table> {
         ])
         .with_identifier_field_ids([1, 2])
         .build()?;
-    let metadata = TableMetadataBuilder::new(
-        schema,
-        UnboundPartitionSpec::default(),
-        SortOrder {
-            order_id: 1,
-            fields: vec![SortField {
-                source_id: 3,
-                transform: Transform::Identity,
-                direction: SortDirection::Ascending,
-                null_order: NullOrder::First,
-            }],
-        },
-        "memory://upsert".into(),
-        FormatVersion::V3,
-        HashMap::from([(
-            "write.target-file-size-bytes".into(),
-            target_size.to_string(),
-        )]),
-    )?
-    .build()?
-    .metadata;
-    Table::builder()
-        .runtime(iceberg::Runtime::try_current()?)
-        .identifier(TableIdent::from_strs(["test", "upsert"])?)
-        .metadata(metadata)
-        .file_io(FileIO::new_with_memory())
-        .build()
+    let order = SortOrder {
+        order_id: 1,
+        fields: vec![SortField {
+            source_id: 3,
+            transform: Transform::Identity,
+            direction: SortDirection::Ascending,
+            null_order: NullOrder::First,
+        }],
+    };
+    build_table("upsert", schema, order, target_size)
 }
 
 fn table(sorted: bool, upsert: bool, target_size: u64) -> iceberg::Result<Table> {
@@ -910,11 +893,20 @@ fn table(sorted: bool, upsert: bool, target_size: u64) -> iceberg::Result<Table>
     } else {
         SortOrder::unsorted_order()
     };
+    build_table("table", schema, order, target_size)
+}
+
+fn build_table(
+    name: &str,
+    schema: Schema,
+    order: SortOrder,
+    target_size: u64,
+) -> iceberg::Result<Table> {
     let metadata = TableMetadataBuilder::new(
         schema,
         UnboundPartitionSpec::default(),
         order,
-        "memory://table".into(),
+        format!("memory://{name}"),
         FormatVersion::V3,
         HashMap::from([(
             "write.target-file-size-bytes".into(),
@@ -925,7 +917,7 @@ fn table(sorted: bool, upsert: bool, target_size: u64) -> iceberg::Result<Table>
     .metadata;
     Table::builder()
         .runtime(iceberg::Runtime::try_current()?)
-        .identifier(TableIdent::from_strs(["test", "table"])?)
+        .identifier(TableIdent::from_strs(["test", name])?)
         .metadata(metadata)
         .file_io(FileIO::new_with_memory())
         .build()

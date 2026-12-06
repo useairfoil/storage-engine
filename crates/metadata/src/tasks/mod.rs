@@ -27,8 +27,8 @@ use crate::{
     AcceptedIndexDelta, CatalogId, Error, LifecycleState, Metadata, Result, TableState, TxOutcome,
     WalDeletion, WalRange,
     encoding::{
-        ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType, WorkerAssignmentKey,
-        decode, encode,
+        KvRead, ReadyWorkKey, ReceiptPruneCursorValue, TableKey, TableRecordType,
+        WorkerAssignmentKey, decode, put_encoded,
     },
     state::{
         ClaimInspection, ClaimedLane, TableStateMachine, Target, TaskKind, record_task_failure,
@@ -203,39 +203,37 @@ impl Metadata {
         self.transact(|tx| async move {
             let now = self.clock.now();
             let worker_key = WorkerAssignmentKey { worker_id }.encode();
-            if let Some(bytes) = tx.get(&worker_key).await? {
-                let assignment: TaskAssignment = decode(&bytes)?;
-                if assignment.expires_at > now {
-                    let claim = hydrate_claim(&tx, assignment).await?;
-                    let scan = ReadyWorkKey::scan_through(now);
-                    let has_more_ready = tx
-                        .scan_prefix(scan.prefix, scan.suffix)
-                        .await?
-                        .next()
-                        .await?
-                        .is_some();
-                    // In-memory visibility must not authorize WAL deletion or index recovery before durability.
-                    if matches!(
-                        claim.task,
-                        ClaimedTask::GarbageCollectWal { .. }
-                            | ClaimedTask::Materialize {
-                                last_index_delta: Some(_),
-                                ..
-                            }
-                            | ClaimedTask::RebaseIndex {
-                                last_index_delta: Some(_),
-                                ..
-                            }
-                    ) {
-                        self.db.flush().await?;
-                    }
-                    return Ok(TxOutcome::Abort(PollClaimOutcome::Claimed(Box::new(
-                        TaskClaimAttempt {
-                            claim,
-                            has_more_ready,
-                        },
-                    ))));
+            if let Some(assignment) = tx.get_decoded::<TaskAssignment>(&worker_key).await?
+                && assignment.expires_at > now
+            {
+                let claim = hydrate_claim(&tx, assignment).await?;
+                let has_more_ready = tx
+                    .kv_scan(ReadyWorkKey::scan_through(now))
+                    .await?
+                    .next()
+                    .await?
+                    .is_some();
+                // In-memory visibility must not authorize WAL deletion or index recovery before durability.
+                if matches!(
+                    claim.task,
+                    ClaimedTask::GarbageCollectWal { .. }
+                        | ClaimedTask::Materialize {
+                            last_index_delta: Some(_),
+                            ..
+                        }
+                        | ClaimedTask::RebaseIndex {
+                            last_index_delta: Some(_),
+                            ..
+                        }
+                ) {
+                    self.db.flush().await?;
                 }
+                return Ok(TxOutcome::Abort(PollClaimOutcome::Claimed(Box::new(
+                    TaskClaimAttempt {
+                        claim,
+                        has_more_ready,
+                    },
+                ))));
             }
 
             let (target, has_more_ready) =
@@ -431,8 +429,7 @@ impl Metadata {
     pub(crate) async fn peek_ready_work(&self) -> Result<ReadyWorkSchedule> {
         let snapshot = self.db.snapshot().await?;
         let now = self.clock.now();
-        let scan = ReadyWorkKey::scan();
-        let mut entries = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut entries = snapshot.kv_scan(ReadyWorkKey::scan()).await?;
         let Some(first) = entries.next().await? else {
             return Ok(ReadyWorkSchedule {
                 has_ready_now: false,
@@ -459,19 +456,16 @@ impl Metadata {
                 table_uuid: first_target.table_uuid,
             };
             snapshot
-                .get(&table.record(TableRecordType::WalState))
+                .get_decoded::<crate::encoding::WalStateValue>(
+                    table.record(TableRecordType::WalState),
+                )
                 .await?
-                .map(|bytes| decode::<crate::encoding::WalStateValue>(&bytes))
-                .transpose()?
                 .and_then(|state| state.last_worker_id)
         } else {
             None
         };
 
-        let after_scan = ReadyWorkKey::scan_after(now);
-        let mut future_entries = snapshot
-            .scan_prefix(after_scan.prefix, after_scan.suffix)
-            .await?;
+        let mut future_entries = snapshot.kv_scan(ReadyWorkKey::scan_after(now)).await?;
         let next_eligible_at = future_entries
             .next()
             .await?
@@ -498,16 +492,14 @@ impl Metadata {
 
         for &worker_id in live_workers {
             let key = WorkerAssignmentKey { worker_id }.encode();
-            if let Some(bytes) = snapshot.get(&key).await? {
-                let assignment: TaskAssignment = decode(&bytes)?;
-                if assignment.expires_at > now {
-                    return Ok(None);
-                }
+            if let Some(assignment) = snapshot.get_decoded::<TaskAssignment>(&key).await?
+                && assignment.expires_at > now
+            {
+                return Ok(None);
             }
         }
 
-        let scan = ReadyWorkKey::scan();
-        let mut entries = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut entries = snapshot.kv_scan(ReadyWorkKey::scan()).await?;
         let Some(first) = entries.next().await? else {
             return Ok(None);
         };
@@ -594,12 +586,11 @@ impl Metadata {
         ] {
             let cursor_key = table.receipt_prune_cursor(kind);
             let mut scan = table.scan(kind);
-            if let Some(bytes) = tx.get(&cursor_key).await? {
-                let cursor: ReceiptPruneCursorValue = decode(&bytes)?;
+            if let Some(cursor) = tx.get_decoded::<ReceiptPruneCursorValue>(&cursor_key).await? {
                 scan.suffix.0 = Bound::Excluded(cursor.key_suffix);
             }
             let prefix_len = scan.prefix.len();
-            let mut entries = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+            let mut entries = tx.kv_scan(scan).await?;
             let mut cursor = None;
             for _ in 0..RECEIPT_PRUNE_BATCH_SIZE {
                 let Some(entry) = entries.next().await? else {
@@ -617,7 +608,7 @@ impl Metadata {
                 }
             }
             if let Some(key_suffix) = cursor {
-                tx.put(cursor_key, encode(&ReceiptPruneCursorValue { key_suffix }))?;
+                put_encoded(tx, cursor_key, &ReceiptPruneCursorValue { key_suffix })?;
             } else {
                 tx.delete(cursor_key)?;
             }
@@ -631,16 +622,18 @@ impl Metadata {
         tx: &DbTransaction,
         token: &TaskToken,
     ) -> Result<(TableState, TaskAssignment)> {
-        let state: TableState = decode(
-            &tx.get(TableKey::for_token(token).record(TableRecordType::TableState))
-                .await?
-                .ok_or(Error::TaskFenced)?,
-        )?;
-        let worker: TaskAssignment = decode(
-            &tx.get(WorkerAssignmentKey::for_token(token).encode())
-                .await?
-                .ok_or(Error::TaskFenced)?,
-        )?;
+        let state: TableState = tx
+            .get_required(
+                TableKey::for_token(token).record(TableRecordType::TableState),
+                Error::TaskFenced,
+            )
+            .await?;
+        let worker: TaskAssignment = tx
+            .get_required(
+                WorkerAssignmentKey::for_token(token).encode(),
+                Error::TaskFenced,
+            )
+            .await?;
         let assignment = state
             .lane_assignment(worker.task.kind())
             .ok_or(Error::TaskFenced)?;
@@ -657,14 +650,15 @@ impl Metadata {
         tx: &DbTransaction,
         token: &TaskToken,
     ) -> Result<bool> {
-        let Some(bytes) = tx
-            .get(TableKey::for_token(token).record(TableRecordType::TableState))
+        let Some(state) = tx
+            .get_decoded::<TableState>(
+                TableKey::for_token(token).record(TableRecordType::TableState),
+            )
             .await?
         else {
             self.db.flush().await?;
             return Ok(true);
         };
-        let state: TableState = decode(&bytes)?;
         let ignored = match &state.lifecycle {
             LifecycleState::Deleting { task } => {
                 task.assignment().map(|assignment| &assignment.token) != Some(token)
@@ -769,8 +763,7 @@ async fn select_ready_target(
     worker_id: Uuid,
     sticky_grace: TimeDelta,
 ) -> Result<SelectedTarget> {
-    let scan = ReadyWorkKey::scan_through(now);
-    let mut ready = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    let mut ready = tx.kv_scan(ReadyWorkKey::scan_through(now)).await?;
     let mut candidates = Vec::with_capacity(READY_CLAIM_LOOKAHEAD);
 
     while candidates.len() < READY_CLAIM_LOOKAHEAD {
@@ -841,11 +834,12 @@ async fn target_affinity_rank(tx: &DbTransaction, target: &Target, worker_id: Uu
 
 async fn hydrate_claim(tx: &DbTransaction, assignment: TaskAssignment) -> Result<TaskClaim> {
     let table = TableKey::for_token(&assignment.token);
-    let state: TableState = decode(
-        &tx.get(table.record(TableRecordType::TableState))
-            .await?
-            .ok_or(Error::InvalidTaskState)?,
-    )?;
+    let state: TableState = tx
+        .get_required(
+            table.record(TableRecordType::TableState),
+            Error::InvalidTaskState,
+        )
+        .await?;
     let task = match assignment.task {
         Task::DeleteTable => ClaimedTask::DeleteTable,
         Task::GarbageCollectWal { batches } => ClaimedTask::GarbageCollectWal { batches },

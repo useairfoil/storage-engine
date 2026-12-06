@@ -12,7 +12,7 @@ use uuid::Uuid;
 use crate::{
     Error, IngestionState, LifecycleState, Metadata, RebaseRequest, ReconciliationState, Result,
     TableState, Task, TaskToken, TxOutcome, VersionedDataFile, VersionedDeletionVector,
-    encoding::{TableKey, TableRecordType, decode},
+    encoding::{KvRead, TableKey, TableRecordType},
     files,
     state::{PrepareCommitOutcome, TableStateMachine},
 };
@@ -83,7 +83,7 @@ impl Metadata {
                 match machine.mark_commit_prepared(&tx, &plan, commit_ref)? {
                     PrepareCommitOutcome::AlreadyPrepared => {
                         let prepared: PreparedCommit =
-                            decode(&tx.get(prepared_key).await?.ok_or(Error::InvalidTaskState)?)?;
+                            tx.get_required(prepared_key, Error::InvalidTaskState).await?;
                         if &prepared != commit_ref {
                             return Err(Error::InvalidPreparedCommit);
                         }
@@ -203,11 +203,13 @@ pub(super) async fn load_reconciliation_input(
         files::read_reconciliation_changes(tx, table, plan.base_revision, plan.target_revision)
             .await?;
     let prepared = if is_prepared {
-        Some(decode(
-            &tx.get(table.record(TableRecordType::PreparedCommit))
-                .await?
-                .ok_or(Error::InvalidTaskState)?,
-        )?)
+        Some(
+            tx.get_required(
+                table.record(TableRecordType::PreparedCommit),
+                Error::InvalidTaskState,
+            )
+            .await?,
+        )
     } else {
         None
     };

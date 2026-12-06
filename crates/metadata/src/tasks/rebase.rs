@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::{
     AcceptedIndexDelta, DeletionVectorMetadata, DeletionVectorReplacement, Error, ExternalDataFile,
     IndexRebaseDelta, Metadata, Result, TableState, Task, TaskToken, TxOutcome,
-    encoding::{TableKey, TableRecordType, decode},
+    encoding::{KvRead, TableKey, TableRecordType},
     files::{self, UpsertRebaseChanges},
     state::{RebaseCompletion, TableStateMachine},
     wal,
@@ -252,11 +252,12 @@ pub(super) async fn load_pending_rebase(
     table: &TableKey<'_>,
     expected_id: Uuid,
 ) -> Result<PendingRebase> {
-    let pending: PendingRebase = decode(
-        &tx.get(table.record(TableRecordType::PendingRebase))
-            .await?
-            .ok_or(Error::InvalidTaskState)?,
-    )?;
+    let pending: PendingRebase = tx
+        .get_required(
+            table.record(TableRecordType::PendingRebase),
+            Error::InvalidTaskState,
+        )
+        .await?;
     if pending.id != expected_id {
         return Err(Error::InvalidTaskState);
     }
@@ -314,10 +315,12 @@ async fn has_completed_rebase(
     table: &TableKey<'_>,
     attempt_id: Uuid,
 ) -> Result<bool> {
-    let Some(bytes) = tx.get(table.record(TableRecordType::TableState)).await? else {
+    let Some(state) = tx
+        .get_decoded::<TableState>(table.record(TableRecordType::TableState))
+        .await?
+    else {
         return Ok(false);
     };
-    let state: TableState = decode(&bytes)?;
 
     Ok(matches!(
         state.last_index_delta,

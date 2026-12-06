@@ -1,17 +1,33 @@
 #![allow(dead_code)]
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 
-use iceberg::{TableIdent, spec::FormatVersion};
+use chrono::DateTime;
+use iceberg::{
+    TableIdent,
+    spec::{DataContentType, DataFileBuilder, DataFileFormat, FormatVersion, Struct},
+    table::Table,
+};
 use object_store::memory::InMemory;
-use se_common::{clock::MockSystemClock, rand::SeRand};
+use se_common::{
+    clock::{MockSystemClock, SystemClock},
+    id::IdGenerator,
+    rand::SeRand,
+};
 use se_iceberg::testing::{MockRestCatalog, test_table};
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, Error,
-    MaterializationResult, Metadata, RestCatalogConfig, TaskClaim, TaskCompletion,
+    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, DataFileMetadata,
+    DeletionVectorReplacement, Error, MaterializationResult, Metadata, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationOutcome,
+    RestCatalogConfig, TaskClaim, TaskCompletion, TaskToken,
 };
 use se_secret_store::testing::MockSecretStore;
 use slatedb::Db;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 pub struct TestEnvironment {
@@ -22,6 +38,12 @@ pub struct TestEnvironment {
     pub clock: Arc<MockSystemClock>,
     pub server: MockRestCatalog,
     pub metadata: Metadata,
+}
+
+pub struct TableFixture {
+    pub env: TestEnvironment,
+    pub catalog: CatalogId,
+    pub table: Table,
 }
 
 /// Returns the default test table identifier for a UUID.
@@ -182,6 +204,241 @@ impl TestEnvironment {
         self.db = db;
 
         Ok(())
+    }
+}
+
+/// Builds sample Parquet data file metadata under `memory://table/data/{name}.parquet`.
+pub fn sample_file(name: &str) -> DataFileMetadata {
+    DataFileMetadata {
+        path: format!("memory://table/data/{name}.parquet"),
+        format: DataFileFormat::Parquet,
+        size: 100,
+        num_rows: 10,
+        partition_spec_id: 0,
+        partition: BTreeMap::new(),
+        sort_order_id: Some(0),
+        column_sizes: BTreeMap::new(),
+        value_counts: BTreeMap::new(),
+        null_value_counts: BTreeMap::new(),
+        nan_value_counts: BTreeMap::new(),
+        lower_bounds: BTreeMap::new(),
+        upper_bounds: BTreeMap::new(),
+    }
+}
+
+/// Prepares an Iceberg append commit for all data files in `input`.
+pub async fn prepare_append(
+    table: &Table,
+    input: &ReconciliationInput,
+) -> Result<PreparedCommit, Box<dyn std::error::Error>> {
+    let files = input
+        .files
+        .iter()
+        .map(|file| {
+            DataFileBuilder::default()
+                .content(DataContentType::Data)
+                .file_path(file.metadata.path.clone())
+                .file_format(file.metadata.format)
+                .partition(Struct::empty())
+                .partition_spec_id(file.metadata.partition_spec_id)
+                .record_count(file.metadata.num_rows)
+                .file_size_in_bytes(file.metadata.size)
+                .build()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let prepared = se_iceberg::snapshot::prepare_append(
+        table,
+        input.plan.id,
+        files,
+        HashMap::from([
+            (RECONCILIATION_ID_PROPERTY.into(), input.plan.id.to_string()),
+            (
+                REVISION_PROPERTY.into(),
+                input.plan.target_revision.to_string(),
+            ),
+        ]),
+        Arc::new(MockSystemClock::with_time(
+            table.metadata().last_updated_ms() + 1,
+        )),
+        CancellationToken::new(),
+    )
+    .await?;
+
+    Ok(PreparedCommit {
+        updates: prepared.updates,
+        requirements: prepared.requirements,
+    })
+}
+
+impl TableFixture {
+    /// Creates a test environment with a single resolved V3 Iceberg table.
+    pub async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let env = TestEnvironment::new().await?;
+        let catalog = CatalogId::from(Uuid::from_u128(1));
+        let table = test_table(
+            TableIdent::from_strs(["test", "table"])?,
+            Uuid::from_u128(42),
+            FormatVersion::V3,
+            HashMap::from([(CHECKPOINT_INTERVAL_PROPERTY.into(), "15".into())]),
+        )?;
+        env.server.put_table(table.clone());
+
+        let config = CatalogConfig::Rest(RestCatalogConfig {
+            uri: env.server.uri(),
+            warehouse: None,
+            properties: HashMap::new(),
+        });
+        env.metadata.create_catalog(catalog.clone(), config).await?;
+        env.metadata
+            .resolve_table(&catalog, table.identifier())
+            .await?;
+
+        Ok(Self {
+            env,
+            catalog,
+            table,
+        })
+    }
+
+    /// Advances the mock clock by `delta_ms` milliseconds.
+    pub fn advance_clock(&self, delta_ms: i64) {
+        self.env
+            .clock
+            .set(self.env.clock.now().timestamp_millis() + delta_ms);
+    }
+
+    /// Loads the latest table metadata from the mock REST catalog.
+    pub fn published_table(&self) -> Table {
+        self.env
+            .server
+            .table(self.table.identifier())
+            .expect("table registered in mock catalog")
+    }
+
+    /// Reads the table's metadata debug state.
+    pub async fn debug_table(&self) -> Result<se_metadata::TableDebugState, se_metadata::Error> {
+        self.env
+            .metadata
+            .debug_table(&self.catalog, self.table.metadata().uuid())
+            .await
+    }
+
+    /// Appends a dummy WAL batch for this table.
+    pub async fn append_wal_batch(&self) -> Result<(), Box<dyn std::error::Error>> {
+        let batch_id = self.env.rng.rng().gen_uuid();
+        let location = format!("wal/{batch_id}.batch");
+        self.env
+            .metadata
+            .wal_append(
+                &self.catalog,
+                self.table.metadata().uuid(),
+                self.table.identifier(),
+                0,
+                &location,
+                DateTime::from_timestamp_millis(1_000).expect("valid timestamp"),
+                64,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Appends a WAL batch, claims materialization, and completes it with the supplied outputs.
+    pub async fn materialize(
+        &self,
+        data_files: Vec<DataFileMetadata>,
+        deletion_vectors: Vec<DeletionVectorReplacement>,
+        with_index_delta: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.append_wal_batch().await?;
+        self.advance_clock(15_000);
+        let task = claim_foreground(&self.env.metadata, Uuid::from_u128(1))
+            .await?
+            .ok_or("missing materialization task")?;
+        let ClaimedTask::Materialize {
+            range, schema_id, ..
+        } = task.task
+        else {
+            return Err("expected materialization task".into());
+        };
+        let result = MaterializationResult {
+            range,
+            schema_id,
+            index_delta: with_index_delta.then_some(task.token.attempt_id),
+            data_files,
+            deletion_vectors,
+        };
+        self.env
+            .metadata
+            .complete_task(&task.token, TaskCompletion::Materialize(result))
+            .await?;
+        Ok(())
+    }
+
+    /// Materializes sample data files by short name.
+    pub async fn materialize_files(
+        &self,
+        names: &[&str],
+        with_index_delta: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.materialize(
+            names.iter().map(|name| sample_file(name)).collect(),
+            Vec::new(),
+            with_index_delta,
+        )
+        .await
+    }
+
+    /// Advances the clock and claims the next reconciliation task for `worker`.
+    pub async fn claim_reconciliation(
+        &self,
+        worker: u128,
+    ) -> Result<(TaskClaim, ReconciliationInput), Box<dyn std::error::Error>> {
+        self.advance_clock(5_000);
+        let task = claim_foreground(&self.env.metadata, Uuid::from_u128(worker))
+            .await?
+            .ok_or("missing reconciliation task")?;
+        let ClaimedTask::Reconcile(input) = task.task.clone() else {
+            return Err(format!("expected reconciliation task, got {:?}", task.task).into());
+        };
+        Ok((task, input))
+    }
+
+    /// Reclaims the active reconciliation task for `token`'s worker without advancing the clock.
+    pub async fn reclaim_reconciliation(
+        &self,
+        token: &TaskToken,
+    ) -> Result<(TaskClaim, ReconciliationInput), Box<dyn std::error::Error>> {
+        let task = self
+            .env
+            .metadata
+            .claim_task(token.worker_id)
+            .await?
+            .ok_or("missing active reconciliation")?;
+        let ClaimedTask::Reconcile(input) = task.task.clone() else {
+            return Err(format!("expected reconciliation, got {:?}", task.task).into());
+        };
+        Ok((task, input))
+    }
+
+    /// Completes a reconciliation task with a prepared commit.
+    pub async fn commit_reconciliation(
+        &self,
+        token: &TaskToken,
+        commit: PreparedCommit,
+    ) -> Result<(), se_metadata::Error> {
+        self.env
+            .metadata
+            .complete_task(
+                token,
+                TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
+            )
+            .await
+    }
+
+    /// Closes the underlying metadata database.
+    pub async fn close(self) -> Result<(), se_metadata::Error> {
+        self.env.metadata.close().await
     }
 }
 

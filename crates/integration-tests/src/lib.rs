@@ -2,7 +2,9 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use datafusion::{arrow::util::pretty::pretty_format_batches, prelude::SessionContext};
 use iceberg::{
-    Catalog, ErrorKind, NamespaceIdent, TableIdent, spec::DataContentType, table::Table,
+    Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent,
+    spec::{DataContentType, Schema},
+    table::Table,
 };
 use iceberg_datafusion::IcebergStaticTableProvider;
 use object_store::{ObjectStore, prefix::PrefixStore};
@@ -13,7 +15,7 @@ use se_common::{
     rand::SeRand,
 };
 use se_iceberg::storage::ObjectStoreStorageFactory;
-use se_ingestion::Ingestor;
+use se_ingestion::{Ingestor, TableIngestor};
 use se_metadata::{CatalogConfig, CatalogId, Metadata, TableLifecycle, TableStatus};
 use se_metadata_client::{HttpMetadataClient, MetadataClient};
 use se_secret_store::memory::InMemorySecretStore;
@@ -263,53 +265,96 @@ impl TestEnvironment {
         })
     }
 
+    /// Runs a test closure against a fresh `TestEnvironment`, always closing it afterwards.
+    pub async fn run<F>(test_name: &str, body: F) -> std::result::Result<(), Box<dyn std::error::Error>>
+    where
+        F: AsyncFnOnce(&TestEnvironment) -> std::result::Result<(), Box<dyn std::error::Error>>,
+    {
+        let env = Self::from_env(test_name).await?;
+        let result = body(&env).await;
+        let closed = env.close().await;
+        result?;
+        closed?;
+        Ok(())
+    }
+
     /// Identifies a table inside this fixture's namespace.
     pub fn table_ident(&self, name: impl Into<String>) -> TableIdent {
         TableIdent::new(self.namespace.clone(), name.into())
     }
 
+    /// Creates a v3 Iceberg table with zero checkpoint interval inside this fixture's namespace.
+    pub async fn create_table(&self, name: &str, schema: Schema) -> Result<(TableIdent, Table)> {
+        let ident = self.table_ident(name);
+        let table = self
+            .catalog
+            .create_table(
+                &ident.namespace,
+                TableCreation::builder()
+                    .name(ident.name.clone())
+                    .schema(schema)
+                    .properties([
+                        ("format-version".to_owned(), "3".to_owned()),
+                        ("airfoil.checkpoint.interval-sec".to_owned(), "0".to_owned()),
+                    ])
+                    .build(),
+            )
+            .await?;
+        Ok((ident, table))
+    }
+
+    /// Opens an ingestor for `ident` in this fixture's catalog.
+    pub async fn ingestor_for(
+        &self,
+        ident: &TableIdent,
+    ) -> std::result::Result<TableIngestor, se_ingestion::Error> {
+        self.ingestor
+            .for_table(
+                self.catalog_id.clone(),
+                ident.namespace.clone(),
+                ident.name.clone(),
+            )
+            .await
+    }
+
     /// Waits for the table's WAL to be materialized and its desired revision to be published.
     pub async fn wait_for_publication(&self, table: &Table) -> Result<()> {
-        let wait = async {
-            loop {
-                if self.worker.is_finished() {
-                    return Err(Error::WorkerStopped);
-                }
-                let state = self
-                    .metadata
-                    .debug_table(&self.catalog_id, table.metadata().uuid())
-                    .await?;
-                if state.state.desired_revision > 0
-                    && state.state.desired_revision == state.state.reconciled_revision
-                    && state.wal.is_empty()
-                {
-                    return Ok(());
-                }
-                self.clock.sleep(Duration::from_millis(100)).await;
-            }
-        };
-        tokio::select! {
-            result = wait => result,
-            _ = self.clock.sleep(PUBLICATION_TIMEOUT) => {
-                let state = self.metadata.debug_table(&self.catalog_id, table.metadata().uuid()).await?;
-                Err(Error::PublicationTimeout(serde_json::to_string_pretty(&state)?))
-            }
-        }
+        self.wait_for(table, || async {
+            let state = self
+                .metadata
+                .debug_table(&self.catalog_id, table.metadata().uuid())
+                .await?;
+            Ok((state.state.desired_revision > 0
+                && state.state.desired_revision == state.state.reconciled_revision
+                && state.wal.is_empty())
+            .then_some(()))
+        })
+        .await
     }
 
     /// Waits for the table to enter the halted lifecycle state.
     pub async fn wait_for_halted(&self, table: &Table) -> Result<TableStatus> {
+        self.wait_for(table, || async {
+            let status = self
+                .metadata
+                .table_status(&self.catalog_id, table.metadata().uuid())
+                .await?;
+            Ok((status.lifecycle == TableLifecycle::Halted).then_some(status))
+        })
+        .await
+    }
+
+    async fn wait_for<T, F>(&self, table: &Table, mut check: F) -> Result<T>
+    where
+        F: AsyncFnMut() -> Result<Option<T>>,
+    {
         let wait = async {
             loop {
                 if self.worker.is_finished() {
                     return Err(Error::WorkerStopped);
                 }
-                let status = self
-                    .metadata
-                    .table_status(&self.catalog_id, table.metadata().uuid())
-                    .await?;
-                if status.lifecycle == TableLifecycle::Halted {
-                    return Ok(status);
+                if let Some(value) = check().await? {
+                    return Ok(value);
                 }
                 self.clock.sleep(Duration::from_millis(100)).await;
             }

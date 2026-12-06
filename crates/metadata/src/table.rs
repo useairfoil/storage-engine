@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     BatchDescriptor, CatalogId, Error, Metadata, PendingRebase, PreparedCommit, Result, TableState,
     TxOutcome, VersionedDataFile, VersionedDeletionVector, WalDeletion,
-    encoding::{TableKey, TableRecordType, WalStateValue, decode},
+    encoding::{KvRead, TableKey, TableRecordType, WalStateValue},
     state::{
         CHECKPOINT_INTERVAL_PROPERTY, DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure,
         TableStateMachine, TaskKind,
@@ -185,49 +185,39 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let state = decode(
-            &snapshot
-                .get(table.record(TableRecordType::TableState))
-                .await?
-                .ok_or(Error::TableNotResolved(table_uuid))?,
-        )?;
+        let state = snapshot
+            .get_required(
+                table.record(TableRecordType::TableState),
+                Error::TableNotResolved(table_uuid),
+            )
+            .await?;
         let wal_state: WalStateValue = snapshot
-            .get(table.record(TableRecordType::WalState))
+            .get_decoded(table.record(TableRecordType::WalState))
             .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
             .unwrap_or_default();
-        let scan = table.wal_batches(..);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut wal_scan = snapshot.scan_decoded(table.wal_batches(..)).await?;
         let mut wal = Vec::new();
-
-        while let Some(entry) = scan.next().await? {
+        while let Some((key, metadata)) = wal_scan.next().await? {
             wal.push(BatchDescriptor {
-                sequence: table.wal_sequence(&entry.key)?,
-                metadata: decode(&entry.value)?,
+                sequence: table.wal_sequence(&key)?,
+                metadata,
             });
         }
-
-        let scan = table.scan(TableRecordType::WalDeletion);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut wal_deletions = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            wal_deletions.push(decode(&entry.value)?);
-        }
-
-        let scan = table.scan(TableRecordType::DataFile);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut files = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            files.push(decode(&entry.value)?);
-        }
-
-        let scan = table.scan(TableRecordType::DeletionVector);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut deletion_vectors = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            deletion_vectors.push(decode(&entry.value)?);
-        }
+        let wal_deletions = snapshot
+            .scan_decoded(table.scan(TableRecordType::WalDeletion))
+            .await?
+            .collect_values()
+            .await?;
+        let files = snapshot
+            .scan_decoded(table.scan(TableRecordType::DataFile))
+            .await?
+            .collect_values()
+            .await?;
+        let deletion_vectors = snapshot
+            .scan_decoded(table.scan(TableRecordType::DeletionVector))
+            .await?
+            .collect_values()
+            .await?;
 
         Ok(TableDebugState {
             catalog_id: catalog_id.clone(),
@@ -240,15 +230,11 @@ impl Metadata {
             files,
             deletion_vectors,
             prepared_commit: snapshot
-                .get(table.record(TableRecordType::PreparedCommit))
-                .await?
-                .map(|bytes| decode(&bytes))
-                .transpose()?,
+                .get_decoded(table.record(TableRecordType::PreparedCommit))
+                .await?,
             pending_rebase: snapshot
-                .get(table.record(TableRecordType::PendingRebase))
-                .await?
-                .map(|bytes| decode(&bytes))
-                .transpose()?,
+                .get_decoded(table.record(TableRecordType::PendingRebase))
+                .await?,
         })
     }
 
@@ -293,14 +279,15 @@ async fn can_unhalt_on_lookup(tx: &DbTransaction, table: &TableKey<'_>) -> Resul
     let mut has_lookup_failure = false;
 
     for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
-        if let Some(bytes) = tx.get(&table.task_failure(kind)).await? {
-            let failure: PersistedTaskFailure = decode(&bytes)?;
-            if failure.code.is_non_transient() {
-                if failure.code.is_resolved_by_table_lookup() {
-                    has_lookup_failure = true;
-                } else {
-                    return Ok(false);
-                }
+        if let Some(failure) = tx
+            .get_decoded::<PersistedTaskFailure>(table.task_failure(kind))
+            .await?
+            && failure.code.is_non_transient()
+        {
+            if failure.code.is_resolved_by_table_lookup() {
+                has_lookup_failure = true;
+            } else {
+                return Ok(false);
             }
         }
     }

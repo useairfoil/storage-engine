@@ -19,13 +19,13 @@ use std::{
 };
 
 pub use catalog::{
-    CatalogConfig, CatalogConfigUpdate, CatalogId, DEFAULT_CATALOG_CACHE_TTL, RestCatalogConfig,
-    RestCatalogUpdate,
+    CatalogConfig, CatalogConfigUpdate, CatalogId, CatalogSlot, CatalogSlotCache,
+    DEFAULT_CATALOG_CACHE_TTL, RestCatalogConfig, RestCatalogUpdate,
 };
 use chrono::{DateTime, Utc};
 #[cfg(feature = "test-util")]
 pub use encoding::testing;
-use encoding::{FormatVersionKey, FormatVersionValue, decode, encode};
+use encoding::{FormatVersionKey, FormatVersionValue, KvRead, put_encoded};
 pub use files::{
     DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile,
     VersionedDataFile, VersionedDeletionVector,
@@ -70,7 +70,7 @@ pub struct Metadata {
     secret_store: Arc<dyn SecretStore>,
     rng: Arc<SeRand>,
     clock: Arc<dyn SystemClock>,
-    catalogs: Arc<catalog::MetadataCatalogCache>,
+    catalogs: Arc<catalog::CatalogSlotCache>,
     work_listeners: Arc<Mutex<Vec<Weak<WorkListener>>>>,
 }
 
@@ -249,7 +249,7 @@ impl Metadata {
             secret_store,
             rng,
             clock,
-            catalogs: Arc::new(catalog::MetadataCatalogCache::new(
+            catalogs: Arc::new(catalog::CatalogSlotCache::new(
                 DEFAULT_CATALOG_CACHE_TTL,
             )),
             work_listeners: Arc::new(Mutex::new(Vec::new())),
@@ -419,8 +419,7 @@ async fn ensure_format_version(db: &Db) -> Result<()> {
     let tx = db.begin(IsolationLevel::SerializableSnapshot).await?;
     let key = FormatVersionKey::encode();
 
-    if let Some(bytes) = tx.get(&key).await? {
-        let stored: FormatVersionValue = decode(&bytes)?;
+    if let Some(stored) = tx.get_decoded::<FormatVersionValue>(&key).await? {
         if stored.version != FORMAT_VERSION {
             return Err(Error::UnsupportedFormatVersion {
                 found: stored.version,
@@ -434,11 +433,12 @@ async fn ensure_format_version(db: &Db) -> Result<()> {
         return Err(Error::MissingFormatVersion);
     }
 
-    tx.put(
+    put_encoded(
+        &tx,
         key,
-        encode(&FormatVersionValue {
+        &FormatVersionValue {
             version: FORMAT_VERSION,
-        }),
+        },
     )?;
     tx.commit().await?;
 

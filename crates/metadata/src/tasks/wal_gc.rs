@@ -4,7 +4,7 @@ use serde::Serialize;
 use super::receipt_expired;
 use crate::{
     Error, Metadata, Result, Task, TaskToken, TxOutcome,
-    encoding::{TableKey, decode, encode},
+    encoding::{KvRead, TableKey, put_encoded},
     state::TableStateMachine,
     wal,
 };
@@ -26,8 +26,7 @@ impl Metadata {
             }
 
             let receipt_key = table.wal_cleanup_receipt(token.attempt_id);
-            if let Some(bytes) = tx.get(&receipt_key).await? {
-                let receipt: WalCleanupReceipt = decode(&bytes)?;
+            if let Some(receipt) = tx.get_decoded::<WalCleanupReceipt>(&receipt_key).await? {
                 if receipt.token != *token {
                     return Err(Error::InvalidTaskResult);
                 }
@@ -48,12 +47,13 @@ impl Metadata {
 
             let mut machine = TableStateMachine::from_state(table, work);
             machine.complete_wal_cleanup(&tx, has_remaining, now)?;
-            tx.put(
+            put_encoded(
+                &tx,
                 receipt_key,
-                encode(&WalCleanupReceipt {
+                &WalCleanupReceipt {
                     token: token.clone(),
                     completed_at: now,
-                }),
+                },
             )?;
             let scheduled = machine.save(&tx).await?;
 

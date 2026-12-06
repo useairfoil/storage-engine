@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::{
     CatalogId, Error, Metadata, Result, TxOutcome,
-    encoding::{TableKey, TableRecordType, WalStateValue, decode, encode},
+    encoding::{KvRead, TableKey, TableRecordType, WalStateValue, decode, encode, put_encoded},
     state::TableStateMachine,
 };
 
@@ -68,8 +68,10 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let scan = table.wal_batches(sequence.map_or(0, |sequence| sequence + 1)..);
-        let mut scan = self.db.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut scan = self
+            .db
+            .kv_scan(table.wal_batches(sequence.map_or(0, |sequence| sequence + 1)..))
+            .await?;
         let mut batches = Vec::new();
 
         while batches.len() < max {
@@ -133,12 +135,7 @@ impl Metadata {
         let batch = &batch;
         self.transact(|tx| async move {
             let now = self.clock.now();
-            let mut state: WalStateValue = tx
-                .get(state_key)
-                .await?
-                .map(|bytes| decode(&bytes))
-                .transpose()?
-                .unwrap_or_default();
+            let mut state: WalStateValue = tx.get_decoded(state_key).await?.unwrap_or_default();
             let sequence = state.next_sequence;
             state.next_sequence = sequence.checked_add(1).ok_or(Error::WalSequenceExhausted)?;
             state.pending_batches = state.pending_batches.saturating_add(1);
@@ -146,7 +143,7 @@ impl Metadata {
 
             let sticky_worker = state.last_worker_id;
             tx.put(table.wal_batch(sequence), batch.clone())?;
-            tx.put(state_key.clone(), encode(&state))?;
+            put_encoded(&tx, state_key, &state)?;
 
             let mut machine = TableStateMachine::load(&tx, table).await?;
             machine.on_wal_append(table_ident, now)?;
@@ -167,10 +164,8 @@ impl Metadata {
 /// Reads the next WAL sequence number for a table, defaulting to `0` if no WAL batches exist yet.
 pub(crate) async fn read_next_sequence(tx: &DbTransaction, table: &TableKey<'_>) -> Result<u64> {
     let state: WalStateValue = tx
-        .get(table.record(TableRecordType::WalState))
+        .get_decoded(table.record(TableRecordType::WalState))
         .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
         .unwrap_or_default();
 
     Ok(state.next_sequence)
@@ -182,10 +177,8 @@ pub(crate) async fn last_materializer_worker(
     table: &TableKey<'_>,
 ) -> Result<Option<Uuid>> {
     let state: WalStateValue = tx
-        .get(table.record(TableRecordType::WalState))
+        .get_decoded(table.record(TableRecordType::WalState))
         .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
         .unwrap_or_default();
 
     Ok(state.last_worker_id)
@@ -198,15 +191,10 @@ pub(crate) async fn set_last_materializer_worker(
     worker_id: Option<Uuid>,
 ) -> Result<()> {
     let state_key = table.record(TableRecordType::WalState);
-    let mut state: WalStateValue = tx
-        .get(&state_key)
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
+    let mut state: WalStateValue = tx.get_decoded(&state_key).await?.unwrap_or_default();
     if state.last_worker_id != worker_id {
         state.last_worker_id = worker_id;
-        tx.put(state_key, encode(&state))?;
+        put_encoded(tx, state_key, &state)?;
     }
 
     Ok(())
@@ -219,12 +207,7 @@ pub(crate) async fn next_materializer_epoch(
     clear_sticky_worker: bool,
 ) -> Result<u64> {
     let state_key = table.record(TableRecordType::WalState);
-    let mut state: WalStateValue = tx
-        .get(&state_key)
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
+    let mut state: WalStateValue = tx.get_decoded(&state_key).await?.unwrap_or_default();
     state.materializer_epoch = state
         .materializer_epoch
         .checked_add(1)
@@ -232,7 +215,7 @@ pub(crate) async fn next_materializer_epoch(
     if clear_sticky_worker {
         state.last_worker_id = None;
     }
-    tx.put(state_key, encode(&state))?;
+    put_encoded(tx, state_key, &state)?;
 
     Ok(state.materializer_epoch)
 }
@@ -243,8 +226,7 @@ pub(crate) async fn next_materialization_range(
     table: &TableKey<'_>,
     start: u64,
 ) -> Result<(WalRange, i32)> {
-    let scan = table.wal_batches(start..);
-    let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    let mut batches = tx.kv_scan(table.wal_batches(start..)).await?;
     let mut schema_id = None;
     let mut end = start;
     let mut count = 0_u64;
@@ -284,34 +266,36 @@ pub(crate) async fn retire_wal_range(
     queued_at: DateTime<Utc>,
 ) -> Result<RetiredWalRange> {
     let state_key = table.record(TableRecordType::WalState);
-    let mut state: WalStateValue =
-        decode(&tx.get(&state_key).await?.ok_or(Error::InvalidTaskState)?)?;
-    let scan = table.wal_batches(range.start..range.end);
-    let mut batches = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    let mut state: WalStateValue = tx.get_required(&state_key, Error::InvalidTaskState).await?;
     let mut retired_batches = 0_u64;
     let mut retired_bytes = 0_u64;
 
-    while let Some(batch) = batches.next().await? {
-        let sequence = table.wal_sequence(&batch.key)?;
-        let metadata: BatchMetadata = decode(&batch.value)?;
+    let mut batches = tx
+        .scan_decoded::<BatchMetadata>(table.wal_batches(range.start..range.end))
+        .await?;
+    while let Some((key, metadata)) = batches.next().await? {
+        let sequence = table.wal_sequence(&key)?;
         retired_batches = retired_batches.saturating_add(1);
         retired_bytes = retired_bytes.saturating_add(metadata.wal_size_bytes);
-        tx.put(
+        put_encoded(
+            tx,
             table.wal_deletion(sequence),
-            encode(&WalDeletion {
+            &WalDeletion {
                 sequence,
                 metadata,
                 queued_at,
-            }),
+            },
         )?;
-        tx.delete(batch.key)?;
+        tx.delete(key)?;
     }
 
     let capped = if range.end < state.next_sequence {
         if retired_batches >= MAX_MATERIALIZATION_BATCHES {
             true
-        } else if let Some(next_bytes) = tx.get(table.wal_batch(range.end)).await? {
-            let next: BatchMetadata = decode(&next_bytes)?;
+        } else if let Some(next) = tx
+            .get_decoded::<BatchMetadata>(table.wal_batch(range.end))
+            .await?
+        {
             next.schema_id == schema_id
                 && retired_bytes.saturating_add(next.wal_size_bytes) > MAX_MATERIALIZATION_BYTES
         } else {
@@ -330,7 +314,7 @@ pub(crate) async fn retire_wal_range(
     if sticky_worker.is_some() {
         state.last_worker_id = sticky_worker;
     }
-    tx.put(state_key, encode(&state))?;
+    put_encoded(tx, state_key, &state)?;
 
     Ok(RetiredWalRange {
         next_sequence: state.next_sequence,
@@ -344,8 +328,7 @@ pub(crate) async fn read_wal_deletions(
     table: &TableKey<'_>,
     limit: usize,
 ) -> Result<Vec<WalDeletion>> {
-    let scan = table.scan(TableRecordType::WalDeletion);
-    let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+    let mut scan = tx.kv_scan(table.scan(TableRecordType::WalDeletion)).await?;
     let mut batches = Vec::new();
 
     while batches.len() < limit {
@@ -365,8 +348,7 @@ pub(crate) async fn remove_wal_deletions(
     batches: &[WalDeletion],
 ) -> Result<bool> {
     let state_key = table.record(TableRecordType::WalState);
-    let mut state: WalStateValue =
-        decode(&tx.get(&state_key).await?.ok_or(Error::InvalidTaskState)?)?;
+    let mut state: WalStateValue = tx.get_required(&state_key, Error::InvalidTaskState).await?;
     let mut removed_batches = 0_u64;
     let mut removed_bytes = 0_u64;
 
@@ -380,7 +362,7 @@ pub(crate) async fn remove_wal_deletions(
         .pending_deletion_batches
         .saturating_sub(removed_batches);
     state.pending_deletion_bytes = state.pending_deletion_bytes.saturating_sub(removed_bytes);
-    tx.put(state_key, encode(&state))?;
+    put_encoded(tx, state_key, &state)?;
 
     Ok(state.pending_deletion_batches > 0)
 }

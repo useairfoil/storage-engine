@@ -1,30 +1,21 @@
 mod common;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use chrono::DateTime;
-use common::TestEnvironment;
+use common::{TableFixture, prepare_append, sample_file};
 use iceberg::{
-    TableCommit, TableIdent, TableRequirement,
-    spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, FormatVersion, Struct},
+    TableCommit, TableRequirement,
+    spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Struct},
     table::Table,
 };
-use se_common::clock::{MockSystemClock, SystemClock};
-use se_iceberg::testing::{CommitFault, test_table};
+use se_common::clock::MockSystemClock;
+use se_iceberg::testing::CommitFault;
 use se_metadata::{
-    CHECKPOINT_INTERVAL_PROPERTY, CatalogConfig, CatalogId, ClaimedTask, DataFileMetadata,
-    DeletionVectorMetadata, DeletionVectorReplacement, MaterializationResult, PreparedCommit,
-    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationOutcome,
-    RestCatalogConfig, TaskClaim, TaskCompletion, TaskToken,
+    ClaimedTask, DeletionVectorMetadata, DeletionVectorReplacement, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-struct ReconciliationFixture {
-    env: TestEnvironment,
-    catalog: CatalogId,
-    table: Table,
-}
 
 #[derive(Debug)]
 #[allow(dead_code)]
@@ -36,10 +27,10 @@ struct Revisions {
 #[tokio::test]
 async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
 -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ReconciliationFixture::new().await?;
+    let fixture = TableFixture::new().await?;
 
     // Publish two files in revision 1, then claim its reconciliation plan.
-    fixture.materialize_files(&["first", "second"]).await?;
+    fixture.materialize_files(&["first", "second"], false).await?;
     let (first, input) = fixture.claim_reconciliation(2).await?;
 
     insta::assert_compact_debug_snapshot!(
@@ -67,7 +58,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
     );
 
     // Materializing revision 2 must not alter the pinned plan or its input.
-    fixture.materialize_files(&["third"]).await?;
+    fixture.materialize_files(&["third"], false).await?;
     let (_, fixed) = fixture.reclaim_reconciliation(&first.token).await?;
     assert_eq!(fixed.plan, input.plan);
     assert_eq!(fixed.files, input.files);
@@ -78,7 +69,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
         .await?;
 
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 1, desired: 2 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -107,7 +98,7 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
 
     let debug = fixture.debug_table().await?;
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 2, desired: 2 }"
     );
     assert!(matches!(
@@ -142,9 +133,9 @@ async fn pins_reconciliation_plan_and_publishes_sequential_data_file_revisions()
 #[tokio::test]
 async fn rejects_invalid_prepared_commits_and_external_branch_conflicts()
 -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ReconciliationFixture::new().await?;
+    let fixture = TableFixture::new().await?;
 
-    fixture.materialize_files(&["first", "second"]).await?;
+    fixture.materialize_files(&["first", "second"], false).await?;
     let (task, input) = fixture.claim_reconciliation(2).await?;
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
 
@@ -178,7 +169,7 @@ async fn rejects_invalid_prepared_commits_and_external_branch_conflicts()
     );
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"0");
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 0, desired: 1 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_some());
@@ -191,11 +182,11 @@ async fn rejects_invalid_prepared_commits_and_external_branch_conflicts()
 #[tokio::test]
 async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failures()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut fixture = ReconciliationFixture::new().await?;
+    let mut fixture = TableFixture::new().await?;
 
-    fixture.materialize_files(&["first", "second"]).await?;
+    fixture.materialize_files(&["first", "second"], false).await?;
     let (first, input) = fixture.claim_reconciliation(2).await?;
-    fixture.materialize_files(&["third"]).await?;
+    fixture.materialize_files(&["third"], false).await?;
 
     let prepared = prepare_append(&fixture.published_table(), &input).await?;
 
@@ -211,7 +202,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
     assert!(matches!(error, se_metadata::Error::Iceberg(_)));
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"1");
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 0, desired: 2 }"
     );
     assert_eq!(
@@ -266,7 +257,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
         .await?;
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"1");
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 1, desired: 2 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -291,7 +282,7 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
         .await?;
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 2, desired: 2 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -304,22 +295,26 @@ async fn recovers_uncertain_commits_across_restarts_and_retries_pre_apply_failur
 #[tokio::test]
 async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_overwrites()
 -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ReconciliationFixture::new().await?;
-    fixture.publish_data_files(&["first", "second"]).await?;
+    let fixture = TableFixture::new().await?;
+    publish_data_files(&fixture, &["first", "second"]).await?;
 
     let first_vector = sample_vector("first", "first-v1", 1);
     let baseline = sample_vector("second", "second-v1", 1);
     fixture
-        .materialize_vectors(vec![
-            DeletionVectorReplacement {
-                previous: None,
-                current: first_vector,
-            },
-            DeletionVectorReplacement {
-                previous: None,
-                current: baseline,
-            },
-        ])
+        .materialize(
+            Vec::new(),
+            vec![
+                DeletionVectorReplacement {
+                    previous: None,
+                    current: first_vector,
+                },
+                DeletionVectorReplacement {
+                    previous: None,
+                    current: baseline,
+                },
+            ],
+            false,
+        )
         .await?;
 
     let (task, input) = fixture.claim_reconciliation(6).await?;
@@ -344,7 +339,7 @@ async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_over
     );
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"1");
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 1, desired: 2 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -373,7 +368,7 @@ async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_over
     fixture.commit_reconciliation(&task.token, prepared).await?;
     insta::assert_debug_snapshot!(fixture.env.server.commit_count(), @"2");
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 2, desired: 2 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -414,13 +409,14 @@ async fn publishes_deletion_vectors_rejects_plain_appends_and_recovers_lost_over
 #[tokio::test]
 async fn pins_and_batches_mvcc_deletion_vector_replacements()
 -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = ReconciliationFixture::new().await?;
-    fixture.publish_data_files(&["first", "second"]).await?;
+    let fixture = TableFixture::new().await?;
+    publish_data_files(&fixture, &["first", "second"]).await?;
 
     let initial = sample_vector("first", "first-v1", 1);
     let baseline = sample_vector("second", "second-v1", 1);
-    fixture
-        .publish_vectors(vec![
+    publish_vectors(
+        &fixture,
+        vec![
             DeletionVectorReplacement {
                 previous: None,
                 current: initial.clone(),
@@ -429,16 +425,21 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
                 previous: None,
                 current: baseline,
             },
-        ])
-        .await?;
+        ],
+    )
+    .await?;
 
     // Revision 3 replaces first-v1 with first-v2; pin that plan before newer revisions arrive.
     let replacement = sample_vector("first", "first-v2", 2);
     fixture
-        .materialize_vectors(vec![DeletionVectorReplacement {
-            previous: Some(initial),
-            current: replacement.clone(),
-        }])
+        .materialize(
+            Vec::new(),
+            vec![DeletionVectorReplacement {
+                previous: Some(initial),
+                current: replacement.clone(),
+            }],
+            false,
+        )
         .await?;
 
     let (pinned, pinned_input) = fixture.claim_reconciliation(7).await?;
@@ -492,10 +493,14 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
     let latest = sample_vector("first", "first-v4", 4);
     for (previous, current) in [(replacement, intermediate.clone()), (intermediate, latest)] {
         fixture
-            .materialize_vectors(vec![DeletionVectorReplacement {
-                previous: Some(previous),
-                current,
-            }])
+            .materialize(
+                Vec::new(),
+                vec![DeletionVectorReplacement {
+                    previous: Some(previous),
+                    current,
+                }],
+                false,
+            )
             .await?;
         fixture.env.metadata.heartbeat_task(&pinned.token).await?;
     }
@@ -528,7 +533,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
         .commit_reconciliation(&pinned.token, prepared_pinned)
         .await?;
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 3, desired: 5 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -610,7 +615,7 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
         .await?;
 
     insta::assert_compact_debug_snapshot!(
-        fixture.revisions().await?,
+        revisions(&fixture).await?,
         @"Revisions { reconciled: 5, desired: 5 }"
     );
     assert!(fixture.debug_table().await?.prepared_commit.is_none());
@@ -643,192 +648,36 @@ async fn pins_and_batches_mvcc_deletion_vector_replacements()
     Ok(())
 }
 
-impl ReconciliationFixture {
-    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let env = TestEnvironment::new().await?;
-        let catalog = CatalogId::from(Uuid::from_u128(1));
-        let table = test_table(
-            TableIdent::from_strs(["test", "table"])?,
-            Uuid::from_u128(42),
-            FormatVersion::V3,
-            HashMap::from([(CHECKPOINT_INTERVAL_PROPERTY.into(), "15".into())]),
-        )?;
-        env.server.put_table(table.clone());
+async fn revisions(fixture: &TableFixture) -> Result<Revisions, se_metadata::Error> {
+    let debug = fixture.debug_table().await?;
+    Ok(Revisions {
+        reconciled: debug.state.reconciled_revision,
+        desired: debug.state.desired_revision,
+    })
+}
 
-        let config = CatalogConfig::Rest(RestCatalogConfig {
-            uri: env.server.uri(),
-            warehouse: None,
-            properties: HashMap::new(),
-        });
-        env.metadata.create_catalog(catalog.clone(), config).await?;
-        env.metadata
-            .resolve_table(&catalog, table.identifier())
-            .await?;
+async fn publish_data_files(
+    fixture: &TableFixture,
+    names: &[&str],
+) -> Result<(), Box<dyn std::error::Error>> {
+    fixture.materialize_files(names, false).await?;
+    let (task, input) = fixture.claim_reconciliation(100).await?;
+    let prepared = prepare_append(&fixture.published_table(), &input).await?;
+    fixture.commit_reconciliation(&task.token, prepared).await?;
 
-        Ok(Self {
-            env,
-            catalog,
-            table,
-        })
-    }
+    Ok(())
+}
 
-    fn advance_clock(&self, delta_ms: i64) {
-        self.env
-            .clock
-            .set(self.env.clock.now().timestamp_millis() + delta_ms);
-    }
+async fn publish_vectors(
+    fixture: &TableFixture,
+    vectors: Vec<DeletionVectorReplacement>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    fixture.materialize(Vec::new(), vectors, false).await?;
+    let (task, input) = fixture.claim_reconciliation(101).await?;
+    let prepared = prepare_vectors(&fixture.published_table(), &input).await?;
+    fixture.commit_reconciliation(&task.token, prepared).await?;
 
-    fn published_table(&self) -> Table {
-        self.env
-            .server
-            .table(self.table.identifier())
-            .expect("table registered in mock catalog")
-    }
-
-    async fn debug_table(&self) -> Result<se_metadata::TableDebugState, se_metadata::Error> {
-        self.env
-            .metadata
-            .debug_table(&self.catalog, self.table.metadata().uuid())
-            .await
-    }
-
-    async fn revisions(&self) -> Result<Revisions, se_metadata::Error> {
-        let debug = self.debug_table().await?;
-        Ok(Revisions {
-            reconciled: debug.state.reconciled_revision,
-            desired: debug.state.desired_revision,
-        })
-    }
-
-    async fn materialize_files(&self, names: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-        self.materialize(
-            names.iter().map(|name| sample_file(name)).collect(),
-            Vec::new(),
-        )
-        .await
-    }
-
-    async fn materialize_vectors(
-        &self,
-        vectors: Vec<DeletionVectorReplacement>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.materialize(Vec::new(), vectors).await
-    }
-
-    async fn materialize(
-        &self,
-        data_files: Vec<DataFileMetadata>,
-        deletion_vectors: Vec<DeletionVectorReplacement>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.env
-            .metadata
-            .wal_append(
-                &self.catalog,
-                self.table.metadata().uuid(),
-                self.table.identifier(),
-                0,
-                "wal",
-                DateTime::UNIX_EPOCH,
-                0,
-            )
-            .await?;
-        self.advance_clock(15_000);
-        let task = common::claim_foreground(&self.env.metadata, Uuid::from_u128(1))
-            .await?
-            .ok_or("missing materialization")?;
-        let ClaimedTask::Materialize {
-            range, schema_id, ..
-        } = task.task
-        else {
-            return Err("expected materialization task".into());
-        };
-        self.env
-            .metadata
-            .complete_task(
-                &task.token,
-                TaskCompletion::Materialize(MaterializationResult {
-                    range,
-                    schema_id,
-                    index_delta: None,
-                    data_files,
-                    deletion_vectors,
-                }),
-            )
-            .await?;
-
-        Ok(())
-    }
-
-    async fn claim_reconciliation(
-        &self,
-        worker: u128,
-    ) -> Result<(TaskClaim, ReconciliationInput), Box<dyn std::error::Error>> {
-        self.advance_clock(5_000);
-        let task = common::claim_foreground(&self.env.metadata, Uuid::from_u128(worker))
-            .await?
-            .ok_or("missing reconciliation")?;
-        let ClaimedTask::Reconcile(input) = task.task.clone() else {
-            return Err(format!("expected reconciliation, got {:?}", task.task).into());
-        };
-
-        Ok((task, input))
-    }
-
-    async fn reclaim_reconciliation(
-        &self,
-        token: &TaskToken,
-    ) -> Result<(TaskClaim, ReconciliationInput), Box<dyn std::error::Error>> {
-        let task = self
-            .env
-            .metadata
-            .claim_task(token.worker_id)
-            .await?
-            .ok_or("missing active reconciliation")?;
-        let ClaimedTask::Reconcile(input) = task.task.clone() else {
-            return Err(format!("expected reconciliation, got {:?}", task.task).into());
-        };
-
-        Ok((task, input))
-    }
-
-    async fn commit_reconciliation(
-        &self,
-        token: &TaskToken,
-        commit: PreparedCommit,
-    ) -> Result<(), se_metadata::Error> {
-        self.env
-            .metadata
-            .complete_task(
-                token,
-                TaskCompletion::Reconcile(ReconciliationOutcome::Commit(commit)),
-            )
-            .await
-    }
-
-    async fn publish_data_files(&self, names: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-        self.materialize_files(names).await?;
-        let (task, input) = self.claim_reconciliation(100).await?;
-        let prepared = prepare_append(&self.published_table(), &input).await?;
-        self.commit_reconciliation(&task.token, prepared).await?;
-
-        Ok(())
-    }
-
-    async fn publish_vectors(
-        &self,
-        vectors: Vec<DeletionVectorReplacement>,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.materialize_vectors(vectors).await?;
-        let (task, input) = self.claim_reconciliation(101).await?;
-        let prepared = prepare_vectors(&self.published_table(), &input).await?;
-        self.commit_reconciliation(&task.token, prepared).await?;
-
-        Ok(())
-    }
-
-    async fn close(self) -> Result<(), se_metadata::Error> {
-        self.env.metadata.close().await
-    }
+    Ok(())
 }
 
 fn file_paths(input: &ReconciliationInput) -> Vec<String> {
@@ -839,24 +688,6 @@ fn file_paths(input: &ReconciliationInput) -> Vec<String> {
         .collect();
     paths.sort();
     paths
-}
-
-fn sample_file(name: &str) -> DataFileMetadata {
-    DataFileMetadata {
-        path: format!("memory://table/data/{name}.parquet"),
-        format: DataFileFormat::Parquet,
-        size: 100,
-        num_rows: 10,
-        partition_spec_id: 0,
-        partition: BTreeMap::new(),
-        sort_order_id: Some(0),
-        column_sizes: BTreeMap::new(),
-        value_counts: BTreeMap::new(),
-        null_value_counts: BTreeMap::new(),
-        nan_value_counts: BTreeMap::new(),
-        lower_bounds: BTreeMap::new(),
-        upper_bounds: BTreeMap::new(),
-    }
 }
 
 fn sample_vector(target: &str, name: &str, cardinality: u64) -> DeletionVectorMetadata {
@@ -883,49 +714,6 @@ fn vector_file(vector: &DeletionVectorMetadata) -> Result<DataFile, Box<dyn std:
         .content_offset(Some(vector.offset.try_into()?))
         .content_size_in_bytes(Some(vector.length.try_into()?))
         .build()?)
-}
-
-async fn prepare_append(
-    table: &Table,
-    input: &ReconciliationInput,
-) -> Result<PreparedCommit, Box<dyn std::error::Error>> {
-    let mut files = Vec::new();
-    for file in &input.files {
-        files.push(
-            DataFileBuilder::default()
-                .content(DataContentType::Data)
-                .file_path(file.metadata.path.clone())
-                .file_format(file.metadata.format)
-                .partition(Struct::empty())
-                .partition_spec_id(0)
-                .record_count(file.metadata.num_rows)
-                .file_size_in_bytes(file.metadata.size)
-                .build()?,
-        );
-    }
-
-    let prepared = se_iceberg::snapshot::prepare_append(
-        table,
-        input.plan.id,
-        files,
-        HashMap::from([
-            (RECONCILIATION_ID_PROPERTY.into(), input.plan.id.to_string()),
-            (
-                REVISION_PROPERTY.into(),
-                input.plan.target_revision.to_string(),
-            ),
-        ]),
-        std::sync::Arc::new(MockSystemClock::with_time(
-            table.metadata().last_updated_ms() + 1,
-        )),
-        CancellationToken::new(),
-    )
-    .await?;
-
-    Ok(PreparedCommit {
-        updates: prepared.updates,
-        requirements: prepared.requirements,
-    })
 }
 
 async fn prepare_vectors(

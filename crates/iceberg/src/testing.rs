@@ -312,7 +312,7 @@ pub async fn read_and_verify_dv(table: &Table, dv: &DataFile) -> iceberg::Result
 
 /// Commits an external Iceberg v3 `Operation::Replace` snapshot containing the supplied live files.
 pub async fn commit_external_replace(
-    catalog: &impl Catalog,
+    catalog: &(impl Catalog + ?Sized),
     table: &Table,
     live_data: Vec<DataFile>,
     live_deletes: Vec<DataFile>,

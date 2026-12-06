@@ -1,17 +1,12 @@
 use std::sync::Arc;
 
 use arrow_array::{RecordBatch, StringArray};
-use iceberg::{
-    TableCreation,
-    spec::{NestedField, PrimitiveType, Schema, Type},
-};
+use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use se_integration_tests::{TestEnvironment, query_rows, snapshot_shape};
 
 #[tokio::test]
 async fn reconciles_two_upsert_batches() -> Result<(), Box<dyn std::error::Error>> {
-    let env = TestEnvironment::from_env("upsert_table").await?;
-    let result: Result<(), Box<dyn std::error::Error>> = async {
-        let ident = env.table_ident("users");
+    TestEnvironment::run("upsert_table", async |env| {
         let schema = Schema::builder()
             .with_fields([
                 NestedField::required(1, "email", Type::Primitive(PrimitiveType::String)).into(),
@@ -20,29 +15,8 @@ async fn reconciles_two_upsert_batches() -> Result<(), Box<dyn std::error::Error
             .with_identifier_field_ids([1])
             .build()?;
 
-        let table = env
-            .catalog
-            .create_table(
-                &ident.namespace,
-                TableCreation::builder()
-                    .name(ident.name.clone())
-                    .schema(schema)
-                    .properties([
-                        ("format-version".to_owned(), "3".to_owned()),
-                        ("airfoil.checkpoint.interval-sec".to_owned(), "0".to_owned()),
-                    ])
-                    .build(),
-            )
-            .await?;
-
-        let ingestor = env
-            .ingestor
-            .for_table(
-                env.catalog_id.clone(),
-                ident.namespace.clone(),
-                ident.name.clone(),
-            )
-            .await?;
+        let (ident, table) = env.create_table("users", schema).await?;
+        let ingestor = env.ingestor_for(&ident).await?;
 
         let batch = RecordBatch::try_new(
             ingestor.table_schema(),
@@ -164,13 +138,6 @@ async fn reconciles_two_upsert_batches() -> Result<(), Box<dyn std::error::Error
         // +-------------------+---------------+
         // ");
         Ok(())
-    }
-    .await;
-
-    let closed = env.close().await;
-
-    result?;
-    closed?;
-
-    Ok(())
+    })
+    .await
 }

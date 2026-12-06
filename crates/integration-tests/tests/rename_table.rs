@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
-use iceberg::{
-    TableCreation,
-    spec::{NestedField, PrimitiveType, Schema, Type},
-};
+use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use se_integration_tests::{TestEnvironment, query_rows, snapshot_shape};
 use se_metadata_client::TablePatch;
 use serde_json::json;
@@ -12,9 +9,7 @@ use serde_json::json;
 #[tokio::test]
 async fn halts_on_table_rename_fences_ingestion_and_resumes_on_resolve()
 -> Result<(), Box<dyn std::error::Error>> {
-    let env = TestEnvironment::from_env("rename_table").await?;
-    let result: Result<(), Box<dyn std::error::Error>> = async {
-        let ident = env.table_ident("events");
+    TestEnvironment::run("rename_table", async |env| {
         let schema = Schema::builder()
             .with_fields([
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
@@ -22,29 +17,8 @@ async fn halts_on_table_rename_fences_ingestion_and_resumes_on_resolve()
             ])
             .build()?;
 
-        let table = env
-            .catalog
-            .create_table(
-                &ident.namespace,
-                TableCreation::builder()
-                    .name(ident.name.clone())
-                    .schema(schema)
-                    .properties([
-                        ("format-version".to_owned(), "3".to_owned()),
-                        ("airfoil.checkpoint.interval-sec".to_owned(), "0".to_owned()),
-                    ])
-                    .build(),
-            )
-            .await?;
-
-        let ingestor = env
-            .ingestor
-            .for_table(
-                env.catalog_id.clone(),
-                ident.namespace.clone(),
-                ident.name.clone(),
-            )
-            .await?;
+        let (ident, table) = env.create_table("events", schema).await?;
+        let ingestor = env.ingestor_for(&ident).await?;
 
         let batch = RecordBatch::try_new(
             ingestor.table_schema(),
@@ -228,23 +202,14 @@ async fn halts_on_table_rename_fences_ingestion_and_resumes_on_resolve()
         ");
 
         Ok(())
-    }
-    .await;
-
-    let closed = env.close().await;
-
-    result?;
-    closed?;
-
-    Ok(())
+    })
+    .await
 }
 
 #[tokio::test]
 async fn rebinds_renamed_table_with_patch_and_fences_stale_ingestor()
 -> Result<(), Box<dyn std::error::Error>> {
-    let env = TestEnvironment::from_env("rename_table_patch").await?;
-    let result: Result<(), Box<dyn std::error::Error>> = async {
-        let ident = env.table_ident("events");
+    TestEnvironment::run("rename_table_patch", async |env| {
         let schema = Schema::builder()
             .with_fields([
                 NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
@@ -252,29 +217,8 @@ async fn rebinds_renamed_table_with_patch_and_fences_stale_ingestor()
             ])
             .build()?;
 
-        let table = env
-            .catalog
-            .create_table(
-                &ident.namespace,
-                TableCreation::builder()
-                    .name(ident.name.clone())
-                    .schema(schema)
-                    .properties([
-                        ("format-version".to_owned(), "3".to_owned()),
-                        ("airfoil.checkpoint.interval-sec".to_owned(), "0".to_owned()),
-                    ])
-                    .build(),
-            )
-            .await?;
-
-        let ingestor = env
-            .ingestor
-            .for_table(
-                env.catalog_id.clone(),
-                ident.namespace.clone(),
-                ident.name.clone(),
-            )
-            .await?;
+        let (ident, table) = env.create_table("events", schema).await?;
+        let ingestor = env.ingestor_for(&ident).await?;
 
         let batch = RecordBatch::try_new(
             ingestor.table_schema(),
@@ -312,26 +256,11 @@ async fn rebinds_renamed_table_with_patch_and_fences_stale_ingestor()
             @"Fenced"
         );
 
-        let err = env
-            .ingestor
-            .for_table(
-                env.catalog_id.clone(),
-                ident.namespace.clone(),
-                ident.name.clone(),
-            )
-            .await
-            .unwrap_err();
+        let err = env.ingestor_for(&ident).await.unwrap_err();
         assert!(matches!(err, se_ingestion::Error::TableNotFound(missing) if missing == ident));
 
         // Ingestion under the renamed ident succeeds without halting the table.
-        let renamed_ingestor = env
-            .ingestor
-            .for_table(
-                env.catalog_id.clone(),
-                renamed.namespace.clone(),
-                renamed.name.clone(),
-            )
-            .await?;
+        let renamed_ingestor = env.ingestor_for(&renamed).await?;
         let batch = RecordBatch::try_new(
             renamed_ingestor.table_schema(),
             vec![
@@ -354,13 +283,6 @@ async fn rebinds_renamed_table_with_patch_and_fences_stale_ingestor()
         ");
 
         Ok(())
-    }
-    .await;
-
-    let closed = env.close().await;
-
-    result?;
-    closed?;
-
-    Ok(())
+    })
+    .await
 }

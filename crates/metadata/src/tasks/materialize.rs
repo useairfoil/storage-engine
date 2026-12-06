@@ -9,7 +9,7 @@ use super::receipt_expired;
 use crate::{
     DataFileMetadata, DeletionVectorReplacement, Error, IndexDelta, Metadata, Result, Task,
     TaskToken, TxOutcome, WalRange,
-    encoding::{TableKey, decode, encode},
+    encoding::{KvRead, TableKey, put_encoded},
     files,
     state::{MaterializationCompletion, TableStateMachine},
     wal,
@@ -52,8 +52,10 @@ impl Metadata {
             validate_materialization_result(token, result)?;
 
             let receipt_key = table.materialization_receipt(token.attempt_id);
-            if let Some(bytes) = tx.get(&receipt_key).await? {
-                let receipt: MaterializationReceipt = decode(&bytes)?;
+            if let Some(receipt) = tx
+                .get_decoded::<MaterializationReceipt>(&receipt_key)
+                .await?
+            {
                 if receipt.token != *token || &receipt.result != result {
                     return Err(Error::InvalidTaskResult);
                 }
@@ -92,13 +94,14 @@ impl Metadata {
             )
             .await?;
 
-            tx.put(
+            put_encoded(
+                &tx,
                 receipt_key,
-                encode(&MaterializationReceipt {
+                &MaterializationReceipt {
                     token: token.clone(),
                     result: result.clone(),
                     completed_at: now,
-                }),
+                },
             )?;
             let index_delta = result.index_delta.map(|id| IndexDelta { id, range });
 

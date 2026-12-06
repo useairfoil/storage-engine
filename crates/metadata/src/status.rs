@@ -1,13 +1,12 @@
 use chrono::{DateTime, Utc};
 use iceberg::TableIdent;
 use serde::Serialize;
-use slatedb::DbSnapshot;
 use uuid::Uuid;
 
 use crate::{
     BatchMetadata, CatalogId, Error, IngestionState, LifecycleState, Metadata, ReconciliationState,
     Result, ScheduledTask, SuspendedWork, TableState, TaskFailureCode,
-    encoding::{TableKey, TableRecordType, WalStateValue, decode},
+    encoding::{KvRead, TableKey, TableRecordType, WalStateValue, decode},
     state::{PersistedTaskFailure, TaskKind},
 };
 
@@ -120,25 +119,22 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let state: TableState = decode(
-            &snapshot
-                .get(table.record(TableRecordType::TableState))
-                .await?
-                .ok_or(Error::TableNotResolved(table_uuid))?,
-        )?;
+        let state: TableState = snapshot
+            .get_required(
+                table.record(TableRecordType::TableState),
+                Error::TableNotResolved(table_uuid),
+            )
+            .await?;
         let wal_state: WalStateValue = snapshot
-            .get(table.record(TableRecordType::WalState))
+            .get_decoded(table.record(TableRecordType::WalState))
             .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
             .unwrap_or_default();
 
         let oldest_pending_at = if wal_state.pending_batches > 0 {
             snapshot
-                .get(table.wal_batch(state.materialized_next))
+                .get_decoded::<BatchMetadata>(table.wal_batch(state.materialized_next))
                 .await?
-                .map(|bytes| Ok::<_, Error>(decode::<BatchMetadata>(&bytes)?.timestamp))
-                .transpose()?
+                .map(|batch| batch.timestamp)
         } else {
             None
         };
@@ -153,8 +149,9 @@ impl Metadata {
         let wal_gc_pending_batches = wal_state.pending_deletion_batches;
         let wal_gc_pending_bytes = wal_state.pending_deletion_bytes;
         let wal_gc_oldest_pending_at = if wal_gc_pending_batches > 0 {
-            let scan = table.scan(TableRecordType::WalDeletion);
-            let mut deletions = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+            let mut deletions = snapshot
+                .kv_scan(table.scan(TableRecordType::WalDeletion))
+                .await?;
             deletions
                 .next()
                 .await?
@@ -164,13 +161,18 @@ impl Metadata {
             None
         };
 
-        let materialization_failure =
-            read_task_failure(&snapshot, &table, TaskKind::Materialize).await?;
-        let reconciliation_failure =
-            read_task_failure(&snapshot, &table, TaskKind::Reconcile).await?;
-        let wal_gc_failure =
-            read_task_failure(&snapshot, &table, TaskKind::GarbageCollectWal).await?;
-        let deletion_failure = read_task_failure(&snapshot, &table, TaskKind::DeleteTable).await?;
+        let materialization_failure = snapshot
+            .get_decoded(table.task_failure(TaskKind::Materialize))
+            .await?;
+        let reconciliation_failure = snapshot
+            .get_decoded(table.task_failure(TaskKind::Reconcile))
+            .await?;
+        let wal_gc_failure = snapshot
+            .get_decoded(table.task_failure(TaskKind::GarbageCollectWal))
+            .await?;
+        let deletion_failure = snapshot
+            .get_decoded(table.task_failure(TaskKind::DeleteTable))
+            .await?;
 
         let (lifecycle, materialization, reconciliation, wal_gc_task, deletion) = match &state
             .lifecycle
@@ -391,18 +393,6 @@ impl From<PersistedTaskFailure> for TableTaskFailure {
             consecutive_failures: failure.consecutive_failures,
         }
     }
-}
-
-async fn read_task_failure(
-    snapshot: &DbSnapshot,
-    table: &TableKey<'_>,
-    kind: TaskKind,
-) -> Result<Option<PersistedTaskFailure>> {
-    snapshot
-        .get(table.task_failure(kind))
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()
 }
 
 fn task_health(status: &TableTaskStatus) -> TableHealth {

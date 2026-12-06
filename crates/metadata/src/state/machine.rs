@@ -15,7 +15,7 @@ use super::{
 use crate::{
     AcceptedIndexDelta, Error, PendingRebase, PreparedCommit, ReconciliationPlan, Result,
     TaskAssignment, TaskFailureCode, TaskToken,
-    encoding::{ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, decode, encode},
+    encoding::{KvRead, ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, put_encoded},
     files,
 };
 
@@ -35,21 +35,18 @@ pub(crate) async fn record_task_failure(
     failed_at: DateTime<Utc>,
 ) -> Result<u32> {
     let failure_key = table.task_failure(kind);
-    let previous: Option<PersistedTaskFailure> = tx
-        .get(&failure_key)
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?;
+    let previous: Option<PersistedTaskFailure> = tx.get_decoded(&failure_key).await?;
     let consecutive_failures =
         previous.map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
 
-    tx.put(
+    put_encoded(
+        tx,
         failure_key,
-        encode(&PersistedTaskFailure {
+        &PersistedTaskFailure {
             code,
             failed_at,
             consecutive_failures,
-        }),
+        },
     )?;
 
     Ok(consecutive_failures)
@@ -61,10 +58,12 @@ impl<'a> TableStateMachine<'a> {
         tx: &DbTransaction,
         table: TableKey<'a>,
     ) -> Result<Option<Self>> {
-        let Some(bytes) = tx.get(table.record(TableRecordType::TableState)).await? else {
+        let Some(state) = tx
+            .get_decoded::<TableState>(table.record(TableRecordType::TableState))
+            .await?
+        else {
             return Ok(None);
         };
-        let state: TableState = decode(&bytes)?;
         let snapshot = IndexSnapshot::capture(&state);
 
         Ok(Some(Self {
@@ -520,10 +519,7 @@ impl<'a> TableStateMachine<'a> {
                     unreachable!();
                 };
                 *reconciliation = ReconciliationState::Prepared { plan, task };
-                tx.put(
-                    self.table.record(TableRecordType::PreparedCommit),
-                    encode(commit),
-                )?;
+                put_encoded(tx, self.table.record(TableRecordType::PreparedCommit), commit)?;
                 self.dirty = true;
                 Ok(PrepareCommitOutcome::NewlyPrepared)
             }
@@ -615,10 +611,7 @@ impl<'a> TableStateMachine<'a> {
         tx.delete(self.table.task_failure(TaskKind::Reconcile))?;
 
         if let Some(pending) = pending {
-            tx.put(
-                self.table.record(TableRecordType::PendingRebase),
-                encode(pending),
-            )?;
+            put_encoded(tx, self.table.record(TableRecordType::PendingRebase), pending)?;
             *ingestion = IngestionState::Rebasing {
                 rebase_id: pending.id,
                 task: ScheduledTask::Waiting { eligible_at: now },
@@ -709,13 +702,14 @@ impl<'a> TableStateMachine<'a> {
                     )?;
                 }
                 if let Some(new_at) = after_lane.ready_at {
-                    tx.put(
+                    put_encoded(
+                        tx,
                         ReadyWorkKey {
                             target: &target,
                             at: new_at,
                         }
                         .encode(),
-                        encode(&target),
+                        &target,
                     )?;
                     scheduled[kind.tag() as usize] = Some(new_at);
                 }
@@ -730,10 +724,8 @@ impl<'a> TableStateMachine<'a> {
                 }
                 .encode();
                 if tx
-                    .get(&old_key)
+                    .get_decoded::<TaskAssignment>(&old_key)
                     .await?
-                    .map(|bytes| decode::<TaskAssignment>(&bytes))
-                    .transpose()?
                     .is_some_and(|worker| worker.token.attempt_id == old_attempt_id)
                 {
                     tx.delete(old_key)?;
@@ -744,16 +736,18 @@ impl<'a> TableStateMachine<'a> {
                 && (after_lane.worker != before_lane.worker
                     || after_lane.ready_at != before_lane.ready_at)
             {
-                tx.put(
+                put_encoded(
+                    tx,
                     WorkerAssignmentKey::for_token(&assignment.token).encode(),
-                    encode(assignment),
+                    assignment,
                 )?;
             }
         }
 
-        tx.put(
+        put_encoded(
+            tx,
             self.table.record(TableRecordType::TableState),
-            encode(&self.state),
+            &self.state,
         )?;
         Ok(scheduled)
     }
@@ -777,8 +771,7 @@ impl<'a> TableStateMachine<'a> {
         )?;
         tx.delete(WorkerAssignmentKey::for_token(token).encode())?;
 
-        let scan = self.table.records();
-        let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut scan = tx.kv_scan(self.table.records()).await?;
         while let Some(entry) = scan.next().await? {
             tx.delete(entry.key)?;
         }

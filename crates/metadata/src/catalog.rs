@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     Error, Metadata, Result,
-    encoding::{CatalogKey, CatalogValue, decode, encode},
+    encoding::{CatalogKey, CatalogValue, KvRead, put_encoded},
 };
 
 pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -64,19 +64,19 @@ pub struct RestCatalogUpdate {
     pub properties: HashMap<String, Option<String>>,
 }
 
-pub(crate) struct MetadataCatalogCache {
+pub struct CatalogSlotCache {
     ttl: TimeDelta,
     slots: Mutex<HashMap<CatalogId, Arc<CatalogSlot>>>,
 }
 
 #[derive(Default)]
-struct CatalogSlot {
-    refresh: tokio::sync::Mutex<()>,
+pub struct CatalogSlot {
+    pub refresh: tokio::sync::Mutex<()>,
     cached: RwLock<Option<CachedCatalog>>,
 }
 
 struct CachedCatalog {
-    secret_id: Ulid,
+    secret_id: Option<Ulid>,
     config: CatalogConfig,
     catalog: Option<(Arc<dyn Catalog>, DateTime<Utc>)>,
     expires_at: DateTime<Utc>,
@@ -242,7 +242,7 @@ impl Metadata {
         match self.load_catalog_entry(id).await {
             Ok(Some((secret_id, config))) => {
                 slot.store_config(
-                    secret_id,
+                    Some(secret_id),
                     config.clone(),
                     self.catalogs.expires_at(self.clock.now()),
                 );
@@ -286,7 +286,7 @@ impl Metadata {
         self.secret_store.put(&name, value).await?;
 
         let result: Result<()> = async {
-            tx.put(key, encode(&CatalogValue { secret_id }))?;
+            put_encoded(&tx, key, &CatalogValue { secret_id })?;
 
             if let Some(handle) = tx.commit().await? {
                 handle.await_durable().await?;
@@ -320,21 +320,18 @@ impl Metadata {
         let mut probed: Option<CatalogConfig> = None;
 
         loop {
-            let Some(value) = self.db.get(&key).await? else {
+            let Some(initial) = self.db.get_decoded::<CatalogValue>(&key).await? else {
                 self.catalogs.evict(id);
                 return Err(Error::CatalogNotFound(id.clone()));
             };
 
-            let initial: CatalogValue = decode(&value)?;
             let current = match self.read_catalog_secret(&initial).await {
                 Ok(config) => config,
                 Err(Error::SecretStore(se_secret_store::Error::NotFound(_)))
                     if self
                         .db
-                        .get(&key)
+                        .get_decoded::<CatalogValue>(&key)
                         .await?
-                        .map(|bytes| decode::<CatalogValue>(&bytes))
-                        .transpose()?
                         .is_none_or(|latest| latest.secret_id != initial.secret_id) =>
                 {
                     continue;
@@ -350,11 +347,10 @@ impl Metadata {
             }
 
             if updated == current {
-                let Some(latest) = self.db.get(&key).await? else {
+                let Some(latest) = self.db.get_decoded::<CatalogValue>(&key).await? else {
                     self.catalogs.evict(id);
                     return Err(Error::CatalogNotFound(id.clone()));
                 };
-                let latest: CatalogValue = decode(&latest)?;
 
                 if latest.secret_id != initial.secret_id {
                     continue;
@@ -365,12 +361,10 @@ impl Metadata {
 
             let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
 
-            let Some(value) = tx.get(&key).await? else {
+            let Some(old) = tx.get_decoded::<CatalogValue>(&key).await? else {
                 self.catalogs.evict(id);
                 return Err(Error::CatalogNotFound(id.clone()));
             };
-
-            let old: CatalogValue = decode(&value)?;
 
             if old.secret_id != initial.secret_id {
                 continue;
@@ -384,7 +378,7 @@ impl Metadata {
                 .await?;
 
             let result: Result<()> = async {
-                tx.put(key.clone(), encode(&CatalogValue { secret_id }))?;
+                put_encoded(&tx, &key, &CatalogValue { secret_id })?;
 
                 if let Some(handle) = tx.commit().await? {
                     handle.await_durable().await?;
@@ -423,12 +417,11 @@ impl Metadata {
         let key = CatalogKey { id }.encode();
         let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
 
-        let Some(value) = tx.get(&key).await? else {
+        let Some(CatalogValue { secret_id }) = tx.get_decoded(&key).await? else {
             self.catalogs.evict(id);
             return Ok(());
         };
 
-        let CatalogValue { secret_id } = decode(&value)?;
         let name = SecretName::new(secret_id.to_string())?;
 
         tx.delete(key)?;
@@ -462,7 +455,7 @@ impl Metadata {
             None => match self.load_catalog_entry(id).await {
                 Ok(Some((secret_id, config))) => {
                     let expires_at = self.catalogs.expires_at(self.clock.now());
-                    slot.store_config(secret_id, config.clone(), expires_at);
+                    slot.store_config(Some(secret_id), config.clone(), expires_at);
                     if let Some(catalog) = slot.get_client(self.clock.now()) {
                         return Ok(catalog);
                     }
@@ -482,7 +475,7 @@ impl Metadata {
         let catalog = config
             .to_catalog(id, Arc::new(ObjectStoreStorageFactory))
             .await?;
-        slot.store_client(secret_id, catalog.clone(), self.clock.now());
+        slot.store_client(Some(secret_id), catalog.clone(), self.clock.now());
 
         Ok(catalog)
     }
@@ -492,11 +485,14 @@ impl Metadata {
     }
 
     async fn load_catalog_entry(&self, id: &CatalogId) -> Result<Option<(Ulid, CatalogConfig)>> {
-        let Some(value) = self.db.get(CatalogKey { id }.encode()).await? else {
+        let Some(catalog) = self
+            .db
+            .get_decoded::<CatalogValue>(CatalogKey { id }.encode())
+            .await?
+        else {
             return Ok(None);
         };
 
-        let catalog: CatalogValue = decode(&value)?;
         let config = self.read_catalog_secret(&catalog).await?;
 
         Ok(Some((catalog.secret_id, config)))
@@ -510,19 +506,21 @@ impl Metadata {
     }
 }
 
-impl MetadataCatalogCache {
-    pub(crate) fn new(ttl: Duration) -> Self {
+impl CatalogSlotCache {
+    /// Creates an in-memory TTL catalog cache with per-catalog single-flight refresh slots.
+    pub fn new(ttl: Duration) -> Self {
         Self {
             ttl: TimeDelta::from_std(ttl).unwrap_or(TimeDelta::MAX),
             slots: Mutex::new(HashMap::new()),
         }
     }
 
-    fn expires_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+    /// Computes the cache expiration timestamp relative to `now`.
+    pub fn expires_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
         now + self.ttl
     }
 
-    fn get_config(&self, id: &CatalogId, now: DateTime<Utc>) -> Option<CatalogConfig> {
+    pub(crate) fn get_config(&self, id: &CatalogId, now: DateTime<Utc>) -> Option<CatalogConfig> {
         // PANIC: slots mutex only guards in-memory HashMap lookups.
         let slot = self
             .slots
@@ -533,7 +531,8 @@ impl MetadataCatalogCache {
         slot.get_config(now)
     }
 
-    fn get_client(&self, id: &CatalogId, now: DateTime<Utc>) -> Option<Arc<dyn Catalog>> {
+    /// Returns a fresh cached catalog client for `id`, if present and unexpired.
+    pub fn get_client(&self, id: &CatalogId, now: DateTime<Utc>) -> Option<Arc<dyn Catalog>> {
         // PANIC: slots mutex only guards in-memory HashMap lookups.
         let slot = self
             .slots
@@ -544,7 +543,8 @@ impl MetadataCatalogCache {
         slot.get_client(now)
     }
 
-    fn slot_for(&self, id: &CatalogId, now: DateTime<Utc>) -> Arc<CatalogSlot> {
+    /// Returns or creates the refresh slot for `id`, pruning expired entries when full.
+    pub fn slot_for(&self, id: &CatalogId, now: DateTime<Utc>) -> Arc<CatalogSlot> {
         // PANIC: slots mutex only guards in-memory HashMap operations.
         let mut slots = self.slots.lock().expect("catalog cache lock");
         if let Some(slot) = slots.get(id) {
@@ -559,7 +559,7 @@ impl MetadataCatalogCache {
             .clone()
     }
 
-    fn put_committed(
+    pub(crate) fn put_committed(
         &self,
         id: &CatalogId,
         secret_id: Ulid,
@@ -567,10 +567,11 @@ impl MetadataCatalogCache {
         now: DateTime<Utc>,
     ) {
         let slot = self.slot_for(id, now);
-        slot.store_config(secret_id, config, self.expires_at(now));
+        slot.store_config(Some(secret_id), config, self.expires_at(now));
     }
 
-    fn evict(&self, id: &CatalogId) {
+    /// Removes `id` from the cache and clears its slot.
+    pub fn evict(&self, id: &CatalogId) {
         // PANIC: slots mutex only guards in-memory HashMap removals.
         let removed = self.slots.lock().expect("catalog cache lock").remove(id);
         if let Some(slot) = removed {
@@ -578,7 +579,7 @@ impl MetadataCatalogCache {
         }
     }
 
-    fn evict_client(&self, id: &CatalogId, failed: &Arc<dyn Catalog>) {
+    pub(crate) fn evict_client(&self, id: &CatalogId, failed: &Arc<dyn Catalog>) {
         // PANIC: slots mutex only guards in-memory HashMap lookups.
         let slot = self
             .slots
@@ -593,6 +594,68 @@ impl MetadataCatalogCache {
 }
 
 impl CatalogSlot {
+    /// Returns the cached catalog configuration regardless of TTL expiry.
+    pub fn current_config(&self) -> Option<CatalogConfig> {
+        // PANIC: cached RwLock only guards in-memory field clones.
+        self.cached
+            .read()
+            .expect("catalog slot lock")
+            .as_ref()
+            .map(|entry| entry.config.clone())
+    }
+
+    /// Returns a fresh cached catalog client if both config TTL and client age are unexpired.
+    pub fn get_client(&self, now: DateTime<Utc>) -> Option<Arc<dyn Catalog>> {
+        // PANIC: cached RwLock only guards in-memory field clones.
+        let guard = self.cached.read().expect("catalog slot lock");
+        let entry = guard.as_ref()?;
+        if now >= entry.expires_at {
+            return None;
+        }
+        let (catalog, client_expires_at) = entry.catalog.as_ref()?;
+        (now < *client_expires_at).then(|| catalog.clone())
+    }
+
+    /// Reuses the cached client and extends its config TTL if `config` matches and the client has not expired.
+    pub fn reuse_client_if_matching(
+        &self,
+        config: &CatalogConfig,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Option<Arc<dyn Catalog>> {
+        // PANIC: cached RwLock only guards in-memory field updates.
+        let mut guard = self.cached.write().expect("catalog slot lock");
+        let entry = guard.as_mut()?;
+        if &entry.config != config {
+            return None;
+        }
+        let (catalog, client_expires_at) = entry.catalog.as_ref()?;
+        if now < *client_expires_at {
+            let catalog = catalog.clone();
+            entry.expires_at = expires_at;
+            Some(catalog)
+        } else {
+            None
+        }
+    }
+
+    /// Stores a newly built catalog client and its configuration with fresh TTLs.
+    pub fn store_client_entry(
+        &self,
+        config: CatalogConfig,
+        catalog: Arc<dyn Catalog>,
+        now: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) {
+        // PANIC: cached RwLock only guards in-memory field updates.
+        *self.cached.write().expect("catalog slot lock") = Some(CachedCatalog {
+            secret_id: None,
+            config,
+            catalog: Some((catalog, now + MAX_CATALOG_CLIENT_AGE)),
+            expires_at,
+        });
+    }
+
     fn get_config(&self, now: DateTime<Utc>) -> Option<CatalogConfig> {
         // PANIC: cached RwLock only guards in-memory field clones.
         let guard = self.cached.read().expect("catalog slot lock");
@@ -604,21 +667,15 @@ impl CatalogSlot {
         // PANIC: cached RwLock only guards in-memory field clones.
         let guard = self.cached.read().expect("catalog slot lock");
         let entry = guard.as_ref()?;
-        (now < entry.expires_at).then(|| (entry.secret_id, entry.config.clone()))
+        (now < entry.expires_at).then(|| Some((entry.secret_id?, entry.config.clone())))?
     }
 
-    fn get_client(&self, now: DateTime<Utc>) -> Option<Arc<dyn Catalog>> {
-        // PANIC: cached RwLock only guards in-memory field clones.
-        let guard = self.cached.read().expect("catalog slot lock");
-        let entry = guard.as_ref()?;
-        if now >= entry.expires_at {
-            return None;
-        }
-        let (catalog, client_expires_at) = entry.catalog.as_ref()?;
-        (now < *client_expires_at).then(|| catalog.clone())
-    }
-
-    fn store_config(&self, secret_id: Ulid, config: CatalogConfig, expires_at: DateTime<Utc>) {
+    fn store_config(
+        &self,
+        secret_id: Option<Ulid>,
+        config: CatalogConfig,
+        expires_at: DateTime<Utc>,
+    ) {
         // PANIC: cached RwLock only guards in-memory field updates.
         let mut guard = self.cached.write().expect("catalog slot lock");
         let catalog = guard
@@ -634,7 +691,7 @@ impl CatalogSlot {
         });
     }
 
-    fn store_client(&self, secret_id: Ulid, catalog: Arc<dyn Catalog>, now: DateTime<Utc>) {
+    fn store_client(&self, secret_id: Option<Ulid>, catalog: Arc<dyn Catalog>, now: DateTime<Utc>) {
         // PANIC: cached RwLock only guards in-memory field updates.
         let mut guard = self.cached.write().expect("catalog slot lock");
         if let Some(entry) = guard.as_mut()
@@ -668,7 +725,13 @@ impl CatalogSlot {
             .read()
             .expect("catalog slot lock")
             .as_ref()
-            .is_none_or(|entry| now >= entry.expires_at)
+            .is_none_or(|entry| {
+                now >= entry.expires_at
+                    || entry
+                        .catalog
+                        .as_ref()
+                        .is_some_and(|(_, client_expires_at)| now >= *client_expires_at)
+            })
     }
 }
 

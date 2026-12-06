@@ -9,7 +9,9 @@ use slatedb::DbTransaction;
 
 use crate::{
     Error, Result,
-    encoding::{DataFileRevisionValue, DeletionVectorRevisionValue, TableKey, decode, encode},
+    encoding::{
+        DataFileRevisionValue, DeletionVectorRevisionValue, KvRead, TableKey, encode, put_encoded,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,17 +150,15 @@ pub(crate) async fn apply_materialization(
             added_revision: revision,
             removed_revision: None,
         };
-        tx.put(key, encode(&file))?;
+        put_encoded(tx, key, &file)?;
         put_data_file_revision(tx, table, revision, &metadata.path)?;
     }
 
     for replacement in deletion_vectors {
         let target = &replacement.current.target_file;
-        let file: VersionedDataFile = decode(
-            &tx.get(table.data_file(target))
-                .await?
-                .ok_or(Error::InvalidTaskResult)?,
-        )?;
+        let file: VersionedDataFile = tx
+            .get_required(table.data_file(target), Error::InvalidTaskResult)
+            .await?;
         if file.removed_revision.is_some()
             || replacement.current.cardinality > file.metadata.num_rows
         {
@@ -166,11 +166,7 @@ pub(crate) async fn apply_materialization(
         }
 
         let current_key = table.current_deletion_vector(target);
-        let previous: Option<VersionedDeletionVector> = tx
-            .get(&current_key)
-            .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?;
+        let previous: Option<VersionedDeletionVector> = tx.get_decoded(&current_key).await?;
         if previous.as_ref().map(|vector| &vector.metadata) != replacement.previous.as_ref() {
             return Err(Error::InvalidTaskResult);
         }
@@ -179,9 +175,10 @@ pub(crate) async fn apply_materialization(
                 return Err(Error::InvalidTaskResult);
             }
             previous.removed_revision = Some(revision);
-            tx.put(
+            put_encoded(
+                tx,
                 table.deletion_vector(target, previous.added_revision),
-                encode(&previous),
+                &previous,
             )?;
             put_deletion_vector_revision(tx, table, revision, target, previous.added_revision)?;
         }
@@ -202,13 +199,12 @@ pub(crate) async fn apply_baseline_data_files(
 ) -> Result<()> {
     for path in removed_data_files {
         let key = table.data_file(path);
-        if let Some(bytes) = tx.get(&key).await? {
-            let mut file: VersionedDataFile = decode(&bytes)?;
-            if file.removed_revision.is_none() {
-                file.removed_revision = Some(base_revision);
-                tx.put(key, encode(&file))?;
-                put_data_file_revision(tx, table, base_revision, path)?;
-            }
+        if let Some(mut file) = tx.get_decoded::<VersionedDataFile>(&key).await?
+            && file.removed_revision.is_none()
+        {
+            file.removed_revision = Some(base_revision);
+            put_encoded(tx, key, &file)?;
+            put_data_file_revision(tx, table, base_revision, path)?;
         }
     }
 
@@ -221,7 +217,7 @@ pub(crate) async fn apply_baseline_data_files(
                 added_revision: base_revision,
                 removed_revision: None,
             };
-            tx.put(key, encode(&file))?;
+            put_encoded(tx, key, &file)?;
         }
     }
 
@@ -286,19 +282,20 @@ pub(crate) async fn read_reconciliation_changes(
         Bound::Excluded(base_revision),
         Bound::Included(target_revision),
     )) {
-        let mut entries = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = entries.next().await? {
-            let indexed: DataFileRevisionValue = decode(&entry.value)?;
+        let mut entries = tx.scan_decoded::<DataFileRevisionValue>(scan).await?;
+        while let Some((_, indexed)) = entries.next().await? {
             file_paths.insert(indexed.path);
         }
     }
 
     let mut files = Vec::with_capacity(file_paths.len());
     for path in file_paths {
-        let Some(bytes) = tx.get(table.data_file(&path)).await? else {
+        let Some(file) = tx
+            .get_decoded::<VersionedDataFile>(table.data_file(&path))
+            .await?
+        else {
             continue;
         };
-        let file: VersionedDataFile = decode(&bytes)?;
         if file.added_revision > target_revision {
             continue;
         }
@@ -322,9 +319,8 @@ pub(crate) async fn read_reconciliation_changes(
         Bound::Excluded(base_revision),
         Bound::Included(target_revision),
     )) {
-        let mut entries = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = entries.next().await? {
-            let indexed: DeletionVectorRevisionValue = decode(&entry.value)?;
+        let mut entries = tx.scan_decoded::<DeletionVectorRevisionValue>(scan).await?;
+        while let Some((_, indexed)) = entries.next().await? {
             vector_keys.insert((indexed.target_file, indexed.added_revision));
         }
     }
@@ -332,13 +328,12 @@ pub(crate) async fn read_reconciliation_changes(
     let mut added_vectors = Vec::new();
     let mut removed_vectors = Vec::new();
     for (target, added_revision) in vector_keys {
-        let Some(bytes) = tx
-            .get(table.deletion_vector(&target, added_revision))
+        let Some(vector) = tx
+            .get_decoded::<VersionedDeletionVector>(table.deletion_vector(&target, added_revision))
             .await?
         else {
             continue;
         };
-        let vector: VersionedDeletionVector = decode(&bytes)?;
         if vector.added_revision > target_revision {
             continue;
         }
@@ -372,47 +367,41 @@ pub(crate) async fn prune_reconciled_history(
 ) -> Result<()> {
     let mut touched_files = HashSet::new();
     if let Some(scan) = table.data_file_revisions(..=reconciled_revision) {
-        let mut entries = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = entries.next().await? {
-            let indexed: DataFileRevisionValue = decode(&entry.value)?;
+        let mut entries = tx.scan_decoded::<DataFileRevisionValue>(scan).await?;
+        while let Some((key, indexed)) = entries.next().await? {
             touched_files.insert(indexed.path);
-            tx.delete(entry.key)?;
+            tx.delete(key)?;
         }
     }
 
     for path in touched_files {
         let key = table.data_file(&path);
-        if let Some(bytes) = tx.get(&key).await? {
-            let file: VersionedDataFile = decode(&bytes)?;
-            if file
+        if let Some(file) = tx.get_decoded::<VersionedDataFile>(&key).await?
+            && file
                 .removed_revision
                 .is_some_and(|revision| revision <= reconciled_revision)
-            {
-                tx.delete(key)?;
-            }
+        {
+            tx.delete(key)?;
         }
     }
 
     let mut touched_vectors = HashSet::new();
     if let Some(scan) = table.deletion_vector_revisions(..=reconciled_revision) {
-        let mut entries = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = entries.next().await? {
-            let indexed: DeletionVectorRevisionValue = decode(&entry.value)?;
+        let mut entries = tx.scan_decoded::<DeletionVectorRevisionValue>(scan).await?;
+        while let Some((key, indexed)) = entries.next().await? {
             touched_vectors.insert((indexed.target_file, indexed.added_revision));
-            tx.delete(entry.key)?;
+            tx.delete(key)?;
         }
     }
 
     for (target, added_revision) in touched_vectors {
         let key = table.deletion_vector(&target, added_revision);
-        if let Some(bytes) = tx.get(&key).await? {
-            let vector: VersionedDeletionVector = decode(&bytes)?;
-            if vector
+        if let Some(vector) = tx.get_decoded::<VersionedDeletionVector>(&key).await?
+            && vector
                 .removed_revision
                 .is_some_and(|revision| revision <= reconciled_revision)
-            {
-                tx.delete(key)?;
-            }
+        {
+            tx.delete(key)?;
         }
     }
 
@@ -427,21 +416,20 @@ async fn retire_removed_data_files(
 ) -> Result<()> {
     for path in removed_data_files {
         let key = table.data_file(path);
-        if let Some(bytes) = tx.get(&key).await? {
-            let mut file: VersionedDataFile = decode(&bytes)?;
+        if let Some(mut file) = tx.get_decoded::<VersionedDataFile>(&key).await? {
             file.removed_revision = Some(base_rev);
-            tx.put(key, encode(&file))?;
+            put_encoded(tx, key, &file)?;
             put_data_file_revision(tx, table, base_rev, path)?;
         }
 
         tx.delete(table.current_deletion_vector(path))?;
 
-        let scan = table.deletion_vectors_for_target(path);
-        let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-        while let Some(entry) = scan.next().await? {
-            let existing: VersionedDeletionVector = decode(&entry.value)?;
+        let mut scan = tx
+            .scan_decoded::<VersionedDeletionVector>(table.deletion_vectors_for_target(path))
+            .await?;
+        while let Some((key, existing)) = scan.next().await? {
             delete_deletion_vector_revisions(tx, table, path, &existing)?;
-            tx.delete(entry.key)?;
+            tx.delete(key)?;
         }
     }
 
@@ -463,7 +451,7 @@ fn register_added_data_files<'a>(
             added_revision: base_rev,
             removed_revision: None,
         };
-        tx.put(table.data_file(&added.metadata.path), encode(&file))?;
+        put_encoded(tx, table.data_file(&added.metadata.path), &file)?;
         added_map.insert(added.metadata.path.as_str(), &added.metadata);
     }
 
@@ -480,11 +468,9 @@ async fn reconcile_external_delete_files(
     new_dvs: &HashMap<&str, &DeletionVectorReplacement>,
 ) -> Result<()> {
     for (&target, &dv_ext) in external_added_dvs {
-        let file: VersionedDataFile = decode(
-            &tx.get(table.data_file(target))
-                .await?
-                .ok_or(Error::InvalidTaskResult)?,
-        )?;
+        let file: VersionedDataFile = tx
+            .get_required(table.data_file(target), Error::InvalidTaskResult)
+            .await?;
         if file.removed_revision.is_some() || dv_ext.cardinality > file.metadata.num_rows {
             return Err(Error::InvalidTaskResult);
         }
@@ -525,18 +511,18 @@ async fn supersede_untouched_file_vectors(
     dv_revision: u64,
 ) -> Result<bool> {
     let mut had_unreconciled_live_dv = false;
-    let scan = table.deletion_vectors_for_target(target);
-    let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
 
-    while let Some(entry) = scan.next().await? {
-        let mut existing: VersionedDeletionVector = decode(&entry.value)?;
+    let mut scan = tx
+        .scan_decoded::<VersionedDeletionVector>(table.deletion_vectors_for_target(target))
+        .await?;
+    while let Some((key, mut existing)) = scan.next().await? {
         if existing.added_revision <= base_rev {
             delete_deletion_vector_revisions(tx, table, target, &existing)?;
-            tx.delete(entry.key)?;
+            tx.delete(key)?;
         } else if existing.removed_revision.is_none() {
             had_unreconciled_live_dv = true;
             existing.removed_revision = Some(dv_revision);
-            tx.put(entry.key, encode(&existing))?;
+            put_encoded(tx, key, &existing)?;
             put_deletion_vector_revision(tx, table, dv_revision, target, existing.added_revision)?;
         }
     }
@@ -615,12 +601,11 @@ fn put_data_file_revision(
     revision: u64,
     path: &str,
 ) -> Result<()> {
-    tx.put(
+    put_encoded(
+        tx,
         table.data_file_revision(revision, path),
-        encode(&DataFileRevisionValue { path: path.into() }),
-    )?;
-
-    Ok(())
+        &DataFileRevisionValue { path: path.into() },
+    )
 }
 
 fn put_deletion_vector_revision(
@@ -630,15 +615,14 @@ fn put_deletion_vector_revision(
     target_file: &str,
     added_revision: u64,
 ) -> Result<()> {
-    tx.put(
+    put_encoded(
+        tx,
         table.deletion_vector_revision(revision, target_file, added_revision),
-        encode(&DeletionVectorRevisionValue {
+        &DeletionVectorRevisionValue {
             target_file: target_file.into(),
             added_revision,
-        }),
-    )?;
-
-    Ok(())
+        },
+    )
 }
 
 fn delete_deletion_vector_revisions(
