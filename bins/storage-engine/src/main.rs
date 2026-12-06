@@ -6,7 +6,13 @@ use se::{
     handle_shutdown_signal,
 };
 use se_common::{clock::DefaultSystemClock, rand::SeRand};
+#[cfg(not(target_env = "msvc"))]
+use tikv_jemallocator::Jemalloc;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
 
 #[derive(Parser)]
 #[command(name = "se")]

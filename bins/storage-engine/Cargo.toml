@@ -42,6 +42,9 @@ se-secret-store.workspace = true
 se-wal.workspace = true
 se-worker.workspace = true
 
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator.workspace = true
+
 [dev-dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
