@@ -42,6 +42,7 @@ jobs:
     name: "Test (unit)"
     needs: [build-linux-x86_64-test-archive]
     runs-on: namespace-profile-small
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -52,6 +53,7 @@ jobs:
           name: se-test-archive
           path: ${{ runner.temp }}/test-archive
       - name: Run unit tests from archive
+        timeout-minutes: 10
         run: |
           nix develop --command cargo nextest run \
             --archive-file "$RUNNER_TEMP/test-archive/archive.tar.zst" \
@@ -65,6 +67,7 @@ jobs:
       github.event_name != 'pull_request' ||
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: namespace-profile-small
+    timeout-minutes: 15
     environment: integration
     permissions:
       contents: read
@@ -97,6 +100,7 @@ jobs:
           echo "SE_CI_NAMESPACE=$namespace" >> "$GITHUB_ENV"
           echo "Integration test namespace: $namespace"
       - name: Run integration tests from archive
+        timeout-minutes: 10
         run: |
           nix develop --command cargo nextest run \
             --archive-file "$RUNNER_TEMP/test-archive/archive.tar.zst" \
