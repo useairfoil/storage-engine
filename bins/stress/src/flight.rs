@@ -18,7 +18,6 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 use tracing::{debug, instrument};
 
 const INGEST_COMMAND: &[u8] = b"se.ingestion.v1.Ingest";
-const PUBLISH_QUEUE_SIZE: usize = 32;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -89,13 +88,13 @@ impl IngestorClient {
         })
     }
 
-    pub fn start(self) -> (JoinHandle<Result<(), Error>>, Publisher) {
-        let (sender, receiver) = mpsc::channel(PUBLISH_QUEUE_SIZE);
-        let task = tokio::spawn(self.run(receiver));
+    pub fn start(self, concurrency: usize) -> (JoinHandle<Result<(), Error>>, Publisher) {
+        let (sender, receiver) = mpsc::channel(concurrency);
+        let task = tokio::spawn(self.run(receiver, concurrency));
         (task, Publisher { sender })
     }
 
-    async fn run(self, commands: mpsc::Receiver<Command>) -> Result<(), Error> {
+    async fn run(self, commands: mpsc::Receiver<Command>, concurrency: usize) -> Result<(), Error> {
         let mut schema_message: FlightData =
             SchemaAsIpc::new(&self.schema, &Default::default()).into();
         let mut descriptor = vec![0x0a, INGEST_COMMAND.len() as u8];
@@ -103,7 +102,7 @@ impl IngestorClient {
         schema_message.flight_descriptor = Some(FlightDescriptor::new_cmd(descriptor));
         schema_message.app_metadata = self.schema_metadata.into();
 
-        let (outgoing, incoming) = mpsc::channel(PUBLISH_QUEUE_SIZE);
+        let (outgoing, incoming) = mpsc::channel(concurrency);
         outgoing
             .send(schema_message)
             .await

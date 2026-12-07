@@ -1,4 +1,9 @@
-use std::{num::NonZeroU64, ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    ops::RangeInclusive,
+    sync::Arc,
+    time::Duration,
+};
 
 use bytesize::ByteSize;
 use clap::{Args, builder::TypedValueParser};
@@ -76,6 +81,9 @@ pub struct StartArgs {
     /// Stop after producing this many batch bytes, e.g. 128MiB (rounded up to a whole batch).
     #[arg(long, default_value = "128MiB")]
     total_size: ByteSize,
+    /// Maximum number of concurrent in-flight batch publications.
+    #[arg(long, default_value = "128")]
+    concurrency: NonZeroUsize,
 }
 
 impl StartArgs {
@@ -135,7 +143,8 @@ impl StartArgs {
         )
         .await?;
 
-        let (task, publisher) = client.start();
+        let concurrency = self.concurrency.get();
+        let (task, publisher) = client.start(concurrency);
         info!(table.ident = %table.identifier(), "pushing batches; press Ctrl+C to stop");
 
         let shutdown = tokio::signal::ctrl_c();
@@ -177,7 +186,7 @@ impl StartArgs {
                     if !delay.is_zero() {
                         clock.sleep(delay).await;
                     }
-                }, if publications.len() < 32 => {
+                }, if publications.len() < concurrency => {
                     let batch = generator.next_batch();
                     let rows = batch.num_rows();
                     let batch_size_bytes = batch.get_array_memory_size();
