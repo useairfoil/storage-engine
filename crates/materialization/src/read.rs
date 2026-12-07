@@ -176,6 +176,7 @@ impl StreamState {
             }
 
             if let Some(batch) = self.pending_batches.pop_front() {
+                self.heartbeat.beat(&self.ct).await?;
                 return Ok(Some(batch));
             }
 
@@ -231,10 +232,7 @@ impl StreamState {
                     }
 
                     self.next += 1;
-                    self.ct
-                        .run_until_cancelled(self.heartbeat.beat())
-                        .await
-                        .ok_or(Error::Cancelled)??;
+                    self.heartbeat.beat(&self.ct).await?;
                     continue;
                 }
                 self.fetched = None;
@@ -254,6 +252,7 @@ impl StreamState {
                 .run_until_cancelled(self.consumer.next_descriptors(limit))
                 .await
                 .ok_or(Error::Cancelled)??;
+            self.heartbeat.beat(&self.ct).await?;
             self.descriptor_count += descriptors.len() as u64;
 
             if descriptors.is_empty() {

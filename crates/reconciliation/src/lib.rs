@@ -39,7 +39,7 @@ pub enum Error {
     Iceberg(#[from] ::iceberg::Error),
 
     #[error("task heartbeat failed: {0}")]
-    Heartbeat(#[from] se_metadata_client::Error),
+    Heartbeat(se_metadata_client::Error),
 
     #[error("reconciliation conflicts with Iceberg table state: {0}")]
     Conflict(&'static str),
@@ -97,9 +97,7 @@ pub async fn prepare_reconciliation(
             }
             data_files.push(convert_data_file(metadata, file)?);
         }
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(&ct).await?;
     }
 
     let properties = HashMap::from([
@@ -146,9 +144,7 @@ pub async fn prepare_reconciliation(
                     }
                     vectors[index].push(convert_deletion_vector(metadata, vector)?);
                 }
-                ct.run_until_cancelled(heartbeat.beat())
-                    .await
-                    .ok_or(Error::Cancelled)??;
+                heartbeat.beat(&ct).await?;
             }
         }
         let [added, removed] = vectors;
@@ -164,9 +160,7 @@ pub async fn prepare_reconciliation(
         )
         .await?
     };
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     Ok(PreparedCommit {
         updates: commit.updates,
@@ -197,9 +191,7 @@ pub async fn resolve_external_snapshots(
     )
     .await?;
 
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     match outcome {
         ExternalSnapshotOutcome::AlreadyPublished { .. } => {
@@ -273,6 +265,15 @@ pub fn build_rebase_request(table: &Table, rewrite: ExternalRewrite) -> Result<R
         removed_delete_files,
         added_delete_files,
     })
+}
+
+impl From<se_metadata_client::Error> for Error {
+    fn from(error: se_metadata_client::Error) -> Self {
+        match error {
+            se_metadata_client::Error::Cancelled => Self::Cancelled,
+            error => Self::Heartbeat(error),
+        }
+    }
 }
 
 impl From<se_iceberg::snapshot::Error> for Error {

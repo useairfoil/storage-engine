@@ -56,8 +56,13 @@ pub async fn run(
         heartbeat.clone(),
         ct.clone(),
     )?;
-    let (mut stream, error_slot) =
-        plan_append_stream(wal_stream, schema, table.metadata().default_sort_order())?;
+    let (mut stream, error_slot) = plan_append_stream(
+        wal_stream,
+        schema,
+        table.metadata().default_sort_order(),
+        heartbeat.clone(),
+        ct.clone(),
+    )?;
 
     let mut writer = ct
         .run_until_cancelled(DataFileStreamWriter::new(table, schema, &rng))
@@ -73,18 +78,14 @@ pub async fn run(
             ct.run_until_cancelled(writer.write(batch))
                 .await
                 .ok_or(Error::Cancelled)??;
-            ct.run_until_cancelled(heartbeat.beat())
-                .await
-                .ok_or(Error::Cancelled)??;
+            heartbeat.beat(&ct).await?;
         }
     }
     let data_files = ct
         .run_until_cancelled(writer.close())
         .await
         .ok_or(Error::Cancelled)??;
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     Ok(MaterializationResult {
         range,

@@ -38,6 +38,8 @@ use iceberg::{
     spec::{NullOrder, Schema, SortDirection, SortOrder},
     transform::{BoxedTransformFunction, create_transform_function},
 };
+use se_metadata_client::Heartbeat;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     Error, Result,
@@ -59,6 +61,9 @@ struct OneShotPartitionStream {
 struct DeduplicateExec {
     input: Arc<dyn ExecutionPlan>,
     pk_col_idx: usize,
+    heartbeat: Heartbeat,
+    error_slot: ErrorSlot,
+    ct: CancellationToken,
     properties: Arc<PlanProperties>,
 }
 
@@ -86,6 +91,8 @@ pub(crate) fn plan_append_stream(
     wal_stream: WalBatchStream,
     table_schema: &Schema,
     sort_order: &SortOrder,
+    heartbeat: Heartbeat,
+    ct: CancellationToken,
 ) -> Result<(SendableRecordBatchStream, ErrorSlot)> {
     let WalBatchStream {
         arrow_schema,
@@ -94,7 +101,7 @@ pub(crate) fn plan_append_stream(
     } = wal_stream;
 
     if sort_order.is_unsorted() {
-        let coalesced = coalesce_stream(arrow_schema, stream);
+        let coalesced = coalesce_stream(arrow_schema, stream, heartbeat, error_slot.clone(), ct);
         return Ok((coalesced, error_slot));
     }
 
@@ -162,7 +169,13 @@ pub(crate) fn plan_append_stream(
     let task_ctx = build_task_context(1)?;
     let sorted_stream = projected.execute(0, task_ctx)?;
     Ok((
-        coalesce_stream(projected.schema(), sorted_stream),
+        coalesce_stream(
+            projected.schema(),
+            sorted_stream,
+            heartbeat,
+            error_slot.clone(),
+            ct,
+        ),
         error_slot,
     ))
 }
@@ -173,6 +186,8 @@ pub(crate) fn plan_upsert_stream(
     table_schema: &Schema,
     ids: &[i32],
     sort_order: &SortOrder,
+    heartbeat: Heartbeat,
+    ct: CancellationToken,
 ) -> Result<(SendableRecordBatchStream, ErrorSlot)> {
     let WalBatchStream {
         arrow_schema,
@@ -251,7 +266,13 @@ pub(crate) fn plan_upsert_stream(
     };
 
     let dedup_sort = Arc::new(SortExec::new(dedup_ordering, source));
-    let dedup_exec: Arc<dyn ExecutionPlan> = Arc::new(DeduplicateExec::new(dedup_sort, pk_col_idx));
+    let dedup_exec: Arc<dyn ExecutionPlan> = Arc::new(DeduplicateExec::new(
+        dedup_sort,
+        pk_col_idx,
+        heartbeat.clone(),
+        error_slot.clone(),
+        ct.clone(),
+    ));
 
     if sort_order.is_unsorted() {
         let out_schema = output_schema.clone();
@@ -265,7 +286,10 @@ pub(crate) fn plan_upsert_stream(
         ));
         let task_ctx = build_task_context(1)?;
         let stream = projected.execute(0, task_ctx)?;
-        return Ok((coalesce_stream(output_schema, stream), error_slot));
+        return Ok((
+            coalesce_stream(output_schema, stream, heartbeat, error_slot.clone(), ct),
+            error_slot,
+        ));
     }
 
     let sort_encoder = Arc::new(IcebergSortKeyEncoder::new(table_schema, sort_order)?);
@@ -311,7 +335,10 @@ pub(crate) fn plan_upsert_stream(
 
     let task_ctx = build_task_context(2)?;
     let stream = projected.execute(0, task_ctx)?;
-    Ok((coalesce_stream(output_schema, stream), error_slot))
+    Ok((
+        coalesce_stream(output_schema, stream, heartbeat, error_slot.clone(), ct),
+        error_slot,
+    ))
 }
 
 /// Converts projected identifier columns into canonical memcmp-ordered primary-key byte vectors.
@@ -364,7 +391,13 @@ impl PartitionStream for OneShotPartitionStream {
 }
 
 impl DeduplicateExec {
-    fn new(input: Arc<dyn ExecutionPlan>, pk_col_idx: usize) -> Self {
+    fn new(
+        input: Arc<dyn ExecutionPlan>,
+        pk_col_idx: usize,
+        heartbeat: Heartbeat,
+        error_slot: ErrorSlot,
+        ct: CancellationToken,
+    ) -> Self {
         let schema = input.schema();
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema),
@@ -375,6 +408,9 @@ impl DeduplicateExec {
         Self {
             input,
             pk_col_idx,
+            heartbeat,
+            error_slot,
+            ct,
             properties,
         }
     }
@@ -415,7 +451,13 @@ impl ExecutionPlan for DeduplicateExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self::new(children[0].clone(), self.pk_col_idx)))
+        Ok(Arc::new(Self::new(
+            children[0].clone(),
+            self.pk_col_idx,
+            self.heartbeat.clone(),
+            self.error_slot.clone(),
+            self.ct.clone(),
+        )))
     }
 
     fn execute(
@@ -426,53 +468,66 @@ impl ExecutionPlan for DeduplicateExec {
         let schema = self.schema();
         let input = self.input.execute(partition, context)?;
         let pk_col_idx = self.pk_col_idx;
+        let heartbeat = self.heartbeat.clone();
+        let error_slot = self.error_slot.clone();
+        let ct = self.ct.clone();
 
         let dedup = stream::try_unfold(
             (input, Option::<Vec<u8>>::None),
-            move |(mut stream, mut last_key)| async move {
-                loop {
-                    let Some(batch) = stream.next().await else {
-                        return Ok(None);
-                    };
-                    let batch = batch?;
-                    if batch.num_rows() == 0 {
-                        continue;
-                    }
-
-                    let pk_col = batch
-                        .column(pk_col_idx)
-                        .as_any()
-                        .downcast_ref::<BinaryArray>()
-                        .ok_or_else(|| {
-                            DataFusionError::Internal("expected BinaryArray primary key".into())
-                        })?;
-
-                    let mut mask = BooleanBufferBuilder::new(batch.num_rows());
-                    let mut kept = 0_usize;
-                    for row in 0..batch.num_rows() {
-                        let key = pk_col.value(row);
-                        if last_key.as_deref() != Some(key) {
-                            match &mut last_key {
-                                Some(buf) => {
-                                    buf.clear();
-                                    buf.extend_from_slice(key);
-                                }
-                                None => last_key = Some(key.to_vec()),
-                            }
-                            mask.append(true);
-                            kept += 1;
-                        } else {
-                            mask.append(false);
+            move |(mut stream, mut last_key)| {
+                let heartbeat = heartbeat.clone();
+                let error_slot = error_slot.clone();
+                let ct = ct.clone();
+                async move {
+                    loop {
+                        let Some(batch) = ct
+                            .run_until_cancelled(stream.next())
+                            .await
+                            .ok_or_else(|| error_slot.record(Error::Cancelled))?
+                        else {
+                            return Ok(None);
+                        };
+                        let batch = batch?;
+                        beat_stream(&heartbeat, &error_slot, &ct).await?;
+                        if batch.num_rows() == 0 {
+                            continue;
                         }
-                    }
 
-                    if kept == batch.num_rows() {
-                        return Ok(Some((batch, (stream, last_key))));
-                    }
-                    if kept > 0 {
-                        let filter = BooleanArray::new(mask.finish(), None);
-                        let filtered = filter_record_batch(&batch, &filter)?;
-                        return Ok(Some((filtered, (stream, last_key))));
+                        let pk_col = batch
+                            .column(pk_col_idx)
+                            .as_any()
+                            .downcast_ref::<BinaryArray>()
+                            .ok_or_else(|| {
+                                DataFusionError::Internal("expected BinaryArray primary key".into())
+                            })?;
+
+                        let mut mask = BooleanBufferBuilder::new(batch.num_rows());
+                        let mut kept = 0_usize;
+                        for row in 0..batch.num_rows() {
+                            let key = pk_col.value(row);
+                            if last_key.as_deref() != Some(key) {
+                                match &mut last_key {
+                                    Some(buf) => {
+                                        buf.clear();
+                                        buf.extend_from_slice(key);
+                                    }
+                                    None => last_key = Some(key.to_vec()),
+                                }
+                                mask.append(true);
+                                kept += 1;
+                            } else {
+                                mask.append(false);
+                            }
+                        }
+
+                        if kept == batch.num_rows() {
+                            return Ok(Some((batch, (stream, last_key))));
+                        }
+                        if kept > 0 {
+                            let filter = BooleanArray::new(mask.finish(), None);
+                            let filtered = filter_record_batch(&batch, &filter)?;
+                            return Ok(Some((filtered, (stream, last_key))));
+                        }
                     }
                 }
             },
@@ -731,6 +786,9 @@ fn build_task_context(num_sorts: usize) -> Result<Arc<TaskContext>> {
 fn coalesce_stream(
     schema: SchemaRef,
     input: SendableRecordBatchStream,
+    heartbeat: Heartbeat,
+    error_slot: ErrorSlot,
+    ct: CancellationToken,
 ) -> SendableRecordBatchStream {
     let coalescer = BatchCoalescer::new(schema.clone(), WRITE_BATCH_ROWS);
     let out = stream::try_unfold(
@@ -741,41 +799,52 @@ fn coalesce_stream(
             0_usize,
             false,
         ),
-        |(mut stream, mut coalescer, mut ready_queue, mut buffered_bytes, mut finished)| async move {
-            loop {
-                if let Some(batch) = ready_queue.pop_front() {
-                    return Ok(Some((
-                        batch,
-                        (stream, coalescer, ready_queue, buffered_bytes, finished),
-                    )));
-                }
-                if let Some(batch) = coalescer.next_completed_batch() {
-                    buffered_bytes = buffered_bytes.saturating_sub(batch.get_array_memory_size());
-                    return Ok(Some((
-                        batch,
-                        (stream, coalescer, ready_queue, buffered_bytes, finished),
-                    )));
-                }
-                if finished {
-                    return Ok(None);
-                }
-                match stream.next().await {
-                    Some(Ok(batch)) => {
-                        if batch.num_rows() > 0 {
-                            buffered_bytes =
-                                buffered_bytes.saturating_add(batch.get_array_memory_size());
-                            coalescer.push_batch(batch)?;
-                            if buffered_bytes >= MAX_COALESCE_BATCH_BYTES {
-                                coalescer.finish_buffered_batch()?;
-                                buffered_bytes = 0;
+        move |(mut stream, mut coalescer, mut ready_queue, mut buffered_bytes, mut finished)| {
+            let heartbeat = heartbeat.clone();
+            let error_slot = error_slot.clone();
+            let ct = ct.clone();
+            async move {
+                loop {
+                    if let Some(batch) = ready_queue.pop_front() {
+                        return Ok(Some((
+                            batch,
+                            (stream, coalescer, ready_queue, buffered_bytes, finished),
+                        )));
+                    }
+                    if let Some(batch) = coalescer.next_completed_batch() {
+                        buffered_bytes =
+                            buffered_bytes.saturating_sub(batch.get_array_memory_size());
+                        return Ok(Some((
+                            batch,
+                            (stream, coalescer, ready_queue, buffered_bytes, finished),
+                        )));
+                    }
+                    if finished {
+                        return Ok(None);
+                    }
+                    match ct
+                        .run_until_cancelled(stream.next())
+                        .await
+                        .ok_or_else(|| error_slot.record(Error::Cancelled))?
+                    {
+                        Some(Ok(batch)) => {
+                            beat_stream(&heartbeat, &error_slot, &ct).await?;
+                            if batch.num_rows() > 0 {
+                                buffered_bytes =
+                                    buffered_bytes.saturating_add(batch.get_array_memory_size());
+                                coalescer.push_batch(batch)?;
+                                if buffered_bytes >= MAX_COALESCE_BATCH_BYTES {
+                                    coalescer.finish_buffered_batch()?;
+                                    buffered_bytes = 0;
+                                }
                             }
                         }
-                    }
-                    Some(Err(err)) => return Err(err),
-                    None => {
-                        coalescer.finish_buffered_batch()?;
-                        buffered_bytes = 0;
-                        finished = true;
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            coalescer.finish_buffered_batch()?;
+                            buffered_bytes = 0;
+                            finished = true;
+                        }
                     }
                 }
             }
@@ -783,4 +852,15 @@ fn coalesce_stream(
     );
 
     Box::pin(RecordBatchStreamAdapter::new(schema, out))
+}
+
+async fn beat_stream(
+    heartbeat: &Heartbeat,
+    error_slot: &ErrorSlot,
+    ct: &CancellationToken,
+) -> DfResult<()> {
+    heartbeat
+        .beat(ct)
+        .await
+        .map_err(|err| error_slot.record(err.into()))
 }

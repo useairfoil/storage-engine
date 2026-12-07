@@ -23,12 +23,14 @@ use se_metadata::{
     AcceptedIndexDelta, DeletionVectorMetadata, IndexDelta, IndexRebaseDelta,
     MaterializationResult, RebaseResult,
 };
+use se_metadata_client::Heartbeat;
 #[cfg(feature = "test-util")]
 use serde::Serialize;
 use slatedb::{
     Db, DbSnapshot, DbTransaction, IsolationLevel,
     config::{GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings},
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Span, instrument};
 use uuid::Uuid;
 
@@ -48,6 +50,7 @@ use self::{
 use crate::{Error, INDEX_FORMAT_VERSION, Result};
 
 const LOOKUP_CONCURRENCY: usize = 64;
+const LOOKUP_HEARTBEAT_INTERVAL: usize = 256;
 const DELTA_CHUNK_MAX_ROWS: usize = 4_096;
 const DELTA_CHUNK_MAX_BYTES: usize = 512 * 1024;
 const FILE_GC_BATCH_LIMIT: usize = 256;
@@ -506,6 +509,8 @@ impl IndexReader {
     pub(crate) async fn locations<K: AsRef<[u8]>>(
         &self,
         keys: &[K],
+        heartbeat: &Heartbeat,
+        ct: &CancellationToken,
     ) -> Result<Vec<Option<RowLocation>>> {
         if keys.is_empty() {
             return Ok(Vec::new());
@@ -531,11 +536,21 @@ impl IndexReader {
             key_to_unique[orig_idx] = unique_idx;
         }
 
-        let stored_locations: Vec<Option<StoredRowLocation>> = stream::iter(unique_keys)
+        let mut stored_locations: Vec<Option<StoredRowLocation>> =
+            Vec::with_capacity(unique_keys.len());
+        let mut lookups = stream::iter(unique_keys)
             .map(|encoded_key| async move { read_snapshot(&self.snapshot, &encoded_key).await })
-            .buffered(LOOKUP_CONCURRENCY)
-            .try_collect()
-            .await?;
+            .buffered(LOOKUP_CONCURRENCY);
+        while let Some(stored) = ct
+            .run_until_cancelled(lookups.next())
+            .await
+            .ok_or(Error::Cancelled)?
+        {
+            stored_locations.push(stored?);
+            if stored_locations.len().is_multiple_of(LOOKUP_HEARTBEAT_INTERVAL) {
+                heartbeat.beat(ct).await?;
+            }
+        }
 
         let mut local_paths = HashMap::<u64, Arc<str>>::new();
         let mut unique_locations = Vec::with_capacity(stored_locations.len());
@@ -543,7 +558,13 @@ impl IndexReader {
             let resolved = match stored {
                 None => None,
                 Some(StoredRowLocation { file_id, row }) => {
-                    let path = self.resolve_file_path(file_id, &mut local_paths).await?;
+                    let (path, fetched) = ct
+                        .run_until_cancelled(self.resolve_file_path(file_id, &mut local_paths))
+                        .await
+                        .ok_or(Error::Cancelled)??;
+                    if fetched {
+                        heartbeat.beat(ct).await?;
+                    }
                     Some(RowLocation {
                         file: path.to_string(),
                         file_id,
@@ -585,13 +606,13 @@ impl IndexReader {
         &self,
         file_id: u64,
         local_paths: &mut HashMap<u64, Arc<str>>,
-    ) -> Result<Arc<str>> {
+    ) -> Result<(Arc<str>, bool)> {
         if let Some(path) = local_paths.get(&file_id) {
-            return Ok(path.clone());
+            return Ok((path.clone(), false));
         }
         if let Some(path) = self.files.path(file_id) {
             local_paths.insert(file_id, path.clone());
-            return Ok(path);
+            return Ok((path, false));
         }
 
         let entry = read_snapshot::<FileEntry>(&self.snapshot, &file_entry_key(file_id))
@@ -600,7 +621,7 @@ impl IndexReader {
         let path: Arc<str> = entry.path.into();
         self.files.insert(file_id, path.clone());
         local_paths.insert(file_id, path.clone());
-        Ok(path)
+        Ok((path, true))
     }
 
     async fn state(&self) -> Result<IndexStateValue> {

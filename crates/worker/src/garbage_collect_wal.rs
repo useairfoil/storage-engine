@@ -17,20 +17,14 @@ impl Worker {
         heartbeat: Heartbeat,
         ct: CancellationToken,
     ) -> Result<()> {
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)?
-            .map_err(Error::Heartbeat)?;
+        heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
 
         let mut deletions = stream::iter(batches)
             .map(|batch| {
                 let heartbeat = &heartbeat;
                 let ct = &ct;
                 async move {
-                    ct.run_until_cancelled(heartbeat.beat())
-                        .await
-                        .ok_or(Error::Cancelled)?
-                        .map_err(Error::Heartbeat)?;
+                    heartbeat.beat(ct).await.map_err(Error::from_heartbeat)?;
 
                     let path = Path::from(batch.metadata.location.as_str());
                     match ct
@@ -42,10 +36,7 @@ impl Worker {
                         Err(error) => return Err(Error::from(error)),
                     }
 
-                    ct.run_until_cancelled(heartbeat.beat())
-                        .await
-                        .ok_or(Error::Cancelled)?
-                        .map_err(Error::Heartbeat)
+                    heartbeat.beat(ct).await.map_err(Error::from_heartbeat)
                 }
             })
             .buffer_unordered(DELETE_CONCURRENCY);
@@ -57,10 +48,7 @@ impl Worker {
             .is_some()
         {}
 
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)?
-            .map_err(Error::Heartbeat)?;
+        heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
 
         ct.run_until_cancelled(
             self.metadata

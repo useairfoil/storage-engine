@@ -32,6 +32,8 @@ use crate::{
     write::DataFileStreamWriter,
 };
 
+const STAGE_HEARTBEAT_INTERVAL: usize = 1024;
+
 /// Prepares last-write-wins rows and cumulative deletion vectors without advancing the index.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
@@ -88,16 +90,12 @@ pub async fn run(
             return Err(Error::InvalidIndexState);
         }
 
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(&ct).await?;
 
         return Ok(result);
     }
 
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     let wal_stream = read_batch_stream(
         table,
@@ -115,6 +113,8 @@ pub async fn run(
         schema,
         &ids,
         table.metadata().default_sort_order(),
+        heartbeat.clone(),
+        ct.clone(),
     )?;
 
     let mut writer = ct
@@ -148,11 +148,9 @@ pub async fn run(
             .run_until_cancelled(writer.write(data_batch))
             .await
             .ok_or(Error::Cancelled)??;
+        heartbeat.beat(&ct).await?;
         let key_slices: Vec<&[u8]> = (0..pk_col.len()).map(|row| pk_col.value(row)).collect();
-        let previous_locations = ct
-            .run_until_cancelled(reader.locations(&key_slices))
-            .await
-            .ok_or(Error::Cancelled)??;
+        let previous_locations = reader.locations(&key_slices, heartbeat, &ct).await?;
 
         for (offset, (&key, previous)) in key_slices.iter().zip(previous_locations).enumerate() {
             if let Some(previous) = previous {
@@ -169,20 +167,19 @@ pub async fn run(
             ))
             .await
             .ok_or(Error::Cancelled)??;
+            if (offset + 1).is_multiple_of(STAGE_HEARTBEAT_INTERVAL) {
+                heartbeat.beat(&ct).await?;
+            }
         }
 
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(&ct).await?;
     }
 
     let data_files = ct
         .run_until_cancelled(writer.close())
         .await
         .ok_or(Error::Cancelled)??;
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     let deletion_vectors =
         write_deletion_vectors(table, deleted, &reader, &mut stager, heartbeat, &rng, &ct).await?;
@@ -202,9 +199,7 @@ pub async fn run(
         .await
         .ok_or(Error::Cancelled)??;
 
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     Ok(result)
 }
@@ -318,6 +313,7 @@ async fn write_deletion_vectors(
             .run_until_cancelled(reader.vector(&target))
             .await
             .ok_or(Error::Cancelled)??;
+        heartbeat.beat(ct).await?;
         if let Some(previous) = &previous {
             positions |= RoaringTreemap::deserialize_from(previous.bitmap.as_slice())?;
         }
@@ -337,9 +333,7 @@ async fn write_deletion_vectors(
         .run_until_cancelled(write_vectors(table, &inputs, rng))
         .await
         .ok_or(Error::Cancelled)??;
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(ct).await?;
 
     let mut deletion_vectors = Vec::with_capacity(written.len());
     for ((_, previous, positions), metadata) in merged.into_iter().zip(written) {
@@ -354,9 +348,7 @@ async fn write_deletion_vectors(
         ct.run_until_cancelled(stager.push_vector(VectorState { metadata, bitmap }))
             .await
             .ok_or(Error::Cancelled)??;
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(ct).await?;
     }
 
     Ok(deletion_vectors)

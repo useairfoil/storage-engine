@@ -429,6 +429,13 @@ impl Worker {
 }
 
 impl Error {
+    pub(crate) fn from_heartbeat(error: se_metadata_client::Error) -> Self {
+        match error {
+            se_metadata_client::Error::Cancelled => Self::Cancelled,
+            error => Self::Heartbeat(error),
+        }
+    }
+
     /// Returns whether the task stopped due to cooperative cancellation.
     pub fn is_cancelled(&self) -> bool {
         matches!(

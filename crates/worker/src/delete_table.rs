@@ -15,10 +15,7 @@ impl Worker {
         heartbeat: Heartbeat,
         ct: CancellationToken,
     ) -> Result<()> {
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)?
-            .map_err(Error::Heartbeat)?;
+        heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
 
         if !self.evict_index(&token).await {
             ct.run_until_cancelled(TableIndex::fence_for_delete(
@@ -29,10 +26,7 @@ impl Worker {
             ))
             .await
             .ok_or(Error::Cancelled)?;
-            ct.run_until_cancelled(heartbeat.beat())
-                .await
-                .ok_or(Error::Cancelled)?
-                .map_err(Error::Heartbeat)?;
+            heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
         }
 
         let prefix = Path::from("catalogs")
@@ -55,16 +49,10 @@ impl Worker {
                 Err(error) => return Err(error.into()),
             }
 
-            ct.run_until_cancelled(heartbeat.beat())
-                .await
-                .ok_or(Error::Cancelled)?
-                .map_err(Error::Heartbeat)?;
+            heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
         }
 
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)?
-            .map_err(Error::Heartbeat)?;
+        heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
 
         ct.run_until_cancelled(
             self.metadata

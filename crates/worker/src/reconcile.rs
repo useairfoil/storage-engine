@@ -21,16 +21,14 @@ impl Worker {
 
         if let Some(commit) = input.prepared {
             // A persisted payload is canonical even if the catalog has advanced.
-            ct.run_until_cancelled(heartbeat.beat())
-                .await
-                .ok_or(Error::Cancelled)?
-                .map_err(Error::Heartbeat)?;
+            heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
             return self
                 .submit_or_rebase(token, &plan, commit, &heartbeat, ct)
                 .await;
         }
 
         let table = self.load_table(&token, &ct).await?;
+        heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
         if table.metadata().current_snapshot_id() != plan.base_snapshot_id {
             return self
                 .handle_external_snapshots(token, &table, &plan, None, &heartbeat, ct)

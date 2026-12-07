@@ -83,6 +83,9 @@ pub enum Error {
 
     #[error("table is unavailable: {0}")]
     TableUnavailable(TableIdent),
+
+    #[error("metadata operation cancelled")]
+    Cancelled,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

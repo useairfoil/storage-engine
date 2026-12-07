@@ -39,6 +39,7 @@ const DV_MAGIC: [u8; 4] = [0xd1, 0xd3, 0x39, 0x64];
 const DV_LENGTH_LEN: usize = 4;
 const DV_CRC_LEN: usize = 4;
 const DV_MIN_BLOB_LEN: usize = DV_LENGTH_LEN + DV_MAGIC.len() + DV_CRC_LEN;
+const STAGE_HEARTBEAT_INTERVAL: usize = 1024;
 
 struct ExternalVector<'a> {
     metadata: &'a DeletionVectorMetadata,
@@ -101,16 +102,12 @@ pub async fn run(
             return Err(Error::InvalidIndexState);
         }
 
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(&ct).await?;
         return Ok(result);
     }
 
     let expected_rebase_seq = reader.rebase_seq().await?;
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
 
     let external_dvs =
         load_external_vectors(table, &rebase.added_delete_files, heartbeat, &ct).await?;
@@ -137,6 +134,7 @@ pub async fn run(
             expected_removed.insert(file_id, entry.live_rows);
             removed_file_ids.push(file_id);
         }
+        heartbeat.beat(&ct).await?;
     }
 
     let ctx = CompactionContext {
@@ -205,9 +203,7 @@ pub async fn run(
         .await
         .ok_or(Error::Cancelled)??;
 
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(&ct).await?;
     Ok(result)
 }
 
@@ -249,9 +245,7 @@ impl RebaseStaging<'_> {
             .run_until_cancelled(write_vectors(table, &inputs, rng))
             .await
             .ok_or(Error::Cancelled)??;
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(ct).await?;
 
         let mut deletion_vectors = Vec::with_capacity(written.len());
         for ((_, entry), metadata) in pending.into_iter().zip(written) {
@@ -262,9 +256,7 @@ impl RebaseStaging<'_> {
             ct.run_until_cancelled(self.record_vector(metadata, &entry.bitmap))
                 .await
                 .ok_or(Error::Cancelled)??;
-            ct.run_until_cancelled(heartbeat.beat())
-                .await
-                .ok_or(Error::Cancelled)??;
+            heartbeat.beat(ct).await?;
         }
 
         Ok(deletion_vectors)
@@ -376,9 +368,7 @@ async fn load_external_vectors<'a>(
         {
             return Err(Error::InvalidIndexState);
         }
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(ct).await?;
     }
 
     Ok(loaded)
@@ -418,12 +408,9 @@ async fn remap_compacted_file(
         }
 
         let lookup_keys: Vec<&[u8]> = live_rows.iter().map(|(_, key)| key.as_slice()).collect();
-        let locations = ct
-            .run_until_cancelled(ctx.reader.locations(&lookup_keys))
-            .await
-            .ok_or(Error::Cancelled)??;
+        let locations = ctx.reader.locations(&lookup_keys, heartbeat, ct).await?;
 
-        for ((pos, key), location) in live_rows.into_iter().zip(locations) {
+        for (offset, ((pos, key), location)) in live_rows.into_iter().zip(locations).enumerate() {
             match location {
                 Some(previous) if ctx.removed_files.contains(previous.file.as_str()) => {
                     if !staging
@@ -448,11 +435,12 @@ async fn remap_compacted_file(
                     new_deleted.insert(pos);
                 }
             }
+            if (offset + 1).is_multiple_of(STAGE_HEARTBEAT_INTERVAL) {
+                heartbeat.beat(ct).await?;
+            }
         }
 
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(ct).await?;
     }
 
     if row_idx != added.metadata.num_rows {
@@ -503,9 +491,7 @@ async fn reconcile_untouched_vectors(
                     Some(ext.metadata.clone()),
                     merged,
                 )?;
-                ct.run_until_cancelled(heartbeat.beat())
-                    .await
-                    .ok_or(Error::Cancelled)??;
+                heartbeat.beat(ct).await?;
                 continue;
             }
         }
@@ -513,9 +499,7 @@ async fn reconcile_untouched_vectors(
         ct.run_until_cancelled(staging.record_vector(ext.metadata.clone(), &ext.bitmap))
             .await
             .ok_or(Error::Cancelled)??;
-        ct.run_until_cancelled(heartbeat.beat())
-            .await
-            .ok_or(Error::Cancelled)??;
+        heartbeat.beat(ct).await?;
     }
 
     Ok(())
@@ -547,9 +531,7 @@ async fn read_identifier_batches(
         .run_until_cancelled(table.file_io().new_input(path)?.read())
         .await
         .ok_or(Error::Cancelled)??;
-    ct.run_until_cancelled(heartbeat.beat())
-        .await
-        .ok_or(Error::Cancelled)??;
+    heartbeat.beat(ct).await?;
 
     let builder = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
     let parquet_schema = builder.parquet_schema();

@@ -1,6 +1,8 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::Result;
+use tokio_util::sync::CancellationToken;
+
+use crate::{Error, Result};
 
 #[derive(Clone)]
 pub struct Heartbeat {
@@ -21,8 +23,10 @@ impl Heartbeat {
         }
     }
 
-    /// Reports progress and waits for the task lease renewal to succeed.
-    pub async fn beat(&self) -> Result<()> {
-        (self.beat)().await
+    /// Reports progress and waits for the task lease renewal to succeed unless cancelled.
+    pub async fn beat(&self, ct: &CancellationToken) -> Result<()> {
+        ct.run_until_cancelled((self.beat)())
+            .await
+            .ok_or(Error::Cancelled)?
     }
 }

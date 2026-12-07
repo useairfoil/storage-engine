@@ -23,6 +23,7 @@ impl Worker {
         ct: CancellationToken,
     ) -> Result<()> {
         let table = self.load_table(&token, &ct).await?;
+        heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
         let wal: Arc<_> = WalClient::new(
             self.metadata.clone(),
             token.catalog_id.clone(),
@@ -39,6 +40,8 @@ impl Worker {
         let (result, index) = if schema.table_mode() == TableMode::Upsert {
             let index = self.open_index(&token, epoch, &ct).await?;
             let result = async {
+                heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
+
                 if let Some(delta) = &last_index_delta {
                     ct.run_until_cancelled(
                         index
@@ -47,10 +50,7 @@ impl Worker {
                     )
                     .await
                     .ok_or(Error::Cancelled)??;
-                    ct.run_until_cancelled(heartbeat.beat())
-                        .await
-                        .ok_or(Error::Cancelled)?
-                        .map_err(Error::Heartbeat)?;
+                    heartbeat.beat(&ct).await.map_err(Error::from_heartbeat)?;
                 }
 
                 Ok::<_, Error>(

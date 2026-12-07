@@ -1170,6 +1170,47 @@ async fn routes_upsert_materialization_to_sticky_workers_and_falls_back_when_idl
     Ok(())
 }
 
+#[tokio::test]
+async fn sticky_materialization_does_not_starve_older_reconciliation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let env = TestEnvironment::new().await?;
+    let catalog = CatalogId::from(Uuid::from_u128(1));
+    let table = Uuid::from_u128(10);
+    let worker = Uuid::from_u128(1);
+
+    env.resolve(&catalog, table).await?;
+    append_wal(&env.metadata, &catalog, table, 1, "wal/0").await?;
+
+    // Complete an upsert materialization on `worker` so it becomes sticky and queues reconciliation.
+    env.clock.set(16_000);
+    let first = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing initial materialization")?;
+    let mut res = common::empty_materialization_result(&first)?;
+    res.index_delta = Some(first.token.attempt_id);
+    env.metadata
+        .complete_task(&first.token, TaskCompletion::Materialize(res))
+        .await?;
+
+    // Reconciliation becomes eligible at t=22_000; queue a newer materialization eligible at t=38_000.
+    env.clock.set(23_000);
+    append_wal(&env.metadata, &catalog, table, 1, "wal/1").await?;
+    env.clock.set(40_000);
+
+    // Even though `worker` is sticky to materialization, the older reconciliation must run first.
+    let next = env
+        .metadata
+        .claim_task(worker)
+        .await?
+        .ok_or("missing claim")?;
+    assert!(matches!(next.task, ClaimedTask::Reconcile(_)));
+
+    env.metadata.close().await?;
+    Ok(())
+}
+
 async fn append_wal(
     metadata: &Metadata,
     catalog: &CatalogId,

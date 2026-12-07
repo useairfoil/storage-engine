@@ -6,6 +6,7 @@ use reqwest::Url;
 use se_iceberg::testing::test_table;
 use se_metadata_client::{Error, HttpMetadataClient, MetadataClient, testing::TestMetadataStack};
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -66,15 +67,17 @@ async fn heartbeat_throttles_renews_lease_and_propagates_fencing()
 
     let initial_expiry = active_lease_ms(&stack, table_uuid).await?;
 
+    let ct = CancellationToken::new();
+
     // At +0s and +15s (exact `timeout / 2`), beats are throttled locally without renewing leases.
-    hb.beat().await?;
+    hb.beat(&ct).await?;
     stack.advance(Duration::from_secs(15)).await;
-    hb.beat().await?;
+    hb.beat(&ct).await?;
     let throttled_unchanged = active_lease_ms(&stack, table_uuid).await? == initial_expiry;
 
     // At +15.001s (`> timeout / 2`), concurrent beats extend the lease by 30s.
     stack.advance(Duration::from_millis(1)).await;
-    let (r1, r2) = tokio::join!(hb.beat(), hb.beat());
+    let (r1, r2) = tokio::join!(hb.beat(&ct), hb.beat(&ct));
     r1?;
     r2?;
     let renewed_delta = active_lease_ms(&stack, table_uuid).await? - initial_expiry;
@@ -86,8 +89,8 @@ async fn heartbeat_throttles_renews_lease_and_propagates_fencing()
         .await?
         .ok_or("missing superseding claim")?;
 
-    let fenced = matches!(hb.beat().await, Err(Error::TaskFenced));
-    let retry_still_fenced = matches!(hb.beat().await, Err(Error::TaskFenced));
+    let fenced = matches!(hb.beat(&ct).await, Err(Error::TaskFenced));
+    let retry_still_fenced = matches!(hb.beat(&ct).await, Err(Error::TaskFenced));
 
     insta::assert_yaml_snapshot!(
         (throttled_unchanged, renewed_delta, fenced, retry_still_fenced),

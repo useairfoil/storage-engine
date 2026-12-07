@@ -5144,6 +5144,7 @@ dependencies = [
  "slatedb 0.16.0",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]

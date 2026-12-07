@@ -818,7 +818,7 @@ async fn select_ready_target(
 
 async fn target_affinity_rank(tx: &DbTransaction, target: &Target, worker_id: Uuid) -> Result<u8> {
     if target.kind != TaskKind::Materialize {
-        return Ok(1);
+        return Ok(0);
     }
 
     let table = TableKey {

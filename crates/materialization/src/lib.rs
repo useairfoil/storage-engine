@@ -33,7 +33,7 @@ pub enum Error {
     Wal(#[from] se_wal::Error),
 
     #[error("task heartbeat failed: {0}")]
-    Heartbeat(#[from] se_metadata_client::Error),
+    Heartbeat(se_metadata_client::Error),
 
     #[error("table schema missing: {0}")]
     SchemaMissing(i32),
@@ -85,6 +85,15 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl From<se_metadata_client::Error> for Error {
+    fn from(error: se_metadata_client::Error) -> Self {
+        match error {
+            se_metadata_client::Error::Cancelled => Self::Cancelled,
+            error => Self::Heartbeat(error),
+        }
+    }
+}
 
 impl From<se_metadata::wire::Error> for Error {
     fn from(error: se_metadata::wire::Error) -> Self {
