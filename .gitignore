@@ -4,6 +4,7 @@
 /result
 /result-bin
 /.devcontainer/.profile
+/tmp
 .pre-commit-config.yaml
 _apalache-out/
 .direnv

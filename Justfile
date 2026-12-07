@@ -28,4 +28,13 @@ dev:
 stress *ARGS="":
     cargo run -p se-stress -- start {{ ARGS }}
 
+otel-collector:
+    mkdir -p tmp
+    docker run --rm --name se-otel-collector \
+        --user "$(id -u):$(id -g)" \
+        -p 4317:4317 \
+        -v "$PWD/tmp:/out" \
+        -v "$PWD/develop/otel-collector.yaml:/etc/otelcol-contrib/config.yaml:ro" \
+        otel/opentelemetry-collector-contrib:latest
+
 alias fmt := format
