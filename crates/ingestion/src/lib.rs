@@ -20,7 +20,7 @@ use se_common::{clock::SystemClock, rand::SeRand};
 use se_metadata::CatalogId;
 use se_metadata_client::{MetadataClient, WalClient};
 pub use se_wal::Error as WalError;
-use se_wal::{Producer, ProducerOptions};
+use se_wal::{CompressionType, Producer, ProducerOptions};
 use tokio::sync::{Mutex, RwLock};
 use tracing::{Span, debug, instrument};
 use uuid::Uuid;
@@ -513,6 +513,7 @@ impl IngestorState {
         Ok(Producer::new(
             ProducerOptions {
                 data_path_prefix: format!("/catalogs/{catalog}/tables/{table_uuid}/wal"),
+                batch_compression: CompressionType::Zstd,
                 ..ProducerOptions::default()
             },
             catalog.clone(),
