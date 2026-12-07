@@ -1,7 +1,4 @@
-use std::{
-    num::{NonZeroU64, NonZeroUsize},
-    sync::Arc,
-};
+use std::{num::NonZeroU64, sync::Arc};
 
 use arrow_array::RecordBatch;
 use arrow_flight::{
@@ -19,24 +16,24 @@ use iceberg::{NamespaceIdent, TableIdent};
 use se_ingestion::{Error as IngestionError, Ingestor, TableIngestor, WriteError};
 use se_metadata_client::CatalogId;
 use serde::{Deserialize, Serialize};
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    task::JoinSet,
+};
 use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 use tracing::{Instrument, Span, debug, debug_span, info, warn};
 
-use crate::permit::IngestionSemaphore;
-
-const DEFAULT_MAX_IN_FLIGHT_WRITES: usize = 32;
 const DEFAULT_MAX_IN_FLIGHT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct IngestionOptions {
-    /// Maximum number of record batch writes running concurrently for one stream.
-    pub max_in_flight_writes: NonZeroUsize,
     /// Maximum estimated memory used by record batches being written for one stream.
     pub max_in_flight_bytes: NonZeroU64,
 }
+
+type WriteTaskOutput = (u64, Result<(), WriteError>);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,15 +143,13 @@ pub(super) async fn ingest(
 
     debug!(catalog.id = %table_ingestor.catalog_id(), table.ident = %table_ingestor.table_ident(), "ingestion acked schema");
 
-    let semaphore = IngestionSemaphore::new(options);
-
     tokio::spawn(
         process_messages(
             input,
             table_ingestor,
             adapter,
             sender,
-            semaphore,
+            options.max_in_flight_bytes.get(),
             ct.clone(),
         )
         .in_current_span(),
@@ -166,8 +161,6 @@ pub(super) async fn ingest(
 impl Default for IngestionOptions {
     fn default() -> Self {
         Self {
-            max_in_flight_writes: NonZeroUsize::new(DEFAULT_MAX_IN_FLIGHT_WRITES)
-                .unwrap_or(NonZeroUsize::MIN),
             max_in_flight_bytes: NonZeroU64::new(DEFAULT_MAX_IN_FLIGHT_BYTES)
                 .unwrap_or(NonZeroU64::MIN),
         }
@@ -179,9 +172,11 @@ async fn process_messages(
     table_ingestor: TableIngestor,
     mut adapter: StreamAdapter,
     sender: mpsc::Sender<Result<PutResult, Status>>,
-    semaphore: IngestionSemaphore,
+    max_in_flight_bytes: u64,
     ct: CancellationToken,
 ) {
+    let max_in_flight_bytes = max_in_flight_bytes.min(Semaphore::MAX_PERMITS as u64);
+    let byte_budget = Arc::new(Semaphore::new(max_in_flight_bytes as usize));
     let mut tasks = JoinSet::new();
     let mut input_done = false;
 
@@ -192,9 +187,7 @@ async fn process_messages(
 
         tokio::select! {
             _ = ct.cancelled() => break,
-            message = input.next(), if !input_done
-                && tasks.len() < semaphore.max_in_flight_writes()
-                && semaphore.has_write_capacity() => match message {
+            message = input.next(), if !input_done && byte_budget.available_permits() > 0 => match message {
                 Some(Ok(message)) => match message.payload {
                     DecodedPayload::Schema(_) => {
                         let _ = sender
@@ -215,15 +208,15 @@ async fn process_messages(
 
                         debug!(catalog.id = %table_ingestor.catalog_id(), table.ident = %table_ingestor.table_ident(), request_id, "ingestion message received");
 
-                        let batch_bytes = get_record_batch_memory_size(&batch);
-
-                        let permit = match semaphore.try_acquire(batch_bytes) {
-                            Ok(permit) => permit,
-                            Err(error) => {
-                                let _ = sender.send(Err(error)).await;
-                                return;
-                            }
-                        };
+                        let incoming_bytes = get_record_batch_memory_size(&batch) as u64;
+                        if incoming_bytes > max_in_flight_bytes {
+                            let _ = sender
+                                .send(Err(Status::resource_exhausted(
+                                    "per-stream ingestion memory limit exceeded",
+                                )))
+                                .await;
+                            return;
+                        }
 
                         if table_ingestor.is_expired() {
                             match table_ingestor.refresh().await {
@@ -272,24 +265,37 @@ async fn process_messages(
                             }
                         };
 
-                        let final_batch_bytes = get_record_batch_memory_size(&batch);
-
-                        if let Err(error) = permit.resize(final_batch_bytes) {
-                            let _ = sender.send(Err(error)).await;
+                        let final_bytes = get_record_batch_memory_size(&batch) as u64;
+                        let Some(permit) = acquire_byte_permit(
+                            &byte_budget,
+                            max_in_flight_bytes,
+                            final_bytes,
+                            &mut tasks,
+                            &table_ingestor,
+                            &sender,
+                            &ct,
+                        )
+                        .await
+                        else {
                             return;
-                        }
+                        };
 
                         let write = table_ingestor.write(batch);
-
-                        tasks.spawn(async move {
-                            let _permit = permit;
-                            (request_id, write.await)
-                        }.instrument(debug_span!(
-                            "write_batch",
-                            request_id,
-                            batch.incoming_size_bytes = batch_bytes,
-                            batch.final_size_bytes = final_batch_bytes
-                        ).or_current()));
+                        tasks.spawn(
+                            async move {
+                                let _permit = permit;
+                                (request_id, write.await)
+                            }
+                            .instrument(
+                                debug_span!(
+                                    "write_batch",
+                                    request_id,
+                                    batch.incoming_size_bytes = incoming_bytes,
+                                    batch.final_size_bytes = final_bytes
+                                )
+                                .or_current(),
+                            ),
+                        );
                     }
                     DecodedPayload::None => {
                         let _ = sender
@@ -309,37 +315,93 @@ async fn process_messages(
                 None => input_done = true,
             },
             result = tasks.join_next(), if !tasks.is_empty() => {
-                let request_id = match result {
-                    Some(Ok((request_id, Ok(())))) => request_id,
-                    Some(Ok((_, Err(error)))) => {
-                        let _ = sender.send(Err(write_status(error))).await;
-                        return;
-                    }
-                    Some(Err(_)) => {
-                        let _ = sender
-                            .send(Err(Status::internal("ingestion task failed")))
-                            .await;
-                        return;
-                    }
-                    None => continue,
-                };
-
-                let response = match acknowledgement(request_id) {
-                    Ok(response) => response,
-                    Err(error) => {
-                        let _ = sender.send(Err(error)).await;
-                        return;
-                    }
-                };
-
-                if sender.send(Ok(response)).await.is_err() {
+                if !handle_task_result(result, &table_ingestor, &sender).await {
                     return;
                 }
-
-                debug!(catalog.id = %table_ingestor.catalog_id(), table.ident = %table_ingestor.table_ident(), request_id, "ingestion response sent");
             },
         }
     }
+}
+
+async fn acquire_byte_permit(
+    byte_budget: &Arc<Semaphore>,
+    max_in_flight_bytes: u64,
+    final_bytes: u64,
+    tasks: &mut JoinSet<WriteTaskOutput>,
+    table_ingestor: &TableIngestor,
+    sender: &mpsc::Sender<Result<PutResult, Status>>,
+    ct: &CancellationToken,
+) -> Option<OwnedSemaphorePermit> {
+    let permits = if final_bytes <= max_in_flight_bytes {
+        u32::try_from(final_bytes).ok()
+    } else {
+        None
+    };
+    let Some(permits) = permits else {
+        let _ = sender
+            .send(Err(Status::resource_exhausted(
+                "per-stream ingestion memory limit exceeded",
+            )))
+            .await;
+        return None;
+    };
+
+    let acquire = Arc::clone(byte_budget).acquire_many_owned(permits);
+    tokio::pin!(acquire);
+
+    loop {
+        tokio::select! {
+            _ = ct.cancelled() => return None,
+            permit = &mut acquire => return permit.ok(),
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if !handle_task_result(result, table_ingestor, sender).await {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn handle_task_result(
+    result: Option<Result<WriteTaskOutput, tokio::task::JoinError>>,
+    table_ingestor: &TableIngestor,
+    sender: &mpsc::Sender<Result<PutResult, Status>>,
+) -> bool {
+    let request_id = match result {
+        Some(Ok((request_id, Ok(())))) => request_id,
+        Some(Ok((_, Err(error)))) => {
+            let _ = sender.send(Err(write_status(error))).await;
+            return false;
+        }
+        Some(Err(_)) => {
+            let _ = sender
+                .send(Err(Status::internal("ingestion task failed")))
+                .await;
+            return false;
+        }
+        None => return true,
+    };
+
+    let response = match acknowledgement(request_id) {
+        Ok(response) => response,
+        Err(error) => {
+            let _ = sender.send(Err(error)).await;
+            return false;
+        }
+    };
+
+    if sender.send(Ok(response)).await.is_err() {
+        return false;
+    }
+
+    debug!(
+        catalog.id = %table_ingestor.catalog_id(),
+        table.ident = %table_ingestor.table_ident(),
+        request_id,
+        "ingestion response sent"
+    );
+
+    true
 }
 
 fn write_status(error: WriteError) -> Status {

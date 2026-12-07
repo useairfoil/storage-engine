@@ -1,9 +1,4 @@
-use std::{
-    collections::HashMap,
-    num::{NonZeroU64, NonZeroUsize},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, num::NonZeroU64, sync::Arc, time::Duration};
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_flight::{
@@ -633,9 +628,21 @@ async fn flight_ingestion_adapts_when_table_schema_evolves() {
 
 #[tokio::test]
 async fn flight_do_put_enforces_backpressure_and_memory_limits() {
+    let narrow_schema: SchemaRef = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int64,
+        false,
+    )]));
+    let single_batch = RecordBatch::try_new(
+        narrow_schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![1_i64; 64]))],
+    )
+    .unwrap();
+    let single_batch_bytes =
+        datafusion::common::utils::memory::get_record_batch_memory_size(&single_batch) as u64;
+
     let single_write_stack = TestFlightStack::start_with_options(IngestionOptions {
-        max_in_flight_writes: NonZeroUsize::new(1).unwrap(),
-        max_in_flight_bytes: NonZeroU64::new(16 * 1024 * 1024).unwrap(),
+        max_in_flight_bytes: NonZeroU64::new(single_batch_bytes + single_batch_bytes / 2).unwrap(),
     })
     .await;
     let ident = TableIdent::from_strs(["analytics", "bp"]).unwrap();
@@ -661,11 +668,6 @@ async fn flight_do_put_enforces_backpressure_and_memory_limits() {
         .unwrap(),
     );
 
-    let narrow_schema: SchemaRef = Arc::new(ArrowSchema::new(vec![Field::new(
-        "id",
-        DataType::Int64,
-        false,
-    )]));
     let (tx, mut acks) = open_ingest_stream(
         single_write_stack.server.clone(),
         &single_write_stack.meta.catalog_id,
@@ -681,7 +683,7 @@ async fn flight_do_put_enforces_backpressure_and_memory_limits() {
             req_id,
             RecordBatch::try_new(
                 narrow_schema.clone(),
-                vec![Arc::new(Int64Array::from(vec![req_id as i64]))],
+                vec![Arc::new(Int64Array::from(vec![req_id as i64; 64]))],
             )
             .unwrap(),
         )
@@ -698,7 +700,6 @@ async fn flight_do_put_enforces_backpressure_and_memory_limits() {
     single_write_stack.close().await;
 
     let tiny_mem_stack = TestFlightStack::start_with_options(IngestionOptions {
-        max_in_flight_writes: NonZeroUsize::new(4).unwrap(),
         max_in_flight_bytes: NonZeroU64::new(1).unwrap(),
     })
     .await;

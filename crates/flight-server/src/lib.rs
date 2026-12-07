@@ -1,7 +1,6 @@
 //! Arrow Flight SQL query, metadata discovery, and ingestion service.
 
 mod ingestion;
-mod permit;
 mod query;
 mod stream;
 
