@@ -409,37 +409,42 @@ where
 {
     let send = Arc::new(send);
     let last_beat = Arc::new(tokio::sync::Mutex::new(clock.now()));
-    Heartbeat::new(move || {
-        let send = send.clone();
-        let token = token.clone();
-        let clock = clock.clone();
-        let last_beat = last_beat.clone();
+    let beat_clock = clock.clone();
+    Heartbeat::with_schedule(
+        move || {
+            let send = send.clone();
+            let token = token.clone();
+            let clock = beat_clock.clone();
+            let last_beat = last_beat.clone();
 
-        async move {
-            let mut last_beat = last_beat.lock().await;
-            let now = clock.now();
-            if (now - *last_beat).to_std().unwrap_or_default() <= timeout / 2 {
-                return Ok(());
-            }
-            let span = info_span!(
-                "metadata_client.heartbeat_task",
-                catalog.id = %token.catalog_id,
-                table.uuid = %token.table_uuid,
-                table.ident = %token.table_ident,
-                worker.id = %token.worker_id,
-                attempt.id = %token.attempt_id,
-            );
             async move {
-                send(token)
-                    .await
-                    .inspect_err(|error| tracing::error!(%error))
+                let mut last_beat = last_beat.lock().await;
+                let now = clock.now();
+                if (now - *last_beat).to_std().unwrap_or_default() <= timeout / 2 {
+                    return Ok(());
+                }
+                let span = info_span!(
+                    "metadata_client.heartbeat_task",
+                    catalog.id = %token.catalog_id,
+                    table.uuid = %token.table_uuid,
+                    table.ident = %token.table_ident,
+                    worker.id = %token.worker_id,
+                    attempt.id = %token.attempt_id,
+                );
+                async move {
+                    send(token)
+                        .await
+                        .inspect_err(|error| tracing::error!(%error))
+                }
+                .instrument(span)
+                .await?;
+                *last_beat = now;
+                Ok(())
             }
-            .instrument(span)
-            .await?;
-            *last_beat = now;
-            Ok(())
-        }
-    })
+        },
+        timeout / 2,
+        clock,
+    )
 }
 
 async fn read_error(response: Response) -> Result<(StatusCode, ErrorBody)> {

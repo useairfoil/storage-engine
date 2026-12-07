@@ -9,6 +9,7 @@ use se_metadata::{MaterializationResult, WalRange};
 use se_metadata_client::Heartbeat;
 use se_wal::BatchRead;
 use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, info_span};
 
 use crate::{
     Error, Result, read::read_batch_stream, sort::plan_append_stream, write::DataFileStreamWriter,
@@ -68,23 +69,35 @@ pub async fn run(
         .run_until_cancelled(DataFileStreamWriter::new(table, schema, &rng))
         .await
         .ok_or(Error::Cancelled)??;
-    while let Some(batch) = ct
-        .run_until_cancelled(stream.next())
-        .await
-        .ok_or(Error::Cancelled)?
+    while let Some(batch) = heartbeat
+        .run_with(
+            stream.next().instrument(info_span!("materialize.stream_next")),
+            &ct,
+        )
+        .await?
     {
         let batch = batch.map_err(|err| error_slot.unwrap_err(err))?;
-        if batch.num_rows() > 0 {
-            ct.run_until_cancelled(writer.write(batch))
-                .await
-                .ok_or(Error::Cancelled)??;
+        let batch_rows = batch.num_rows();
+        if batch_rows > 0 {
+            heartbeat
+                .run_with(
+                    writer
+                        .write(batch)
+                        .instrument(info_span!("materialize.write_data_file", batch.rows = batch_rows)),
+                    &ct,
+                )
+                .await??;
             heartbeat.beat(&ct).await?;
         }
     }
-    let data_files = ct
-        .run_until_cancelled(writer.close())
-        .await
-        .ok_or(Error::Cancelled)??;
+    let data_files = heartbeat
+        .run_with(
+            writer
+                .close()
+                .instrument(info_span!("materialize.close_data_files")),
+            &ct,
+        )
+        .await??;
     heartbeat.beat(&ct).await?;
 
     Ok(MaterializationResult {

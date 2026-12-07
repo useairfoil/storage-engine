@@ -20,7 +20,7 @@ use se_metadata::{
 use se_metadata_client::Heartbeat;
 use se_wal::BatchRead;
 use tokio_util::sync::CancellationToken;
-use tracing::instrument;
+use tracing::{Instrument, info_span, instrument};
 
 pub(crate) use crate::sort::row_keys_from_columns;
 use crate::{
@@ -124,10 +124,12 @@ pub async fn run(
     let mut stager = index.stage_delta(token.attempt_id);
     let mut deleted = BTreeMap::<String, RoaringTreemap>::new();
 
-    while let Some(batch) = ct
-        .run_until_cancelled(stream.next())
-        .await
-        .ok_or(Error::Cancelled)?
+    while let Some(batch) = heartbeat
+        .run_with(
+            stream.next().instrument(info_span!("materialize.stream_next")),
+            &ct,
+        )
+        .await?
     {
         let batch = batch.map_err(|err| error_slot.unwrap_err(err))?;
         if batch.num_rows() == 0 {
@@ -143,61 +145,94 @@ pub async fn run(
             arrow_schema.clone(),
             batch.columns()[..num_table_cols].to_vec(),
         )?;
+        let batch_rows = data_batch.num_rows();
 
-        let (file_path, start_row) = ct
-            .run_until_cancelled(writer.write(data_batch))
-            .await
-            .ok_or(Error::Cancelled)??;
+        let (file_path, start_row) = heartbeat
+            .run_with(
+                writer
+                    .write(data_batch)
+                    .instrument(info_span!("materialize.write_data_file", batch.rows = batch_rows)),
+                &ct,
+            )
+            .await??;
         heartbeat.beat(&ct).await?;
         let key_slices: Vec<&[u8]> = (0..pk_col.len()).map(|row| pk_col.value(row)).collect();
-        let previous_locations = reader.locations(&key_slices, heartbeat, &ct).await?;
-
-        for (offset, (&key, previous)) in key_slices.iter().zip(previous_locations).enumerate() {
-            if let Some(previous) = previous {
-                stager.record_removed_row(previous.file_id);
-                deleted
-                    .entry(previous.file)
-                    .or_default()
-                    .insert(previous.row);
-            }
-            ct.run_until_cancelled(stager.push_row(
-                key.to_vec(),
-                file_path.clone(),
-                start_row + offset as u64,
+        let previous_locations = reader
+            .locations(&key_slices, heartbeat, &ct)
+            .instrument(info_span!(
+                "materialize.index_lookup",
+                keys.count = key_slices.len()
             ))
-            .await
-            .ok_or(Error::Cancelled)??;
-            if (offset + 1).is_multiple_of(STAGE_HEARTBEAT_INTERVAL) {
-                heartbeat.beat(&ct).await?;
+            .await?;
+
+        async {
+            for (offset, (&key, previous)) in key_slices.iter().zip(previous_locations).enumerate()
+            {
+                if let Some(previous) = previous {
+                    stager.record_removed_row(previous.file_id);
+                    deleted
+                        .entry(previous.file)
+                        .or_default()
+                        .insert(previous.row);
+                }
+                ct.run_until_cancelled(stager.push_row(
+                    key.to_vec(),
+                    file_path.clone(),
+                    start_row + offset as u64,
+                ))
+                .await
+                .ok_or(Error::Cancelled)??;
+                if (offset + 1).is_multiple_of(STAGE_HEARTBEAT_INTERVAL) {
+                    heartbeat.beat(&ct).await?;
+                }
             }
+            Ok::<_, Error>(())
         }
+        .instrument(info_span!(
+            "materialize.index_stage_rows",
+            rows.count = key_slices.len()
+        ))
+        .await?;
 
         heartbeat.beat(&ct).await?;
     }
 
-    let data_files = ct
-        .run_until_cancelled(writer.close())
-        .await
-        .ok_or(Error::Cancelled)??;
+    let data_files = heartbeat
+        .run_with(
+            writer
+                .close()
+                .instrument(info_span!("materialize.close_data_files")),
+            &ct,
+        )
+        .await??;
     heartbeat.beat(&ct).await?;
 
-    let deletion_vectors =
-        write_deletion_vectors(table, deleted, &reader, &mut stager, heartbeat, &rng, &ct).await?;
+    let deletion_vectors = heartbeat
+        .run_with(
+            write_deletion_vectors(table, deleted, &reader, &mut stager, heartbeat, &rng, &ct)
+                .instrument(info_span!("materialize.write_deletion_vectors")),
+            &ct,
+        )
+        .await??;
     drop(reader);
 
-    let result = ct
-        .run_until_cancelled(stager.finish_materialize(
-            MaterializationResult {
-                range,
-                schema_id,
-                data_files,
-                deletion_vectors,
-                index_delta: Some(token.attempt_id),
-            },
-            identifiers,
-        ))
-        .await
-        .ok_or(Error::Cancelled)??;
+    let result = heartbeat
+        .run_with(
+            stager
+                .finish_materialize(
+                    MaterializationResult {
+                        range,
+                        schema_id,
+                        data_files,
+                        deletion_vectors,
+                        index_delta: Some(token.attempt_id),
+                    },
+                    identifiers,
+                )
+                .instrument(info_span!("materialize.finish_index")),
+            &ct,
+        )
+        .await??;
 
     heartbeat.beat(&ct).await?;
 
