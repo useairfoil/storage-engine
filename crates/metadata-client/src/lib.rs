@@ -1,27 +1,40 @@
+mod catalog;
 mod heartbeat;
+mod in_process;
+#[cfg(feature = "test-util")]
+pub mod testing;
 mod wal;
 
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
+pub use catalog::{CatalogCache, CatalogCacheError, DEFAULT_CATALOG_CACHE_TTL};
 pub use heartbeat::Heartbeat;
 use iceberg::TableIdent;
+pub use in_process::InProcessMetadataClient;
 use reqwest::{Client, Response, StatusCode, Url};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
 use reqwest_tracing::TracingMiddleware;
 use se_common::clock::SystemClock;
+use se_metadata::http::{
+    CatalogPayload, ClaimTaskRequest, CompleteTaskRequest, FailTaskRequest, WalAppendRequest,
+    WalReadQuery,
+};
 pub use se_metadata::{
-    CatalogConfig, CatalogId, DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement,
-    IndexDelta, MaterializationInput, MaterializationResult, PreparedCommit,
-    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, ReconciliationInput, ReconciliationPlan,
-    RestCatalogConfig, TablePatch, Task, TaskAssignment, TaskAssignmentResponse, TaskFailureCode,
-    TaskRequest, TaskToken, VersionedDataFile, VersionedDeletionVector, WalDeletion, WalRange,
+    AcceptedIndexDelta, CatalogConfig, CatalogId, ClaimedTask, DataFileMetadata,
+    DeletionVectorMetadata, DeletionVectorReplacement, ExternalDataFile, IndexDelta,
+    IndexRebaseDelta, MaterializationResult, PendingRebase, PreparedCommit,
+    RECONCILIATION_ID_PROPERTY, REVISION_PROPERTY, RebaseRequest, RebaseResult,
+    ReconciliationInput, ReconciliationOutcome, ReconciliationPlan, RestCatalogConfig, TablePatch,
+    Task, TaskAssignment, TaskClaim, TaskCompletion, TaskFailureCode, TaskToken, VersionedDataFile,
+    VersionedDeletionVector, WalDeletion, WalRange,
+    http::{ClaimTaskResponse, ErrorBody, ErrorCode},
 };
 use se_wal::{BatchDescriptor, BatchMetadata};
-use serde::Deserialize;
+use serde::Serialize;
 use tracing::{Instrument, info_span, instrument};
 use uuid::Uuid;
-pub use wal::{WalClient, WalRequest};
+pub use wal::WalClient;
 
 #[derive(Clone)]
 pub struct HttpMetadataClient {
@@ -40,6 +53,13 @@ pub enum Error {
     #[error("metadata URL cannot be used as a base URL")]
     InvalidBaseUrl,
 
+    #[error("metadata server error ({status}, {code:?}): {message}")]
+    Server {
+        status: StatusCode,
+        code: ErrorCode,
+        message: String,
+    },
+
     #[error("task attempt is no longer active")]
     TaskFenced,
 
@@ -49,6 +69,12 @@ pub enum Error {
     #[error("reconciliation does not support data file removals")]
     UnsupportedReconciliation,
 
+    #[error("catalog not found")]
+    CatalogNotFound,
+
+    #[error("table UUID does not match tracked table")]
+    TableUuidMismatch,
+
     #[error("resource not found")]
     NotFound,
 
@@ -57,9 +83,6 @@ pub enum Error {
 
     #[error("table is unavailable: {0}")]
     TableUnavailable(TableIdent),
-
-    #[error("table update conflicts with current state")]
-    TableConflict,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -84,14 +107,8 @@ pub trait MetadataClient: Send + Sync {
         patch: TablePatch,
     ) -> Result<()>;
 
-    /// Claims work or returns this worker session's existing live assignment.
-    async fn claim_task(&self, worker_id: Uuid) -> Result<Option<TaskAssignmentResponse>>;
-
-    /// Confirms file deletion and removes the table's persisted metadata.
-    async fn complete_delete_table(&self, token: TaskToken) -> Result<()>;
-
-    /// Confirms deletion of the assigned retained WAL objects.
-    async fn complete_wal_cleanup(&self, token: TaskToken) -> Result<()>;
+    /// Claims work with its input or returns this worker session's existing live claim.
+    async fn claim_task(&self, worker_id: Uuid) -> Result<Option<ClaimTaskResponse>>;
 
     /// Creates a progress handle that renews the lease after half its timeout has elapsed.
     fn heartbeat_task(
@@ -101,26 +118,8 @@ pub trait MetadataClient: Send + Sync {
         clock: Arc<dyn SystemClock>,
     ) -> Heartbeat;
 
-    /// Accepts materialization with atomic WAL acknowledgment, allowing exact completion retries.
-    async fn complete_materialization(
-        &self,
-        token: TaskToken,
-        result: MaterializationResult,
-    ) -> Result<()>;
-
-    /// Reads accepted index deltas preceding the active materialization range.
-    async fn materialization_input(
-        &self,
-        token: TaskToken,
-        applied_through: u64,
-    ) -> Result<MaterializationInput>;
-
-    /// Reads the pinned reconciliation input and any already prepared commit.
-    async fn reconciliation_input(&self, token: TaskToken) -> Result<ReconciliationInput>;
-
-    /// Submits prepared metadata for durable conditional publication and confirmation.
-    async fn complete_reconciliation(&self, token: TaskToken, commit: PreparedCommit)
-    -> Result<()>;
+    /// Completes an active task attempt with its variant-specific outcome.
+    async fn complete_task(&self, token: TaskToken, completion: TaskCompletion) -> Result<()>;
 
     /// Releases an assignment for delayed retry with its classified failure code.
     async fn fail_task(&self, token: TaskToken, failure: TaskFailureCode) -> Result<()>;
@@ -144,12 +143,6 @@ pub trait MetadataClient: Send + Sync {
     ) -> se_wal::Result<Vec<BatchDescriptor>>;
 }
 
-#[derive(Deserialize)]
-struct CatalogResponse {
-    #[serde(flatten)]
-    config: CatalogConfig,
-}
-
 impl From<reqwest_middleware::Error> for Error {
     fn from(error: reqwest_middleware::Error) -> Self {
         match error {
@@ -170,54 +163,28 @@ impl HttpMetadataClient {
         }
     }
 
-    async fn task_request(&self, request: TaskRequest) -> Result<Response> {
+    async fn post_task<B: Serialize>(&self, action: &str, body: &B) -> Result<Response> {
         let mut url = self.base_url.clone();
         url.path_segments_mut()
             .map_err(|_| Error::InvalidBaseUrl)?
             .pop_if_empty()
-            .push("tasks");
-        let response = self.client.post(url).json(&request).send().await?;
-        match response.status() {
-            StatusCode::CONFLICT => return Err(Error::TaskFenced),
-            StatusCode::PRECONDITION_FAILED => return Err(Error::ReconciliationConflict),
-            StatusCode::UNPROCESSABLE_ENTITY => return Err(Error::UnsupportedReconciliation),
-            StatusCode::NOT_FOUND => return Err(Error::NotFound),
-            _ => {}
-        }
-        Ok(response.error_for_status()?)
+            .push("tasks")
+            .push(action);
+        let response = self.client.post(url).json(body).send().await?;
+        map_metadata_response(response).await
     }
 
-    async fn wal_request(
-        &self,
-        catalog_id: &CatalogId,
-        table_uuid: Uuid,
-        request: WalRequest,
-    ) -> se_wal::Result<Response> {
+    fn table_url(&self, catalog_id: &CatalogId, table_uuid: Uuid, leaf: &str) -> Result<Url> {
         let mut url = self.base_url.clone();
         url.path_segments_mut()
-            .map_err(|_| se_wal::Error::Commit(Error::InvalidBaseUrl.to_string()))?
+            .map_err(|_| Error::InvalidBaseUrl)?
             .pop_if_empty()
             .push("catalogs")
             .push(&catalog_id.to_string())
             .push("by-uuid")
             .push(&table_uuid.to_string())
-            .push("wal");
-        let response = self
-            .client
-            .post(url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
-        if matches!(
-            response.status(),
-            StatusCode::CONFLICT | StatusCode::NOT_FOUND
-        ) {
-            return Err(se_wal::Error::Fenced);
-        }
-        response
-            .error_for_status()
-            .map_err(|error| se_wal::Error::Commit(error.to_string()))
+            .push(leaf);
+        Ok(url)
     }
 }
 
@@ -234,13 +201,17 @@ impl MetadataClient for HttpMetadataClient {
             .push(&id.to_string());
 
         let response = self.client.get(url).send().await?;
-        if response.status() == StatusCode::NOT_FOUND {
+        if response.status().is_success() {
+            let catalog: CatalogPayload = response.json().await?;
+            return Ok(Some(catalog.config));
+        }
+
+        let (status, body) = read_error(response).await?;
+        if body.code == ErrorCode::CatalogNotFound {
             return Ok(None);
         }
 
-        let catalog: CatalogResponse = response.error_for_status()?.json().await?;
-
-        Ok(Some(catalog.config))
+        Err(map_error(status, body))
     }
 
     /// Resolves a table through the metadata service, which records its UUID/name binding.
@@ -261,14 +232,12 @@ impl MetadataClient for HttpMetadataClient {
             .push(table.name());
 
         let response = self.client.get(url).send().await?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Err(Error::TableNotFound(table.clone()));
-        }
-        if response.status() == StatusCode::CONFLICT {
-            return Err(Error::TableUnavailable(table.clone()));
+        if response.status().is_success() {
+            return Ok(response.json().await?);
         }
 
-        Ok(response.error_for_status()?.json().await?)
+        let (status, body) = read_error(response).await?;
+        Err(map_resolve_error(table, status, body))
     }
 
     #[instrument(name = "metadata_client.update_table", skip_all, fields(catalog.id = %catalog_id, table.uuid = %table_uuid, table.ident = %patch.table_ident), err)]
@@ -288,59 +257,17 @@ impl MetadataClient for HttpMetadataClient {
             .push(&table_uuid.to_string());
 
         let response = self.client.patch(url).json(&patch).send().await?;
-        match response.status() {
-            StatusCode::NOT_FOUND => return Err(Error::NotFound),
-            StatusCode::CONFLICT => return Err(Error::TableConflict),
-            _ => {}
-        }
-
-        response.error_for_status()?;
+        map_metadata_response(response).await?;
         Ok(())
     }
 
     #[instrument(name = "metadata_client.claim_task", skip_all, fields(worker.id = %worker_id), err)]
-    async fn claim_task(&self, worker_id: Uuid) -> Result<Option<TaskAssignmentResponse>> {
+    async fn claim_task(&self, worker_id: Uuid) -> Result<Option<ClaimTaskResponse>> {
         Ok(self
-            .task_request(TaskRequest::Claim { worker_id })
+            .post_task("claim", &ClaimTaskRequest { worker_id })
             .await?
             .json()
             .await?)
-    }
-
-    #[instrument(
-        name = "metadata_client.complete_delete_table",
-        skip_all,
-        fields(
-            catalog.id = %token.catalog_id,
-            table.uuid = %token.table_uuid,
-            table.ident = %token.table_ident,
-            worker.id = %token.worker_id,
-            attempt.id = %token.attempt_id,
-        ),
-        err
-    )]
-    async fn complete_delete_table(&self, token: TaskToken) -> Result<()> {
-        self.task_request(TaskRequest::CompleteDeleteTable { token })
-            .await?;
-        Ok(())
-    }
-
-    #[instrument(
-        name = "metadata_client.complete_wal_cleanup",
-        skip_all,
-        fields(
-            catalog.id = %token.catalog_id,
-            table.uuid = %token.table_uuid,
-            table.ident = %token.table_ident,
-            worker.id = %token.worker_id,
-            attempt.id = %token.attempt_id,
-        ),
-        err
-    )]
-    async fn complete_wal_cleanup(&self, token: TaskToken) -> Result<()> {
-        self.task_request(TaskRequest::CompleteWalCleanup { token })
-            .await?;
-        Ok(())
     }
 
     fn heartbeat_task(
@@ -350,43 +277,14 @@ impl MetadataClient for HttpMetadataClient {
         clock: Arc<dyn SystemClock>,
     ) -> Heartbeat {
         let client = self.clone();
-        let last_beat = Arc::new(tokio::sync::Mutex::new(clock.now()));
-        Heartbeat::new(move || {
+        throttled_heartbeat(token, timeout, clock, move |token| {
             let client = client.clone();
-            let token = token.clone();
-            let clock = clock.clone();
-            let last_beat = last_beat.clone();
-
-            async move {
-                let mut last_beat = last_beat.lock().await;
-                let now = clock.now();
-                if (now - *last_beat).to_std().unwrap_or_default() <= timeout / 2 {
-                    return Ok(());
-                }
-                let span = info_span!(
-                    "metadata_client.heartbeat_task",
-                    catalog.id = %token.catalog_id,
-                    table.uuid = %token.table_uuid,
-                    table.ident = %token.table_ident,
-                    worker.id = %token.worker_id,
-                    attempt.id = %token.attempt_id,
-                );
-                async move {
-                    client
-                        .task_request(TaskRequest::Heartbeat { token })
-                        .await
-                        .inspect_err(|error| tracing::error!(%error))
-                }
-                .instrument(span)
-                .await?;
-                *last_beat = now;
-                Ok(())
-            }
+            async move { client.post_task("heartbeat", &token).await.map(|_| ()) }
         })
     }
 
     #[instrument(
-        name = "metadata_client.complete_materialization",
+        name = "metadata_client.complete_task",
         skip_all,
         fields(
             catalog.id = %token.catalog_id,
@@ -394,18 +292,11 @@ impl MetadataClient for HttpMetadataClient {
             table.ident = %token.table_ident,
             worker.id = %token.worker_id,
             attempt.id = %token.attempt_id,
-            args.schema_id = result.schema_id,
-            args.range.start = result.range.start,
-            args.range.end = result.range.end,
         ),
         err
     )]
-    async fn complete_materialization(
-        &self,
-        token: TaskToken,
-        result: MaterializationResult,
-    ) -> Result<()> {
-        self.task_request(TaskRequest::CompleteMaterialization { token, result })
+    async fn complete_task(&self, token: TaskToken, completion: TaskCompletion) -> Result<()> {
+        self.post_task("complete", &CompleteTaskRequest { token, completion })
             .await?;
         Ok(())
     }
@@ -423,80 +314,7 @@ impl MetadataClient for HttpMetadataClient {
         err
     )]
     async fn fail_task(&self, token: TaskToken, failure: TaskFailureCode) -> Result<()> {
-        self.task_request(TaskRequest::Fail {
-            token,
-            failure: Some(failure),
-        })
-        .await?;
-        Ok(())
-    }
-
-    #[instrument(
-        name = "metadata_client.materialization_input",
-        skip_all,
-        fields(
-            catalog.id = %token.catalog_id,
-            table.uuid = %token.table_uuid,
-            table.ident = %token.table_ident,
-            worker.id = %token.worker_id,
-            attempt.id = %token.attempt_id,
-            args.applied_through = applied_through,
-        ),
-        err
-    )]
-    async fn materialization_input(
-        &self,
-        token: TaskToken,
-        applied_through: u64,
-    ) -> Result<MaterializationInput> {
-        Ok(self
-            .task_request(TaskRequest::MaterializationInput {
-                token,
-                applied_through,
-            })
-            .await?
-            .json()
-            .await?)
-    }
-
-    #[instrument(
-        name = "metadata_client.reconciliation_input",
-        skip_all,
-        fields(
-            catalog.id = %token.catalog_id,
-            table.uuid = %token.table_uuid,
-            table.ident = %token.table_ident,
-            worker.id = %token.worker_id,
-            attempt.id = %token.attempt_id,
-        ),
-        err
-    )]
-    async fn reconciliation_input(&self, token: TaskToken) -> Result<ReconciliationInput> {
-        Ok(self
-            .task_request(TaskRequest::ReconciliationInput { token })
-            .await?
-            .json()
-            .await?)
-    }
-
-    #[instrument(
-        name = "metadata_client.complete_reconciliation",
-        skip_all,
-        fields(
-            catalog.id = %token.catalog_id,
-            table.uuid = %token.table_uuid,
-            table.ident = %token.table_ident,
-            worker.id = %token.worker_id,
-            attempt.id = %token.attempt_id,
-        ),
-        err
-    )]
-    async fn complete_reconciliation(
-        &self,
-        token: TaskToken,
-        commit: PreparedCommit,
-    ) -> Result<()> {
-        self.task_request(TaskRequest::CompleteReconciliation { token, commit })
+        self.post_task("fail", &FailTaskRequest { token, failure })
             .await?;
         Ok(())
     }
@@ -520,15 +338,21 @@ impl MetadataClient for HttpMetadataClient {
         table_ident: &TableIdent,
         batch: BatchMetadata,
     ) -> se_wal::Result<()> {
-        self.wal_request(
-            catalog_id,
-            table_uuid,
-            WalRequest::Commit {
+        let url = self
+            .table_url(catalog_id, table_uuid, "wal")
+            .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
+        let response = self
+            .client
+            .post(url)
+            .json(&WalAppendRequest {
                 table_ident: table_ident.clone(),
                 batch,
-            },
-        )
-        .await?;
+            })
+            .send()
+            .await
+            .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
+
+        map_wal_response(response).await?;
         Ok(())
     }
 
@@ -550,14 +374,139 @@ impl MetadataClient for HttpMetadataClient {
         sequence: Option<u64>,
         max: usize,
     ) -> se_wal::Result<Vec<BatchDescriptor>> {
-        self.wal_request(
-            catalog_id,
-            table_uuid,
-            WalRequest::ReadAfter { sequence, max },
-        )
-        .await?
+        let query = WalReadQuery { sequence, max };
+        let mut url = self
+            .table_url(catalog_id, table_uuid, "wal")
+            .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
+        url.query_pairs_mut().extend_pairs(query.to_pairs());
+        let response = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
+
+        map_wal_response(response)
+            .await?
+            .json()
+            .await
+            .map_err(|error| se_wal::Error::Commit(error.to_string()))
+    }
+}
+
+pub(crate) fn throttled_heartbeat<F, Fut>(
+    token: TaskToken,
+    timeout: Duration,
+    clock: Arc<dyn SystemClock>,
+    send: F,
+) -> Heartbeat
+where
+    F: Fn(TaskToken) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    let send = Arc::new(send);
+    let last_beat = Arc::new(tokio::sync::Mutex::new(clock.now()));
+    Heartbeat::new(move || {
+        let send = send.clone();
+        let token = token.clone();
+        let clock = clock.clone();
+        let last_beat = last_beat.clone();
+
+        async move {
+            let mut last_beat = last_beat.lock().await;
+            let now = clock.now();
+            if (now - *last_beat).to_std().unwrap_or_default() <= timeout / 2 {
+                return Ok(());
+            }
+            let span = info_span!(
+                "metadata_client.heartbeat_task",
+                catalog.id = %token.catalog_id,
+                table.uuid = %token.table_uuid,
+                table.ident = %token.table_ident,
+                worker.id = %token.worker_id,
+                attempt.id = %token.attempt_id,
+            );
+            async move {
+                send(token)
+                    .await
+                    .inspect_err(|error| tracing::error!(%error))
+            }
+            .instrument(span)
+            .await?;
+            *last_beat = now;
+            Ok(())
+        }
+    })
+}
+
+async fn read_error(response: Response) -> Result<(StatusCode, ErrorBody)> {
+    let status = response.status();
+    let body = response.json().await?;
+    Ok((status, body))
+}
+
+pub(crate) fn map_resolve_error(table: &TableIdent, status: StatusCode, body: ErrorBody) -> Error {
+    match body.code {
+        ErrorCode::CatalogNotFound => Error::CatalogNotFound,
+        ErrorCode::TableNotFound | ErrorCode::TableNotResolved => {
+            Error::TableNotFound(table.clone())
+        }
+        ErrorCode::TableDeleting
+        | ErrorCode::TableHalted
+        | ErrorCode::TableUuidMismatch
+        | ErrorCode::TableIdentMismatch => Error::TableUnavailable(table.clone()),
+        _ => map_error(status, body),
+    }
+}
+
+pub(crate) fn map_error(status: StatusCode, body: ErrorBody) -> Error {
+    match body.code {
+        ErrorCode::TaskFenced => Error::TaskFenced,
+        ErrorCode::ReconciliationConflict => Error::ReconciliationConflict,
+        ErrorCode::UnsupportedReconciliation => Error::UnsupportedReconciliation,
+        ErrorCode::CatalogNotFound => Error::CatalogNotFound,
+        ErrorCode::TableUuidMismatch => Error::TableUuidMismatch,
+        ErrorCode::TableNotFound | ErrorCode::TableNotResolved => Error::NotFound,
+        code => Error::Server {
+            status,
+            code,
+            message: body.error,
+        },
+    }
+}
+
+async fn map_metadata_response(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    let (status, body) = read_error(response).await?;
+    Err(map_error(status, body))
+}
+
+pub(crate) fn map_wal_error(body: ErrorBody) -> se_wal::Error {
+    match body.code {
+        ErrorCode::TableDeleting
+        | ErrorCode::TableHalted
+        | ErrorCode::TableIdentMismatch
+        | ErrorCode::TableUuidMismatch
+        | ErrorCode::TableNotResolved
+        | ErrorCode::TableNotFound
+        | ErrorCode::CatalogNotFound
+        | ErrorCode::TaskFenced => se_wal::Error::Fenced,
+        _ => se_wal::Error::Commit(body.error),
+    }
+}
+
+async fn map_wal_response(response: Response) -> se_wal::Result<Response> {
+    if response.status().is_success() {
+        return Ok(response);
+    }
+
+    let body: ErrorBody = response
         .json()
         .await
-        .map_err(|error| se_wal::Error::Commit(error.to_string()))
-    }
+        .map_err(|error| se_wal::Error::Commit(error.to_string()))?;
+
+    Err(map_wal_error(body))
 }

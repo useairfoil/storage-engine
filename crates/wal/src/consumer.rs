@@ -9,14 +9,8 @@ use crate::{BatchDescriptor, BatchMetadata, Error, Result};
 
 #[async_trait]
 pub trait BatchRead: Send + Sync {
-    /// Claims a reader epoch, fencing acknowledgments from previous readers of this WAL.
-    async fn claim_reader(&self) -> Result<u64>;
-
     /// Returns up to `max` committed descriptors in sequence order after the supplied sequence.
     async fn read_after(&self, sequence: Option<u64>, max: usize) -> Result<Vec<BatchDescriptor>>;
-
-    /// Idempotently removes batches through a committed sequence if the epoch is current.
-    async fn ack_through(&self, epoch: u64, sequence: u64) -> Result<()>;
 }
 
 #[derive(Debug)]
@@ -26,12 +20,10 @@ pub struct ConsumedBatch {
     pub metadata: BatchMetadata,
 }
 
-pub struct Consumer {
+pub struct ReadOnlyConsumer {
     wal: Arc<dyn BatchRead>,
-    epoch: Option<u64>,
     fetch_handle: ConsumerFetchHandle,
     last_handed_out_sequence: Option<u64>,
-    last_acked_sequence: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -39,39 +31,17 @@ pub struct ConsumerFetchHandle {
     object_store: Arc<dyn ObjectStore>,
 }
 
-impl Consumer {
-    /// Claims a reader epoch and reconciles batches through the last acknowledged sequence.
-    pub async fn new(
-        wal: Arc<dyn BatchRead>,
-        object_store: Arc<dyn ObjectStore>,
-        last_acked_sequence: Option<u64>,
-    ) -> Result<Self> {
-        let epoch = wal.claim_reader().await?;
-        if let Some(sequence) = last_acked_sequence {
-            wal.ack_through(epoch, sequence).await?;
-        }
-
-        Ok(Self {
-            wal,
-            epoch: Some(epoch),
-            fetch_handle: ConsumerFetchHandle { object_store },
-            last_handed_out_sequence: last_acked_sequence,
-            last_acked_sequence,
-        })
-    }
-
-    /// Creates a non-fencing consumer that cannot acknowledge batches.
-    pub fn new_read_only(
+impl ReadOnlyConsumer {
+    /// Creates a non-fencing consumer that reads descriptors without acknowledging batches.
+    pub fn new(
         wal: Arc<dyn BatchRead>,
         object_store: Arc<dyn ObjectStore>,
         last_sequence: Option<u64>,
     ) -> Self {
         Self {
             wal,
-            epoch: None,
             fetch_handle: ConsumerFetchHandle { object_store },
             last_handed_out_sequence: last_sequence,
-            last_acked_sequence: None,
         }
     }
 
@@ -95,31 +65,6 @@ impl Consumer {
     /// Returns an independent handle for fetching descriptors concurrently.
     pub fn fetch_handle(&self) -> ConsumerFetchHandle {
         self.fetch_handle.clone()
-    }
-
-    /// Acknowledges a strictly increasing sequence after the WAL accepts the acknowledgment.
-    pub async fn ack_through(&mut self, sequence: u64) -> Result<()> {
-        let epoch = self.epoch.ok_or_else(|| {
-            Error::InvalidInput("read-only consumer cannot acknowledge batches".into())
-        })?;
-
-        if let Some(last) = self.last_acked_sequence
-            && sequence <= last
-        {
-            return Err(Error::InvalidInput(format!(
-                "non-monotonic ack_through: last_acked={last}, requested={sequence}"
-            )));
-        }
-
-        self.wal.ack_through(epoch, sequence).await?;
-        self.last_acked_sequence = Some(sequence);
-
-        Ok(())
-    }
-
-    /// Closes the consumer without acknowledging unread or unprocessed batches.
-    pub async fn close(self) -> Result<()> {
-        Ok(())
     }
 }
 

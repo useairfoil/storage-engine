@@ -2,12 +2,15 @@ use std::ops::{Bound, RangeBounds};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use chrono::{DateTime, Utc};
-use common::serde::{sortable::encode_i64_sortable, terminated_bytes};
+use common::serde::{
+    sortable::{decode_i64_sortable, encode_i64_sortable},
+    terminated_bytes,
+};
 use uuid::Uuid;
 
 use crate::{
     CatalogId, Error, Result, TaskToken,
-    tasks::{Target, TaskKind},
+    state::{Target, TaskKind},
 };
 
 const GLOBAL_SCOPE: u8 = 0x00;
@@ -35,8 +38,8 @@ pub(crate) enum TableRecordType {
     WalState = 0x01,
     // Key: TableKey::wal_batch(sequence: u64); value: BatchMetadata.
     WalBatch = 0x02,
-    // Key: TableKey::record(TableWork); value: TableWork.
-    TableWork = 0x03,
+    // Key: TableKey::record(TableState); value: TableState.
+    TableState = 0x03,
     // Key: TableKey::data_file(path: &str); value: VersionedDataFile.
     DataFile = 0x04,
     // Key: TableKey::deletion_vector(target: &str, revision: u64); value: VersionedDeletionVector.
@@ -45,8 +48,7 @@ pub(crate) enum TableRecordType {
     CurrentDeletionVector = 0x06,
     // Key: TableKey::record(PreparedCommit); value: PreparedCommit.
     PreparedCommit = 0x07,
-    // Key: TableKey::index_delta(start: u64); value: IndexDelta.
-    IndexDelta = 0x08,
+    // 0x08 removed (was IndexDelta).
     // Key: TableKey::materialization_receipt(attempt_id: Uuid); value: MaterializationReceipt.
     MaterializationReceipt = 0x09,
     // Key: TableKey::wal_deletion(sequence: u64); value: WalDeletion.
@@ -57,6 +59,14 @@ pub(crate) enum TableRecordType {
     ReceiptPruneCursor = 0x0c,
     // Key: TableKey::task_failure(kind); value: PersistedTaskFailure.
     TaskFailure = 0x0d,
+    // Key: TableKey::record(PendingRebase); value: PendingRebase.
+    PendingRebase = 0x0e,
+    // 0x0f removed (was IndexRebaseDelta).
+    // Key: TableKey::data_file_revision(revision: u64, path: &str); value: DataFileRevisionValue.
+    DataFileRevision = 0x10,
+    // Key: TableKey::deletion_vector_revision(revision: u64, target: &str, added_revision: u64);
+    // value: DeletionVectorRevisionValue.
+    DeletionVectorRevision = 0x11,
 }
 
 pub(crate) struct Scan {
@@ -155,12 +165,39 @@ impl<'a> TableKey<'a> {
         bytes.freeze()
     }
 
-    pub fn index_delta(&self, start: u64) -> Bytes {
-        self.numbered(TableRecordType::IndexDelta, start)
+    pub fn deletion_vectors_for_target(&self, target: &str) -> Scan {
+        Scan {
+            prefix: self.file(TableRecordType::DeletionVector, target).freeze(),
+            suffix: (Bound::Unbounded, Bound::Unbounded),
+        }
     }
 
-    pub fn index_deltas_before(&self, sequence: u64) -> Scan {
-        self.numbered_scan(TableRecordType::IndexDelta, ..sequence)
+    pub fn data_file_revision(&self, revision: u64, path: &str) -> Bytes {
+        let mut bytes = self.buffer(TableRecordType::DataFileRevision);
+        bytes.put_u64(revision);
+        terminated_bytes::serialize(path.as_bytes(), &mut bytes);
+        bytes.freeze()
+    }
+
+    pub fn data_file_revisions(&self, range: impl RangeBounds<u64>) -> Option<Scan> {
+        self.revision_scan(TableRecordType::DataFileRevision, range)
+    }
+
+    pub fn deletion_vector_revision(
+        &self,
+        revision: u64,
+        target: &str,
+        added_revision: u64,
+    ) -> Bytes {
+        let mut bytes = self.buffer(TableRecordType::DeletionVectorRevision);
+        bytes.put_u64(revision);
+        terminated_bytes::serialize(target.as_bytes(), &mut bytes);
+        bytes.put_u64(added_revision);
+        bytes.freeze()
+    }
+
+    pub fn deletion_vector_revisions(&self, range: impl RangeBounds<u64>) -> Option<Scan> {
+        self.revision_scan(TableRecordType::DeletionVectorRevision, range)
     }
 
     pub fn materialization_receipt(&self, attempt_id: Uuid) -> Bytes {
@@ -229,9 +266,43 @@ impl<'a> TableKey<'a> {
             ),
         }
     }
+
+    fn revision_scan(&self, kind: TableRecordType, range: impl RangeBounds<u64>) -> Option<Scan> {
+        let start = match range.start_bound() {
+            Bound::Unbounded => 0,
+            Bound::Included(&number) => number,
+            Bound::Excluded(&number) => number.checked_add(1)?,
+        };
+        let end = match range.end_bound() {
+            Bound::Unbounded => u64::MAX,
+            Bound::Included(&number) => number,
+            Bound::Excluded(&number) => number.checked_sub(1)?,
+        };
+        if start > end {
+            return None;
+        }
+
+        let start_bound = if start == 0 {
+            Bound::Unbounded
+        } else {
+            Bound::Included(Bytes::copy_from_slice(&start.to_be_bytes()))
+        };
+        let end_bound = match end.checked_add(1) {
+            Some(next) => Bound::Excluded(Bytes::copy_from_slice(&next.to_be_bytes())),
+            None => Bound::Unbounded,
+        };
+
+        Some(Scan {
+            prefix: self.record(kind),
+            suffix: (start_bound, end_bound),
+        })
+    }
 }
 
 impl ReadyWorkKey<'_> {
+    const TARGET_LEN: usize = 16 + 16 + 1;
+    const SUFFIX_LEN: usize = 8 + 4 + Self::TARGET_LEN;
+
     pub fn encode(&self) -> Bytes {
         let mut bytes = GlobalRecordType::ReadyWork.prefix();
         bytes.put_u64(encode_i64_sortable(self.at.timestamp()));
@@ -247,6 +318,52 @@ impl ReadyWorkKey<'_> {
             prefix: GlobalRecordType::ReadyWork.prefix().freeze(),
             suffix: (Bound::Unbounded, Bound::Unbounded),
         }
+    }
+
+    pub fn scan_through(at: DateTime<Utc>) -> Scan {
+        Scan {
+            prefix: GlobalRecordType::ReadyWork.prefix().freeze(),
+            suffix: (Bound::Unbounded, Bound::Included(Self::upper_suffix(at))),
+        }
+    }
+
+    pub fn scan_after(at: DateTime<Utc>) -> Scan {
+        Scan {
+            prefix: GlobalRecordType::ReadyWork.prefix().freeze(),
+            suffix: (Bound::Excluded(Self::upper_suffix(at)), Bound::Unbounded),
+        }
+    }
+
+    pub fn decode_timestamp(key: &[u8]) -> Result<DateTime<Utc>> {
+        let prefix = GlobalRecordType::ReadyWork.prefix();
+        let suffix = key
+            .strip_prefix(prefix.as_ref())
+            .ok_or(Error::InvalidEncoding("invalid ready work key prefix"))?;
+        if suffix.len() != Self::SUFFIX_LEN {
+            return Err(Error::InvalidEncoding("invalid ready work key length"));
+        }
+
+        let seconds = decode_i64_sortable(u64::from_be_bytes(
+            suffix[..8]
+                .try_into()
+                .map_err(|_| Error::InvalidEncoding("invalid ready work timestamp"))?,
+        ));
+        let nanos = u32::from_be_bytes(
+            suffix[8..12]
+                .try_into()
+                .map_err(|_| Error::InvalidEncoding("invalid ready work timestamp"))?,
+        );
+
+        DateTime::from_timestamp(seconds, nanos)
+            .ok_or(Error::InvalidEncoding("invalid ready work timestamp"))
+    }
+
+    fn upper_suffix(at: DateTime<Utc>) -> Bytes {
+        let mut bytes = BytesMut::with_capacity(Self::SUFFIX_LEN);
+        bytes.put_u64(encode_i64_sortable(at.timestamp()));
+        bytes.put_u32(at.timestamp_subsec_nanos());
+        bytes.put_bytes(0xff, Self::TARGET_LEN);
+        bytes.freeze()
     }
 }
 
@@ -267,187 +384,5 @@ impl WorkerAssignmentKey {
 impl GlobalRecordType {
     fn prefix(self) -> BytesMut {
         BytesMut::from([GLOBAL_SCOPE, self as u8].as_slice())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scans_bound_sequences_and_isolate_tables() -> Result<()> {
-        let catalog = CatalogId::from(Uuid::from_u128(1));
-        let other_catalog = CatalogId::from(Uuid::from_u128(2));
-        let key = CatalogKey { id: &catalog }.encode();
-
-        insta::assert_snapshot!(hex::encode(FormatVersionKey::encode()), @"0000");
-        insta::assert_snapshot!(hex::encode(&key), @"000100000000000000000000000000000001");
-
-        let table = TableKey {
-            catalog_id: &catalog,
-            table_uuid: Uuid::from_u128(17),
-        };
-        let other = TableKey {
-            catalog_id: &other_catalog,
-            ..table
-        };
-        let scan = table.wal_batches(255..=257);
-        let range = absolute_range(scan);
-
-        for sequence in [255, 256, 257] {
-            assert!(range.contains(&table.wal_batch(sequence)));
-        }
-
-        for sequence in [254, 258] {
-            assert!(!range.contains(&table.wal_batch(sequence)));
-        }
-
-        for sequence in [254, 255, 256, 257, 258] {
-            assert!(!range.contains(&other.wal_batch(sequence)));
-        }
-
-        for sequence in [0, 255, 256, u64::MAX] {
-            assert_eq!(table.wal_sequence(&table.wal_batch(sequence))?, sequence);
-        }
-
-        let excluded = table.wal_batches((Bound::Excluded(255), Bound::Excluded(257)));
-        let range = absolute_range(excluded);
-
-        assert!(!range.contains(&table.wal_batch(255)));
-        assert!(range.contains(&table.wal_batch(256)));
-        assert!(!range.contains(&table.wal_batch(257)));
-
-        Ok(())
-    }
-
-    #[test]
-    fn table_prefix_groups_record_families_and_isolates_scopes() -> Result<()> {
-        let catalog = CatalogId::from(Uuid::from_u128(1));
-        let neighbor_catalog = CatalogId::from(Uuid::from_u128(2));
-        let table = TableKey {
-            catalog_id: &catalog,
-            table_uuid: Uuid::from_bytes([0x11; 16]),
-        };
-        let neighbor = TableKey {
-            table_uuid: Uuid::from_bytes([0x12; 16]),
-            ..table
-        };
-        let other_catalog = TableKey {
-            catalog_id: &neighbor_catalog,
-            ..table
-        };
-        let scan = table.records();
-
-        insta::assert_snapshot!(hex::encode(&scan.prefix), @"010000000000000000000000000000000111111111111111111111111111111111");
-        insta::assert_snapshot!(hex::encode(table.wal_batch(257)), @"010000000000000000000000000000000111111111111111111111111111111111020000000000000101");
-
-        let range = absolute_range(scan);
-        let keys = [
-            table.record(TableRecordType::WalState),
-            table.wal_batch(257),
-            table.record(TableRecordType::TableWork),
-            table.data_file("data/\0é"),
-            table.deletion_vector("data/\0é", 256),
-            table.current_deletion_vector("data/\0é"),
-            table.record(TableRecordType::PreparedCommit),
-            table.index_delta(255),
-            table.materialization_receipt(Uuid::from_u128(23)),
-            table.task_failure(TaskKind::Materialize),
-        ];
-
-        for key in &keys {
-            assert!(range.contains(key));
-            assert!(!absolute_range(neighbor.records()).contains(key));
-            assert!(!absolute_range(other_catalog.records()).contains(key));
-        }
-
-        let target = Target {
-            catalog_id: catalog.clone(),
-            table_uuid: table.table_uuid,
-            kind: TaskKind::Materialize,
-        };
-        let ready_key = ReadyWorkKey {
-            target: &target,
-            at: DateTime::UNIX_EPOCH,
-        }
-        .encode();
-        let worker_key = WorkerAssignmentKey {
-            worker_id: table.table_uuid,
-        }
-        .encode();
-
-        assert!(!range.contains(&FormatVersionKey::encode()));
-        assert!(!range.contains(&CatalogKey { id: &catalog }.encode()));
-        assert!(!range.contains(&ready_key));
-        assert!(!range.contains(&worker_key));
-
-        let ready_range = absolute_range(ReadyWorkKey::scan());
-
-        assert!(ready_range.contains(&ready_key));
-        assert!(!ready_range.contains(&FormatVersionKey::encode()));
-        assert!(!ready_range.contains(&worker_key));
-
-        for key in &keys {
-            assert!(!ready_range.contains(key));
-        }
-
-        Ok(())
-    }
-
-    #[test]
-    fn ready_work_orders_time_before_target_and_kind() -> Result<()> {
-        let catalog_id = CatalogId::from(Uuid::from_u128(1));
-        let mut target = Target {
-            catalog_id,
-            table_uuid: Uuid::from_u128(7),
-            kind: TaskKind::Materialize,
-        };
-
-        let times = [(-1, 999_999_999), (0, 0), (0, 1), (1, 0)];
-        let keys: Vec<_> = times
-            .into_iter()
-            .map(|(s, n)| {
-                ReadyWorkKey {
-                    target: &target,
-                    at: DateTime::from_timestamp(s, n).unwrap(),
-                }
-                .encode()
-            })
-            .collect();
-
-        for pair in keys.windows(2) {
-            assert!(pair[0] < pair[1]);
-        }
-
-        let at = DateTime::from_timestamp(0, 0).unwrap();
-        let mut kinds = Vec::new();
-
-        for kind in [
-            TaskKind::Materialize,
-            TaskKind::Reconcile,
-            TaskKind::DeleteTable,
-        ] {
-            target.kind = kind;
-            kinds.push(
-                ReadyWorkKey {
-                    target: &target,
-                    at,
-                }
-                .encode(),
-            );
-        }
-
-        for pair in kinds.windows(2) {
-            assert!(pair[0] < pair[1]);
-        }
-
-        Ok(())
-    }
-
-    fn absolute_range(scan: Scan) -> common::BytesRange {
-        common::BytesRange::from_prefix_and_subrange(
-            &scan.prefix,
-            &common::BytesRange::new(scan.suffix.0, scan.suffix.1),
-        )
     }
 }

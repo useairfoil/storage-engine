@@ -1,19 +1,18 @@
-use std::sync::Arc;
-
 use iceberg::{TableIdent, spec::TableMetadata};
-use se_iceberg::storage::ObjectStoreStorageFactory;
 use serde::{Deserialize, Serialize};
-use slatedb::{DbTransaction, ErrorKind, IsolationLevel};
+use slatedb::DbTransaction;
 use tracing::{info, instrument};
 use uuid::Uuid;
 
 use crate::{
-    BatchDescriptor, CatalogId, Error, IndexDelta, Metadata, PreparedCommit, Result,
-    VersionedDataFile, VersionedDeletionVector,
-    encoding::{
-        ReadyWorkKey, TableKey, TableRecordType, WalStateValue, WorkerAssignmentKey, decode, encode,
+    BatchDescriptor, CatalogId, Error, Metadata, PendingRebase, PreparedCommit, Result, TableState,
+    TxOutcome, VersionedDataFile, VersionedDeletionVector, WalDeletion,
+    encoding::{KvRead, TableKey, TableRecordType, WalStateValue},
+    state::{
+        CHECKPOINT_INTERVAL_PROPERTY, DEFAULT_CHECKPOINT_INTERVAL_SEC, PersistedTaskFailure,
+        TableStateMachine, TaskKind,
     },
-    tasks::{self, PersistedTaskFailure, Scheduled, TableWork, Target, TaskKind},
+    wal,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,15 +26,15 @@ pub struct TableDebugState {
     pub catalog_id: CatalogId,
     pub table_uuid: Uuid,
     #[serde(flatten)]
-    pub state: TableWork,
+    pub state: TableState,
     pub next_sequence: u64,
     pub materializer_epoch: u64,
     pub wal: Vec<BatchDescriptor>,
-    pub wal_deletions: Vec<crate::WalDeletion>,
+    pub wal_deletions: Vec<WalDeletion>,
     pub files: Vec<VersionedDataFile>,
     pub deletion_vectors: Vec<VersionedDeletionVector>,
-    pub index_deltas: Vec<IndexDelta>,
     pub prepared_commit: Option<PreparedCommit>,
+    pub pending_rebase: Option<PendingRebase>,
 }
 
 impl Metadata {
@@ -50,49 +49,34 @@ impl Metadata {
 
         let metadata = self.load_catalog_table(catalog_id, table).await?;
         let checkpoint_interval_sec = parse_checkpoint_interval(&metadata)?;
+        let table_uuid = metadata.uuid();
         let table_key = TableKey {
             catalog_id,
-            table_uuid: metadata.uuid(),
+            table_uuid,
         };
-        let key = table_key.record(TableRecordType::TableWork);
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
-            let mut work: TableWork = tx
-                .get(&key)
-                .await?
-                .map(|bytes| decode(&bytes))
-                .transpose()?
-                .unwrap_or_else(|| TableWork::new(table.clone()));
-            if work.deletion.is_some() {
-                return Err(Error::TableDeleting(metadata.uuid()));
+            let mut machine = TableStateMachine::load_or_init(&tx, table_key, table).await?;
+            if machine.state().is_deleting() {
+                return Err(Error::TableDeleting(table_uuid));
             }
-            if work.halted {
+            if machine.state().is_halted() {
                 if !can_unhalt_on_lookup(&tx, &table_key).await? {
-                    return Err(Error::TableHalted(metadata.uuid()));
+                    return Err(Error::TableHalted(table_uuid));
                 }
 
-                unhalt_table(&tx, &table_key, &mut work, now).await?;
+                let next_sequence = wal::read_next_sequence(&tx, &table_key).await?;
+                machine.resume(&tx, next_sequence, now)?;
             }
-            work.rebind_ident(&tx, catalog_id, metadata.uuid(), table, now)
-                .await?;
-            work.checkpoint_interval_sec = checkpoint_interval_sec;
-            work.checkpoint_eligible_at(now)?;
-            tx.put(key.clone(), encode(&work)?)?;
+            machine.rebind_and_configure(table, checkpoint_interval_sec, now)?;
+            let scheduled = machine.save(&tx).await?;
 
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await?;
 
-                    return Ok(metadata);
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
+        Ok(metadata)
     }
 
     /// Updates a tracked table's Airfoil metadata binding after verifying it against the catalog.
@@ -116,47 +100,27 @@ impl Metadata {
         }
 
         let checkpoint_interval_sec = parse_checkpoint_interval(&metadata)?;
+        let table_ident = &patch.table_ident;
         let table_key = TableKey {
             catalog_id,
             table_uuid,
         };
-        let key = table_key.record(TableRecordType::TableWork);
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
+        self.transact(|tx| async move {
             let now = self.clock.now();
-            let mut work: TableWork = decode(
-                &tx.get(&key)
-                    .await?
-                    .ok_or(Error::TableNotResolved(table_uuid))?,
-            )?;
+            let mut machine = TableStateMachine::load(&tx, table_key).await?;
 
-            if work.deletion.is_some() {
-                return Err(Error::TableDeleting(table_uuid));
+            machine.rebind_and_configure(table_ident, checkpoint_interval_sec, now)?;
+
+            if machine.state().is_halted() && can_unhalt_on_lookup(&tx, &table_key).await? {
+                let next_sequence = wal::read_next_sequence(&tx, &table_key).await?;
+                machine.resume(&tx, next_sequence, now)?;
             }
 
-            work.rebind_ident(&tx, catalog_id, table_uuid, &patch.table_ident, now)
-                .await?;
-            work.checkpoint_interval_sec = checkpoint_interval_sec;
-            work.checkpoint_eligible_at(now)?;
-
-            if work.halted && can_unhalt_on_lookup(&tx, &table_key).await? {
-                unhalt_table(&tx, &table_key, &mut work, now).await?;
-            }
-
-            tx.put(key.clone(), encode(&work)?)?;
-
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
+            let scheduled = machine.save(&tx).await?;
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Resumes a halted table, clearing ingestion task failures and re-enqueuing pending work.
@@ -167,38 +131,21 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let key = table.record(TableRecordType::TableWork);
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-            let mut work: TableWork = decode(
-                &tx.get(&key)
-                    .await?
-                    .ok_or(Error::TableNotResolved(table_uuid))?,
-            )?;
+        self.transact(|tx| async move {
+            let now = self.clock.now();
+            let mut machine = TableStateMachine::load(&tx, table).await?;
+            let next_sequence = wal::read_next_sequence(&tx, &table).await?;
 
-            if work.deletion.is_some() {
-                return Err(Error::TableDeleting(table_uuid));
-            }
-            if !work.halted {
+            if !machine.resume(&tx, next_sequence, now)? {
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
-            unhalt_table(&tx, &table, &mut work, self.clock.now()).await?;
-            tx.put(key.clone(), encode(&work)?)?;
-
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
+            let scheduled = machine.save(&tx).await?;
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Marks a table for deletion and replaces its scheduled work with a deletion job.
@@ -209,156 +156,20 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let key = table.record(TableRecordType::TableWork);
 
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-
-            let mut work: TableWork = decode(
-                &tx.get(&key)
-                    .await?
-                    .ok_or(Error::TableNotResolved(table_uuid))?,
-            )?;
-
-            if work.deletion.is_some() {
-                self.db.flush().await?;
-                return Ok(());
-            }
-
+        self.transact(|tx| async move {
             let now = self.clock.now();
-            let mut eligible_at = now;
+            let mut machine = TableStateMachine::load(&tx, table).await?;
 
-            for (kind, scheduled) in [
-                (TaskKind::Materialize, work.materialization.take()),
-                (TaskKind::Reconcile, work.reconciliation.take()),
-                (TaskKind::GarbageCollectWal, work.wal_cleanup.take()),
-            ] {
-                tx.delete(table.task_failure(kind))?;
-
-                if let Some(scheduled) = scheduled {
-                    let target = Target {
-                        catalog_id: catalog_id.clone(),
-                        table_uuid,
-                        kind,
-                    };
-
-                    tx.delete(
-                        ReadyWorkKey {
-                            target: &target,
-                            at: scheduled.eligible_at,
-                        }
-                        .encode(),
-                    )?;
-
-                    if let Some(assignment) = scheduled.assignment {
-                        // Allow existing workers to observe fencing before removing their files.
-                        eligible_at = eligible_at.max(assignment.expires_at);
-                        let worker_key = WorkerAssignmentKey::for_token(&assignment.token).encode();
-
-                        if tx
-                            .get(&worker_key)
-                            .await?
-                            .map(|bytes| decode::<crate::TaskAssignment>(&bytes))
-                            .transpose()?
-                            .as_ref()
-                            == Some(&assignment)
-                        {
-                            tx.delete(worker_key)?;
-                        }
-                    }
-                }
-            }
-
-            work.halted = false;
-            work.reconciliation_plan = None;
-            work.deletion = Some(Scheduled {
-                eligible_at,
-                assignment: None,
-            });
-
-            let target = Target {
-                catalog_id: catalog_id.clone(),
-                table_uuid,
-                kind: TaskKind::DeleteTable,
-            };
-
-            tx.put(
-                ReadyWorkKey {
-                    target: &target,
-                    at: eligible_at,
-                }
-                .encode(),
-                encode(&target)?,
-            )?;
-            tx.put(key.clone(), encode(&work)?)?;
-
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-
-    /// Removes all persisted table records after its deletion worker finishes.
-    pub async fn complete_delete_table(&self, token: &crate::TaskToken) -> Result<()> {
-        info!(catalog.id = %token.catalog_id, table.uuid = %token.table_uuid, "completing table deletion");
-
-        loop {
-            let tx = self.db.begin(IsolationLevel::SerializableSnapshot).await?;
-
-            let table = TableKey::for_token(token);
-            let key = table.record(TableRecordType::TableWork);
-
-            if tx.get(&key).await?.is_none() {
+            if !machine.begin_delete(&tx, now)? {
                 self.db.flush().await?;
-                return Ok(());
+                return Ok(TxOutcome::Abort(()));
             }
 
-            let (work, assignment) = self.active_assignment(&tx, token).await?;
-            if assignment.task != crate::Task::DeleteTable {
-                return Err(Error::InvalidTaskResult);
-            }
-
-            let target = Target {
-                catalog_id: token.catalog_id.clone(),
-                table_uuid: token.table_uuid,
-                kind: TaskKind::DeleteTable,
-            };
-
-            tx.delete(
-                ReadyWorkKey {
-                    target: &target,
-                    at: work.deletion.ok_or(Error::InvalidTaskState)?.eligible_at,
-                }
-                .encode(),
-            )?;
-
-            tx.delete(WorkerAssignmentKey::for_token(token).encode())?;
-
-            let scan = table.records();
-            let mut scan = tx.scan_prefix(scan.prefix, scan.suffix).await?;
-
-            while let Some(entry) = scan.next().await? {
-                tx.delete(entry.key)?;
-            }
-
-            match tx.commit().await {
-                Ok(handle) => {
-                    if let Some(handle) = handle {
-                        handle.await_durable().await?;
-                    }
-                    return Ok(());
-                }
-                Err(error) if error.kind() == ErrorKind::Transaction => continue,
-                Err(error) => return Err(error.into()),
-            }
-        }
+            let scheduled = machine.save(&tx).await?;
+            Ok(TxOutcome::scheduled(tx, (), scheduled, now))
+        })
+        .await
     }
 
     /// Dumps a consistent snapshot of a resolved table's persisted metadata without changing it.
@@ -374,56 +185,39 @@ impl Metadata {
             catalog_id,
             table_uuid,
         };
-        let state = decode(
-            &snapshot
-                .get(table.record(TableRecordType::TableWork))
-                .await?
-                .ok_or(Error::TableNotResolved(table_uuid))?,
-        )?;
+        let state = snapshot
+            .get_required(
+                table.record(TableRecordType::TableState),
+                Error::TableNotResolved(table_uuid),
+            )
+            .await?;
         let wal_state: WalStateValue = snapshot
-            .get(table.record(TableRecordType::WalState))
+            .get_decoded(table.record(TableRecordType::WalState))
             .await?
-            .map(|bytes| decode(&bytes))
-            .transpose()?
             .unwrap_or_default();
-        let scan = table.wal_batches(..);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
+        let mut wal_scan = snapshot.scan_decoded(table.wal_batches(..)).await?;
         let mut wal = Vec::new();
-
-        while let Some(entry) = scan.next().await? {
+        while let Some((key, metadata)) = wal_scan.next().await? {
             wal.push(BatchDescriptor {
-                sequence: table.wal_sequence(&entry.key)?,
-                metadata: decode(&entry.value)?,
+                sequence: table.wal_sequence(&key)?,
+                metadata,
             });
         }
-
-        let scan = table.scan(TableRecordType::WalDeletion);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut wal_deletions = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            wal_deletions.push(decode(&entry.value)?);
-        }
-
-        let scan = table.scan(TableRecordType::DataFile);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut files = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            files.push(decode(&entry.value)?);
-        }
-
-        let scan = table.scan(TableRecordType::DeletionVector);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut deletion_vectors = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            deletion_vectors.push(decode(&entry.value)?);
-        }
-
-        let scan = table.scan(TableRecordType::IndexDelta);
-        let mut scan = snapshot.scan_prefix(scan.prefix, scan.suffix).await?;
-        let mut index_deltas = Vec::new();
-        while let Some(entry) = scan.next().await? {
-            index_deltas.push(decode(&entry.value)?);
-        }
+        let wal_deletions = snapshot
+            .scan_decoded(table.scan(TableRecordType::WalDeletion))
+            .await?
+            .collect_values()
+            .await?;
+        let files = snapshot
+            .scan_decoded(table.scan(TableRecordType::DataFile))
+            .await?
+            .collect_values()
+            .await?;
+        let deletion_vectors = snapshot
+            .scan_decoded(table.scan(TableRecordType::DeletionVector))
+            .await?
+            .collect_values()
+            .await?;
 
         Ok(TableDebugState {
             catalog_id: catalog_id.clone(),
@@ -435,12 +229,12 @@ impl Metadata {
             wal_deletions,
             files,
             deletion_vectors,
-            index_deltas,
             prepared_commit: snapshot
-                .get(table.record(TableRecordType::PreparedCommit))
-                .await?
-                .map(|bytes| decode(&bytes))
-                .transpose()?,
+                .get_decoded(table.record(TableRecordType::PreparedCommit))
+                .await?,
+            pending_rebase: snapshot
+                .get_decoded(table.record(TableRecordType::PendingRebase))
+                .await?,
         })
     }
 
@@ -449,22 +243,27 @@ impl Metadata {
         catalog_id: &CatalogId,
         table: &TableIdent,
     ) -> Result<TableMetadata> {
-        let config = self
-            .get_catalog(catalog_id)
-            .await?
-            .ok_or_else(|| Error::CatalogNotFound(catalog_id.clone()))?;
-        let catalog = config
-            .to_catalog(catalog_id, Arc::new(ObjectStoreStorageFactory))
-            .await?;
+        let catalog = self.open_catalog(catalog_id).await?;
 
-        Ok(catalog.load_table(table).await?.metadata().clone())
+        match catalog.load_table(table).await {
+            Ok(loaded) => Ok(loaded.metadata().clone()),
+            Err(error) => {
+                if !matches!(
+                    error.kind(),
+                    iceberg::ErrorKind::TableNotFound | iceberg::ErrorKind::NamespaceNotFound
+                ) {
+                    self.evict_catalog_client(catalog_id, &catalog);
+                }
+                Err(error.into())
+            }
+        }
     }
 }
 
 fn parse_checkpoint_interval(metadata: &TableMetadata) -> Result<u64> {
     Ok(metadata
         .properties()
-        .get(tasks::CHECKPOINT_INTERVAL_PROPERTY)
+        .get(CHECKPOINT_INTERVAL_PROPERTY)
         .map(|value| {
             value
                 .parse::<u64>()
@@ -473,52 +272,25 @@ fn parse_checkpoint_interval(metadata: &TableMetadata) -> Result<u64> {
                 .ok_or_else(|| Error::InvalidCheckpointInterval(value.clone()))
         })
         .transpose()?
-        .unwrap_or(tasks::DEFAULT_CHECKPOINT_INTERVAL_SEC))
+        .unwrap_or(DEFAULT_CHECKPOINT_INTERVAL_SEC))
 }
 
 async fn can_unhalt_on_lookup(tx: &DbTransaction, table: &TableKey<'_>) -> Result<bool> {
     let mut has_lookup_failure = false;
 
     for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
-        if let Some(bytes) = tx.get(&table.task_failure(kind)).await? {
-            let failure: PersistedTaskFailure = decode(&bytes)?;
-            if failure.code.is_non_transient() {
-                if failure.code.is_resolved_by_table_lookup() {
-                    has_lookup_failure = true;
-                } else {
-                    return Ok(false);
-                }
+        if let Some(failure) = tx
+            .get_decoded::<PersistedTaskFailure>(table.task_failure(kind))
+            .await?
+            && failure.code.is_non_transient()
+        {
+            if failure.code.is_resolved_by_table_lookup() {
+                has_lookup_failure = true;
+            } else {
+                return Ok(false);
             }
         }
     }
 
     Ok(has_lookup_failure)
-}
-
-async fn unhalt_table(
-    tx: &DbTransaction,
-    table: &TableKey<'_>,
-    work: &mut TableWork,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<()> {
-    work.halted = false;
-
-    for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
-        tx.delete(table.task_failure(kind))?;
-    }
-
-    let wal_state: WalStateValue = tx
-        .get(table.record(TableRecordType::WalState))
-        .await?
-        .map(|bytes| decode(&bytes))
-        .transpose()?
-        .unwrap_or_default();
-
-    work.enqueue_pending_after_resume(
-        tx,
-        table.catalog_id,
-        table.table_uuid,
-        wal_state.next_sequence,
-        now,
-    )
 }

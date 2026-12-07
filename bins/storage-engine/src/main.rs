@@ -5,8 +5,14 @@ use se::{
     cmd::{DbgWalArgs, DevArgs, FlightArgs, MetadataArgs, SqlArgs, WorkerArgs},
     handle_shutdown_signal,
 };
-use se_common::clock::DefaultSystemClock;
+use se_common::{clock::DefaultSystemClock, rand::SeRand};
+#[cfg(not(target_env = "msvc"))]
+use tikv_jemallocator::Jemalloc;
 use tokio_util::sync::CancellationToken;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
 
 #[derive(Parser)]
 #[command(name = "se")]
@@ -27,7 +33,7 @@ enum Command {
     Dev(DevArgs),
     /// Start workers using remote metadata.
     Worker(WorkerArgs),
-    /// Inspect, consume, or export a table's ingestion WAL.
+    /// Inspect or export a table's ingestion WAL.
     DbgWal(DbgWalArgs),
     /// Execute a SQL query through Arrow Flight SQL.
     Sql(SqlArgs),
@@ -35,6 +41,7 @@ enum Command {
 
 #[tokio::main]
 pub async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rng = Arc::new(SeRand::default());
     let clock: Arc<_> = DefaultSystemClock::default().into();
 
     se_observability::init_observability(
@@ -53,11 +60,11 @@ pub async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Metadata(args) => args.run(clock, ct).await?,
-        Command::Flight(args) => args.run(clock, ct).await?,
-        Command::Dev(args) => args.run(clock, ct).await?,
-        Command::Worker(args) => args.run(clock, ct).await?,
-        Command::DbgWal(args) => args.run(clock.as_ref(), ct).await?,
+        Command::Metadata(args) => args.run(rng, clock, ct).await?,
+        Command::Flight(args) => args.run(rng, clock, ct).await?,
+        Command::Dev(args) => args.run(rng, clock, ct).await?,
+        Command::Worker(args) => args.run(rng, clock, ct).await?,
+        Command::DbgWal(args) => args.run(clock, ct).await?,
         Command::Sql(args) => args.run(ct).await?,
     }
 

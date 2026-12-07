@@ -8,9 +8,15 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use se_common::clock::DefaultSystemClock;
+#[cfg(not(target_env = "msvc"))]
+use tikv_jemallocator::Jemalloc;
 use tracing::error;
 
 use crate::cmd::start::StartArgs;
+
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: Jemalloc = Jemalloc;
 
 #[derive(Debug, Parser)]
 #[command(name = "se-stress")]

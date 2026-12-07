@@ -3,7 +3,7 @@ use std::sync::Arc;
 use clap::Args;
 use reqwest::Url;
 use se_common::{clock::SystemClock, rand::SeRand};
-use se_flight_server::FlightService;
+use se_flight_server::{FlightService, IngestionOptions};
 use se_iceberg::storage::ObjectStoreStorageFactory;
 use se_metadata_client::{HttpMetadataClient, MetadataClient};
 use tokio_util::sync::CancellationToken;
@@ -45,6 +45,7 @@ impl FlightArgs {
     /// Starts the Flight SQL server using the remote metadata server.
     pub async fn run(
         self,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
         ct: CancellationToken,
     ) -> Result<(), Error> {
@@ -56,7 +57,8 @@ impl FlightArgs {
             metadata,
             Arc::new(ObjectStoreStorageFactory),
             self.object_store.create_object_store()?,
-            Arc::new(SeRand::default()),
+            IngestionOptions::default(),
+            rng,
             clock,
             ct.clone(),
         );

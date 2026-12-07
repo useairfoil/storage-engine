@@ -5,7 +5,7 @@ use reqwest::Url;
 use se_common::{clock::SystemClock, id::IdGenerator, rand::SeRand};
 use se_iceberg::storage::ObjectStoreStorageFactory;
 use se_metadata_client::HttpMetadataClient;
-use se_worker::Worker;
+use se_worker::{DEFAULT_INDEX_CACHE_SIZE, Worker, WorkerOptions};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -20,6 +20,14 @@ pub struct WorkerArgs {
     /// Number of workers to run concurrently.
     #[arg(long, default_value = "1")]
     workers: NonZeroUsize,
+
+    /// Maximum number of warm primary-key table indexes cached per worker (0 disables caching).
+    #[arg(
+        long = "worker.index-cache-size",
+        env = "SE_WORKER_INDEX_CACHE_SIZE",
+        default_value_t = DEFAULT_INDEX_CACHE_SIZE
+    )]
+    index_cache_size: usize,
 
     /// Base URL of the metadata HTTP server.
     #[arg(
@@ -40,18 +48,22 @@ impl WorkerArgs {
     /// Supervises workers using remote metadata until cancellation.
     pub async fn run(
         self,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
         ct: CancellationToken,
     ) -> Result<(), Error> {
         let metadata = Arc::new(HttpMetadataClient::new(self.metadata_url));
         let object_store = self.object_store.create_object_store()?;
-        let rng = SeRand::default();
 
+        let options = WorkerOptions {
+            index_cache_size: self.index_cache_size,
+        };
         let mut workers = JoinSet::new();
 
         let spawn_worker = |workers: &mut JoinSet<_>, restarting: bool| {
             let metadata = metadata.clone();
             let object_store = object_store.clone();
+            let rng_clone = rng.clone();
             let clock = clock.clone();
             let ct = ct.clone();
             let worker_id = rng.rng().gen_uuid();
@@ -73,6 +85,8 @@ impl WorkerArgs {
                     metadata,
                     object_store,
                     Arc::new(ObjectStoreStorageFactory),
+                    options,
+                    rng_clone,
                     clock,
                 )
                 .run(ct)

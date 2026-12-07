@@ -6,20 +6,23 @@ version.workspace = true
 license.workspace = true
 
 [features]
-test-util = ["dep:axum", "dep:serde_json"]
+test-util = ["dep:axum", "dep:crc32fast", "dep:roaring", "dep:serde_json"]
 
 [dependencies]
 async-trait.workspace = true
 axum = { workspace = true, optional = true }
 bytes.workspace = true
+crc32fast = { workspace = true, optional = true }
 futures.workspace = true
 iceberg.workspace = true
 object_store.workspace = true
+roaring = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
 se-common.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 typetag.workspace = true
 uuid.workspace = true
@@ -27,4 +30,5 @@ uuid.workspace = true
 [dev-dependencies]
 iceberg-catalog-rest.workspace = true
 insta.workspace = true
+se-common = { workspace = true, features = ["test-util"] }
 se-iceberg = { path = ".", features = ["test-util"] }

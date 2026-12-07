@@ -1,6 +1,16 @@
 [target.'cfg(all())']
 rustflags = ["--cfg", "tracing_unstable"]
 
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 3
+
 [profile.profiling]
 inherits = "release"
 debug = true

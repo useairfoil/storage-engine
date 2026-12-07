@@ -4,6 +4,7 @@ default-filter = 'not package(=se-integration-tests)'
 [profile.ci]
 fail-fast = false
 default-filter = 'all()'
+slow-timeout = { period = "60s", terminate-after = 2 }
 
 [profile.unit]
 inherits = 'ci'
@@ -13,7 +14,9 @@ default-filter = 'not package(=se-integration-tests)'
 path = 'junit.xml'
 
 [profile.integration]
+inherits = 'ci'
 default-filter = 'package(=se-integration-tests)'
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 [profile.integration.junit]
 path = 'junit.xml'

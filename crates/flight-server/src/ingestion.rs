@@ -112,14 +112,29 @@ pub(super) async fn ingest(
     let catalog = CatalogId::new(schema_metadata.catalog)
         .map_err(|_| Status::invalid_argument("invalid catalog id"))?;
 
-    let table_ingestor = tokio::select! {
+    let mut table_ingestor = tokio::select! {
         _ = ct.cancelled() => return Err(Status::cancelled("server shutting down")),
-        result = ingestor.for_table(catalog, table_ident.namespace, table_ident.name) => {
+        result = ingestor.for_table(
+            catalog.clone(),
+            table_ident.namespace.clone(),
+            table_ident.name.clone(),
+        ) => {
             result.map_err(ingestion_status)?
         },
     };
 
-    let adapter = StreamAdapter::new(source_schema, table_ingestor.table_schema())?;
+    let adapter = match StreamAdapter::new(source_schema.clone(), table_ingestor.table_schema()) {
+        Ok(adapter) => adapter,
+        Err(_) => {
+            table_ingestor = tokio::select! {
+                _ = ct.cancelled() => return Err(Status::cancelled("server shutting down")),
+                result = ingestor.refresh_table(catalog, table_ident.namespace, table_ident.name) => {
+                    result.map_err(ingestion_status)?
+                },
+            };
+            StreamAdapter::new(source_schema, table_ingestor.table_schema())?
+        }
+    };
 
     let (sender, receiver) = mpsc::channel(32);
 
@@ -162,7 +177,7 @@ impl Default for IngestionOptions {
 async fn process_messages(
     mut input: FlightDataDecoder,
     table_ingestor: TableIngestor,
-    adapter: StreamAdapter,
+    mut adapter: StreamAdapter,
     sender: mpsc::Sender<Result<PutResult, Status>>,
     semaphore: IngestionSemaphore,
     ct: CancellationToken,
@@ -209,6 +224,45 @@ async fn process_messages(
                                 return;
                             }
                         };
+
+                        if table_ingestor.is_expired() {
+                            match table_ingestor.refresh().await {
+                                Ok(()) | Err(IngestionError::Metadata(_)) => {}
+                                Err(
+                                    IngestionError::TableNotFound(_)
+                                    | IngestionError::TableUnavailable(_),
+                                ) => {
+                                    let _ = sender
+                                        .send(Err(Status::failed_precondition(
+                                            "table is no longer accepting writes",
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                                Err(_) => {
+                                    let _ = sender
+                                        .send(Err(Status::internal(
+                                            "failed to write record batch",
+                                        )))
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+
+                        let latest_schema = table_ingestor.table_schema();
+                        if !Arc::ptr_eq(&adapter.table_schema, &latest_schema) {
+                            adapter = match StreamAdapter::new(
+                                adapter.source_schema.clone(),
+                                latest_schema,
+                            ) {
+                                Ok(updated) => updated,
+                                Err(error) => {
+                                    let _ = sender.send(Err(error)).await;
+                                    return;
+                                }
+                            };
+                        }
 
                         let batch = match adapter.adapt_batch(&batch) {
                             Ok(batch) => batch,
@@ -301,6 +355,9 @@ fn write_status(error: WriteError) -> Status {
 fn ingestion_status(error: IngestionError) -> Status {
     match error {
         IngestionError::TableNotFound(_) => Status::not_found("table not found"),
+        IngestionError::Metadata(se_metadata_client::Error::CatalogNotFound) => {
+            Status::not_found("catalog not found")
+        }
         IngestionError::TableUnavailable(_) => {
             Status::failed_precondition("table is not accepting writes")
         }

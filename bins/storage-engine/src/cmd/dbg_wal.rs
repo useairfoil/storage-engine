@@ -7,7 +7,7 @@ use parquet::arrow::ArrowWriter;
 use reqwest::Url;
 use se_common::clock::SystemClock;
 use se_metadata_client::{CatalogId, HttpMetadataClient, MetadataClient, WalClient};
-use se_wal::{BatchRead, Consumer};
+use se_wal::ReadOnlyConsumer;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -23,8 +23,6 @@ pub struct DbgWalArgs {
 enum DbgWalCommand {
     /// Print retained batches, then wait for new ones without acknowledging them.
     Tail(TailArgs),
-    /// Follow WAL descriptors silently and acknowledge the consumed range on exit.
-    Consume(ConsumeArgs),
     /// Write retained WAL batches to a local Parquet file without acknowledging them.
     ToParquet(ToParquetArgs),
 }
@@ -37,16 +35,6 @@ struct TailArgs {
     /// Fetch and print batch data in addition to metadata.
     #[arg(long)]
     print_data: bool,
-}
-
-#[derive(Debug, Args)]
-struct ConsumeArgs {
-    #[command(flatten)]
-    target: WalTargetArgs,
-
-    /// Stop and acknowledge through this inclusive sequence instead of waiting for Ctrl-C.
-    #[arg(long)]
-    end_sequence: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -113,10 +101,13 @@ pub enum Error {
 }
 
 impl DbgWalArgs {
-    /// Inspects, consumes, or exports a table's retained WAL batches.
-    pub async fn run(self, clock: &dyn SystemClock, ct: CancellationToken) -> Result<(), Error> {
+    /// Inspects or exports a table's retained WAL batches.
+    pub async fn run(
+        self,
+        clock: Arc<dyn SystemClock>,
+        ct: CancellationToken,
+    ) -> Result<(), Error> {
         match self.command {
-            DbgWalCommand::Consume(args) => args.run(clock, ct).await,
             DbgWalCommand::Tail(args) => ct
                 .run_until_cancelled(args.run(clock))
                 .await
@@ -128,65 +119,8 @@ impl DbgWalArgs {
     }
 }
 
-impl ConsumeArgs {
-    async fn run(self, clock: &dyn SystemClock, ct: CancellationToken) -> Result<(), Error> {
-        let Some((wal, epoch)) = ct
-            .run_until_cancelled(async {
-                let wal = self.target.wal_client().await?;
-                let epoch = wal.claim_reader().await?;
-
-                Ok::<_, Error>((wal, epoch))
-            })
-            .await
-            .transpose()?
-        else {
-            return Ok(());
-        };
-        let mut last_sequence = None;
-
-        'consume: loop {
-            let Some(descriptors) = ct
-                .run_until_cancelled(wal.read_after(last_sequence, 128))
-                .await
-                .transpose()?
-            else {
-                break;
-            };
-
-            if descriptors.is_empty() {
-                if ct
-                    .run_until_cancelled(clock.sleep(Duration::from_secs(1)))
-                    .await
-                    .is_none()
-                {
-                    break;
-                }
-
-                continue;
-            }
-
-            for descriptor in descriptors {
-                if let Some(end) = self.end_sequence
-                    && descriptor.sequence >= end
-                {
-                    last_sequence = Some(end);
-                    break 'consume;
-                }
-
-                last_sequence = Some(descriptor.sequence);
-            }
-        }
-
-        if let Some(sequence) = last_sequence {
-            wal.ack_through(epoch, sequence).await?;
-        }
-
-        Ok(())
-    }
-}
-
 impl TailArgs {
-    async fn run(self, clock: &dyn SystemClock) -> Result<(), Error> {
+    async fn run(self, clock: Arc<dyn SystemClock>) -> Result<(), Error> {
         let mut consumer = self.target.consumer(None).await?;
         let fetch = consumer.fetch_handle();
 
@@ -257,10 +191,10 @@ impl ToParquetArgs {
 }
 
 impl WalTargetArgs {
-    async fn consumer(self, last_sequence: Option<u64>) -> Result<Consumer, Error> {
+    async fn consumer(self, last_sequence: Option<u64>) -> Result<ReadOnlyConsumer, Error> {
         let wal = self.wal_client().await?;
 
-        Ok(Consumer::new_read_only(
+        Ok(ReadOnlyConsumer::new(
             Arc::new(wal),
             self.object_store.create_object_store()?,
             last_sequence,

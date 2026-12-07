@@ -39,15 +39,7 @@ impl BatchCommit for BlockedCommit {
 
 #[async_trait]
 impl BatchRead for BlockedCommit {
-    async fn claim_reader(&self) -> Result<u64> {
-        self.wal.claim_reader().await
-    }
-
     async fn read_after(&self, sequence: Option<u64>, max: usize) -> Result<Vec<BatchDescriptor>> {
         self.wal.read_after(sequence, max).await
-    }
-
-    async fn ack_through(&self, epoch: u64, sequence: u64) -> Result<()> {
-        self.wal.ack_through(epoch, sequence).await
     }
 }

@@ -1,37 +1,35 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
-use datafusion::arrow::{
-    array::{RecordBatch, UInt64Array},
-    compute::{concat_batches, take_record_batch},
-    row::{RowConverter, SortField},
-};
+use datafusion::arrow::array::{Array, BinaryArray, RecordBatch};
+use futures::StreamExt;
 use iceberg::{
-    arrow::{record_batch_projector::RecordBatchProjector, schema_to_arrow_schema},
     puffin::{Blob, CompressionCodec, DELETION_VECTOR_V1, PuffinWriter},
-    spec::{FormatVersion, Schema},
+    spec::FormatVersion,
     table::Table,
 };
 use object_store::ObjectStore;
 use roaring::RoaringTreemap;
-use se_common::id::IdGenerator;
+use se_common::{id::IdGenerator, rand::SeRand};
 use se_iceberg::schema::{SchemaExt, TableMode};
 use se_metadata::{
-    DataFileMetadata, DeletionVectorMetadata, DeletionVectorReplacement, MaterializationResult,
-    TaskToken, WalRange,
+    DeletionVectorMetadata, DeletionVectorReplacement, MaterializationResult, TaskToken, WalRange,
 };
 use se_metadata_client::Heartbeat;
 use se_wal::BatchRead;
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
+pub(crate) use crate::sort::row_keys_from_columns;
 use crate::{
     Error, Result, TableIndex,
     iceberg::SchemaExt as _,
-    index::{PreparedDelta, RowLocation, VectorState},
-    read::read_batches,
-    write::write_data_files,
+    index::{DeltaStager, IndexReader, VectorState},
+    read::read_batch_stream,
+    sort::plan_upsert_stream,
+    write::DataFileStreamWriter,
 };
 
 /// Prepares last-write-wins rows and cumulative deletion vectors without advancing the index.
@@ -45,13 +43,23 @@ pub async fn run(
     schema_id: i32,
     index: &TableIndex,
     heartbeat: &Heartbeat,
+    rng: Arc<SeRand>,
+    ct: CancellationToken,
 ) -> Result<MaterializationResult> {
+    if ct.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
     let schema = table
         .metadata()
         .schema_by_id(schema_id)
         .ok_or(Error::SchemaMissing(schema_id))?;
 
-    if schema.table_mode() != TableMode::Upsert || index.applied_through().await? != range.start {
+    let reader = ct
+        .run_until_cancelled(index.reader())
+        .await
+        .ok_or(Error::Cancelled)??;
+    if schema.table_mode() != TableMode::Upsert || reader.applied_through().await? != range.start {
         return Err(Error::InvalidIndexState);
     }
 
@@ -68,42 +76,121 @@ pub async fn run(
     let identifiers = schema.stable_identifiers()?;
     let ids = identifiers.iter().map(|(id, _)| *id).collect::<Vec<_>>();
 
-    index.check_identifiers(&identifiers).await?;
+    reader.check_identifiers(&identifiers).await?;
 
     // Maybe recover prepared result from the previous run.
-    if let Some(result) = index.prepared(token.attempt_id).await? {
+    if let Some(result) = ct
+        .run_until_cancelled(index.prepared(token.attempt_id))
+        .await
+        .ok_or(Error::Cancelled)??
+    {
         if result.range != range || result.schema_id != schema_id {
             return Err(Error::InvalidIndexState);
         }
 
-        heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
 
         return Ok(result);
     }
 
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
-    let batches = read_batches(table, wal, object_store, range, schema_id, heartbeat).await?;
+    let wal_stream = read_batch_stream(
+        table,
+        wal,
+        object_store,
+        range,
+        schema_id,
+        heartbeat.clone(),
+        ct.clone(),
+    )?;
+    let arrow_schema = wal_stream.arrow_schema.clone();
+    let num_table_cols = arrow_schema.fields().len();
+    let (mut stream, error_slot) = plan_upsert_stream(
+        wal_stream,
+        schema,
+        &ids,
+        table.metadata().default_sort_order(),
+    )?;
 
-    let batch = deduplicate_wal_batches(&batches, schema, &ids)?;
+    let mut writer = ct
+        .run_until_cancelled(DataFileStreamWriter::new(table, schema, &rng))
+        .await
+        .ok_or(Error::Cancelled)??;
+    let mut stager = index.stage_delta(token.attempt_id);
+    let mut deleted = BTreeMap::<String, RoaringTreemap>::new();
 
-    heartbeat.beat().await?;
+    while let Some(batch) = ct
+        .run_until_cancelled(stream.next())
+        .await
+        .ok_or(Error::Cancelled)?
+    {
+        let batch = batch.map_err(|err| error_slot.unwrap_err(err))?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
 
-    let (data_files, ordered_batches) =
-        write_data_files(vec![batch], schema, table, heartbeat).await?;
+        let pk_col = batch
+            .column(num_table_cols)
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .ok_or(Error::InvalidIndexState)?;
+        let data_batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            batch.columns()[..num_table_cols].to_vec(),
+        )?;
 
-    heartbeat.beat().await?;
+        let (file_path, start_row) = ct
+            .run_until_cancelled(writer.write(data_batch))
+            .await
+            .ok_or(Error::Cancelled)??;
+        let key_slices: Vec<&[u8]> = (0..pk_col.len()).map(|row| pk_col.value(row)).collect();
+        let previous_locations = ct
+            .run_until_cancelled(reader.locations(&key_slices))
+            .await
+            .ok_or(Error::Cancelled)??;
 
-    let (rows, deleted) =
-        build_row_updates_and_deletions(&data_files, &ordered_batches, schema, &ids, index).await?;
+        for (offset, (&key, previous)) in key_slices.iter().zip(previous_locations).enumerate() {
+            if let Some(previous) = previous {
+                stager.record_removed_row(previous.file_id);
+                deleted
+                    .entry(previous.file)
+                    .or_default()
+                    .insert(previous.row);
+            }
+            ct.run_until_cancelled(stager.push_row(
+                key.to_vec(),
+                file_path.clone(),
+                start_row + offset as u64,
+            ))
+            .await
+            .ok_or(Error::Cancelled)??;
+        }
 
-    heartbeat.beat().await?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
+    }
 
-    let (vectors, deletion_vectors) = write_deletion_vectors(table, deleted, index).await?;
+    let data_files = ct
+        .run_until_cancelled(writer.close())
+        .await
+        .ok_or(Error::Cancelled)??;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
-    let result = index
-        .prepare(PreparedDelta {
-            result: MaterializationResult {
+    let deletion_vectors =
+        write_deletion_vectors(table, deleted, &reader, &mut stager, heartbeat, &rng, &ct).await?;
+    drop(reader);
+
+    let result = ct
+        .run_until_cancelled(stager.finish_materialize(
+            MaterializationResult {
                 range,
                 schema_id,
                 data_files,
@@ -111,184 +198,166 @@ pub async fn run(
                 index_delta: Some(token.attempt_id),
             },
             identifiers,
-            rows,
-            vectors,
-        })
-        .await?;
+        ))
+        .await
+        .ok_or(Error::Cancelled)??;
 
-    heartbeat.beat().await?;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
 
     Ok(result)
 }
 
-/// Keeps the last row for each identifier key in WAL order.
-#[instrument(skip_all)]
-fn deduplicate_wal_batches(
-    batches: &[RecordBatch],
-    schema: &Schema,
-    ids: &[i32],
-) -> Result<RecordBatch> {
-    let batch = concat_batches(&Arc::new(schema_to_arrow_schema(schema)?), batches)?;
-    let keys = row_keys(&batch, schema, ids)?;
-
-    let mut last = HashMap::new();
-    for (row, key) in keys.into_iter().enumerate() {
-        last.insert(key, row as u64);
+/// Serializes deletion vectors into a single Iceberg V3 multi-blob Puffin file.
+pub(crate) async fn write_vectors(
+    table: &Table,
+    vectors: &[(&str, &RoaringTreemap)],
+    rng: &SeRand,
+) -> Result<Vec<DeletionVectorMetadata>> {
+    if vectors.is_empty() {
+        return Ok(Vec::new());
     }
 
-    let mut selected = last.into_values().collect::<Vec<_>>();
-    selected.sort_unstable();
-    Ok(take_record_batch(&batch, &UInt64Array::from(selected))?)
-}
-
-/// Maps keys to new physical row locations and collects the old positions they replace.
-#[instrument(skip_all)]
-#[allow(clippy::type_complexity)]
-async fn build_row_updates_and_deletions(
-    data_files: &[DataFileMetadata],
-    ordered_batches: &[RecordBatch],
-    schema: &Schema,
-    ids: &[i32],
-    index: &TableIndex,
-) -> Result<(
-    Vec<(Vec<u8>, RowLocation)>,
-    BTreeMap<String, RoaringTreemap>,
-)> {
-    let mut locations = data_files.iter().flat_map(|file| {
-        (0..file.num_rows).map(|row| RowLocation {
-            file: file.path.clone(),
-            row,
-        })
-    });
-
-    let mut rows = Vec::new();
-    let mut deleted = BTreeMap::<String, RoaringTreemap>::new();
-
-    for batch in ordered_batches {
-        for key in row_keys(batch, schema, ids)? {
-            if let Some(previous) = index.location(&key).await? {
-                deleted
-                    .entry(previous.file)
-                    .or_default()
-                    .insert(previous.row);
-            }
-            rows.push((key, locations.next().ok_or(Error::InvalidIndexState)?));
+    let mut targets = HashSet::with_capacity(vectors.len());
+    for &(target, _) in vectors {
+        if !targets.insert(target) {
+            return Err(Error::InvalidIndexState);
         }
     }
 
-    if locations.next().is_some() {
-        return Err(Error::InvalidIndexState);
+    let file_id = rng.rng().gen_uuid();
+    let path = format!(
+        "{}/data/{file_id}.puffin",
+        table.metadata().location().trim_end_matches('/'),
+    );
+
+    let output = table.file_io().new_output(&path)?;
+    let mut writer = PuffinWriter::new(&output, HashMap::new(), false).await?;
+    let mut entries = Vec::with_capacity(vectors.len());
+    let mut offset = 4_u64;
+
+    for &(target, positions) in vectors {
+        let mut bitmap = Vec::new();
+        bitmap.extend_from_slice(&[0xd1, 0xd3, 0x39, 0x64]);
+        positions.serialize_into(&mut bitmap)?;
+
+        let length = u32::try_from(bitmap.len()).map_err(|_| Error::InvalidIndexState)?;
+        let checksum = crc32fast::hash(&bitmap);
+
+        let mut data = length.to_be_bytes().to_vec();
+        data.extend_from_slice(&bitmap);
+        data.extend_from_slice(&checksum.to_be_bytes());
+
+        let blob_length = data.len() as u64;
+        writer
+            .add(
+                Blob::builder()
+                    .r#type(DELETION_VECTOR_V1.into())
+                    .fields(Vec::new())
+                    .snapshot_id(-1)
+                    .sequence_number(-1)
+                    .data(data)
+                    .properties(HashMap::from([
+                        ("referenced-data-file".into(), target.into()),
+                        ("cardinality".into(), positions.len().to_string()),
+                    ]))
+                    .build(),
+                CompressionCodec::None,
+            )
+            .await?;
+
+        entries.push((target.to_owned(), positions.len(), offset, blob_length));
+        offset = offset
+            .checked_add(blob_length)
+            .ok_or(Error::InvalidIndexState)?;
     }
 
-    Ok((rows, deleted))
+    writer.close().await?;
+
+    let file_size = table.file_io().new_input(&path)?.metadata().await?.size;
+
+    Ok(entries
+        .into_iter()
+        .map(
+            |(target_file, cardinality, offset, length)| DeletionVectorMetadata {
+                puffin_path: path.clone(),
+                target_file,
+                cardinality,
+                file_size,
+                offset,
+                length,
+            },
+        )
+        .collect())
 }
 
-/// Writes cumulative deletion vectors and returns their index state and replacements.
+/// Writes cumulative deletion vectors into a single Puffin file and stages their updated index state.
 #[instrument(skip_all)]
 async fn write_deletion_vectors(
     table: &Table,
     deleted: BTreeMap<String, RoaringTreemap>,
-    index: &TableIndex,
-) -> Result<(Vec<VectorState>, Vec<DeletionVectorReplacement>)> {
-    let mut vectors = Vec::new();
-    let mut deletion_vectors = Vec::new();
+    reader: &IndexReader,
+    stager: &mut DeltaStager<'_>,
+    heartbeat: &Heartbeat,
+    rng: &SeRand,
+    ct: &CancellationToken,
+) -> Result<Vec<DeletionVectorReplacement>> {
+    if deleted.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut merged = Vec::with_capacity(deleted.len());
 
     for (target, mut positions) in deleted {
-        let previous = index.vector(&target).await?;
+        if ct.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let previous = ct
+            .run_until_cancelled(reader.vector(&target))
+            .await
+            .ok_or(Error::Cancelled)??;
         if let Some(previous) = &previous {
             positions |= RoaringTreemap::deserialize_from(previous.bitmap.as_slice())?;
         }
 
-        let metadata = write_vector(table, &target, &positions).await?;
+        merged.push((
+            target,
+            previous.map(|previous| previous.metadata),
+            positions,
+        ));
+    }
 
+    let inputs: Vec<(&str, &RoaringTreemap)> = merged
+        .iter()
+        .map(|(target, _, positions)| (target.as_str(), positions))
+        .collect();
+    let written = ct
+        .run_until_cancelled(write_vectors(table, &inputs, rng))
+        .await
+        .ok_or(Error::Cancelled)??;
+    ct.run_until_cancelled(heartbeat.beat())
+        .await
+        .ok_or(Error::Cancelled)??;
+
+    let mut deletion_vectors = Vec::with_capacity(written.len());
+    for ((_, previous, positions), metadata) in merged.into_iter().zip(written) {
         deletion_vectors.push(DeletionVectorReplacement {
-            previous: previous.map(|previous| previous.metadata),
+            previous,
             current: metadata.clone(),
         });
 
         let mut bitmap = Vec::new();
         positions.serialize_into(&mut bitmap)?;
 
-        vectors.push(VectorState { metadata, bitmap });
+        ct.run_until_cancelled(stager.push_vector(VectorState { metadata, bitmap }))
+            .await
+            .ok_or(Error::Cancelled)??;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)??;
     }
 
-    Ok((vectors, deletion_vectors))
-}
-
-fn row_keys(batch: &RecordBatch, schema: &Schema, ids: &[i32]) -> Result<Vec<Vec<u8>>> {
-    let columns = RecordBatchProjector::from_iceberg_schema(Arc::new(schema.clone()), ids)?
-        .project_column(batch.columns())?;
-
-    if columns.iter().any(|column| column.null_count() != 0) {
-        return Err(Error::InvalidIndexState);
-    }
-
-    let converter = RowConverter::new(
-        columns
-            .iter()
-            .map(|column| SortField::new(column.data_type().clone()))
-            .collect(),
-    )?;
-
-    Ok(converter
-        .convert_columns(&columns)?
-        .iter()
-        .map(|row| row.as_ref().to_vec())
-        .collect())
-}
-
-async fn write_vector(
-    table: &Table,
-    target: &str,
-    positions: &RoaringTreemap,
-) -> Result<DeletionVectorMetadata> {
-    let mut bitmap = Vec::new();
-
-    bitmap.extend_from_slice(&[0xd1, 0xd3, 0x39, 0x64]);
-    positions.serialize_into(&mut bitmap)?;
-
-    let length = u32::try_from(bitmap.len()).map_err(|_| Error::InvalidIndexState)?;
-    let checksum = crc32fast::hash(&bitmap);
-
-    let mut data = length.to_be_bytes().to_vec();
-    data.extend_from_slice(&bitmap);
-    data.extend_from_slice(&checksum.to_be_bytes());
-
-    let blob_length = data.len() as u64;
-    let path = format!(
-        "{}/data/{}.puffin",
-        table.metadata().location().trim_end_matches('/'),
-        rand::rng().gen_uuid()
-    );
-
-    let output = table.file_io().new_output(&path)?;
-    let mut writer = PuffinWriter::new(&output, HashMap::new(), false).await?;
-
-    writer
-        .add(
-            Blob::builder()
-                .r#type(DELETION_VECTOR_V1.into())
-                .fields(Vec::new())
-                .snapshot_id(-1)
-                .sequence_number(-1)
-                .data(data)
-                .properties(HashMap::from([
-                    ("referenced-data-file".into(), target.into()),
-                    ("cardinality".into(), positions.len().to_string()),
-                ]))
-                .build(),
-            CompressionCodec::None,
-        )
-        .await?;
-
-    writer.close().await?;
-
-    Ok(DeletionVectorMetadata {
-        puffin_path: path.clone(),
-        target_file: target.into(),
-        cardinality: positions.len(),
-        file_size: table.file_io().new_input(&path)?.metadata().await?.size,
-        offset: 4,
-        length: blob_length,
-    })
+    Ok(deletion_vectors)
 }

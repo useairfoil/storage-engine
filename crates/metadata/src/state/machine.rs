@@ -1,0 +1,789 @@
+use chrono::{DateTime, TimeDelta, Utc};
+use iceberg::TableIdent;
+use slatedb::DbTransaction;
+use uuid::Uuid;
+
+use super::{
+    lanes::{IndexSnapshot, LaneMut},
+    types::{
+        ClaimInspection, IngestionState, LifecycleState, MaterializationCompletion,
+        PersistedTaskFailure, PrepareCommitOutcome, RECONCILIATION_DELAY, RebaseCompletion,
+        ReconciliationState, ScheduledTask, SuspendedWork, TableState, Target, TaskKind,
+        WAL_CLEANUP_DELAY,
+    },
+};
+use crate::{
+    AcceptedIndexDelta, Error, PendingRebase, PreparedCommit, ReconciliationPlan, Result,
+    TaskAssignment, TaskFailureCode, TaskToken,
+    encoding::{KvRead, ReadyWorkKey, TableKey, TableRecordType, WorkerAssignmentKey, put_encoded},
+    files,
+};
+
+pub(crate) struct TableStateMachine<'a> {
+    table: TableKey<'a>,
+    state: TableState,
+    snapshot: IndexSnapshot,
+    dirty: bool,
+}
+
+/// Increments consecutive failures for a task lane and persists the updated failure record.
+pub(crate) async fn record_task_failure(
+    tx: &DbTransaction,
+    table: &TableKey<'_>,
+    kind: TaskKind,
+    code: TaskFailureCode,
+    failed_at: DateTime<Utc>,
+) -> Result<u32> {
+    let failure_key = table.task_failure(kind);
+    let previous: Option<PersistedTaskFailure> = tx.get_decoded(&failure_key).await?;
+    let consecutive_failures =
+        previous.map_or(1, |failure| failure.consecutive_failures.saturating_add(1));
+
+    put_encoded(
+        tx,
+        failure_key,
+        &PersistedTaskFailure {
+            code,
+            failed_at,
+            consecutive_failures,
+        },
+    )?;
+
+    Ok(consecutive_failures)
+}
+
+impl<'a> TableStateMachine<'a> {
+    /// Loads an existing table state machine from a transaction, returning `None` if unresolved.
+    pub(crate) async fn load_optional(
+        tx: &DbTransaction,
+        table: TableKey<'a>,
+    ) -> Result<Option<Self>> {
+        let Some(state) = tx
+            .get_decoded::<TableState>(table.record(TableRecordType::TableState))
+            .await?
+        else {
+            return Ok(None);
+        };
+        let snapshot = IndexSnapshot::capture(&state);
+
+        Ok(Some(Self {
+            table,
+            state,
+            snapshot,
+            dirty: false,
+        }))
+    }
+
+    /// Loads an existing table state machine or returns `TableNotResolved`.
+    pub(crate) async fn load(tx: &DbTransaction, table: TableKey<'a>) -> Result<Self> {
+        Self::load_optional(tx, table)
+            .await?
+            .ok_or(Error::TableNotResolved(table.table_uuid))
+    }
+
+    /// Loads an existing table state machine or initializes a new active one for resolution.
+    pub(crate) async fn load_or_init(
+        tx: &DbTransaction,
+        table: TableKey<'a>,
+        table_ident: &TableIdent,
+    ) -> Result<Self> {
+        if let Some(machine) = Self::load_optional(tx, table).await? {
+            return Ok(machine);
+        }
+
+        let state = TableState::new(table_ident.clone());
+        Ok(Self {
+            table,
+            state,
+            snapshot: IndexSnapshot::empty(),
+            dirty: true,
+        })
+    }
+
+    /// Wraps an already decoded `TableState` into a state machine for transitions.
+    pub(crate) fn from_state(table: TableKey<'a>, state: TableState) -> Self {
+        let snapshot = IndexSnapshot::capture(&state);
+        Self {
+            table,
+            state,
+            snapshot,
+            dirty: false,
+        }
+    }
+
+    /// Returns a shared reference to the current persisted table state.
+    pub(crate) fn state(&self) -> &TableState {
+        &self.state
+    }
+
+    /// Applies table resolution or metadata update, rebinding renamed identifiers and updating interval.
+    pub(crate) fn rebind_and_configure(
+        &mut self,
+        new_ident: &TableIdent,
+        checkpoint_interval_sec: u64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        if self.state.is_deleting() {
+            return Err(Error::TableDeleting(self.table.table_uuid));
+        }
+
+        if self.state.table_ident != *new_ident {
+            for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
+                if let Some(task) = self
+                    .state
+                    .lane_mut(kind)
+                    .and_then(LaneMut::scheduled_task_mut)
+                    && task
+                        .assignment()
+                        .is_some_and(|a| a.token.table_ident != *new_ident)
+                {
+                    *task = ScheduledTask::Waiting { eligible_at: now };
+                }
+            }
+            self.state.table_ident = new_ident.clone();
+        }
+
+        self.state.checkpoint_interval_sec = checkpoint_interval_sec;
+        self.state.checkpoint_eligible_at(now)?;
+        self.dirty = true;
+
+        Ok(())
+    }
+
+    /// Resumes a halted table, clearing ingestion task failures and re-enqueuing pending work.
+    pub(crate) fn resume(
+        &mut self,
+        tx: &DbTransaction,
+        next_sequence: u64,
+        now: DateTime<Utc>,
+    ) -> Result<bool> {
+        let (suspended, wal_cleanup) = match &mut self.state.lifecycle {
+            LifecycleState::Deleting { .. } => {
+                return Err(Error::TableDeleting(self.table.table_uuid));
+            }
+            LifecycleState::Active { .. } => return Ok(false),
+            LifecycleState::Halted {
+                suspended,
+                wal_cleanup,
+            } => (
+                std::mem::replace(suspended, SuspendedWork::None),
+                wal_cleanup.take(),
+            ),
+        };
+
+        for kind in [TaskKind::Materialize, TaskKind::Reconcile] {
+            tx.delete(self.table.task_failure(kind))?;
+        }
+
+        let ingestion = match suspended {
+            SuspendedWork::Rebase { rebase_id } => IngestionState::Rebasing {
+                rebase_id,
+                task: ScheduledTask::Waiting { eligible_at: now },
+            },
+            SuspendedWork::Reconciliation { plan, prepared } => {
+                let materialization = (self.state.materialized_next < next_sequence)
+                    .then_some(ScheduledTask::Waiting { eligible_at: now });
+                let task = ScheduledTask::Waiting { eligible_at: now };
+                let reconciliation = if prepared {
+                    ReconciliationState::Prepared { plan, task }
+                } else {
+                    ReconciliationState::Planned { plan, task }
+                };
+
+                IngestionState::Normal {
+                    materialization,
+                    reconciliation,
+                }
+            }
+            SuspendedWork::None => {
+                let materialization = (self.state.materialized_next < next_sequence)
+                    .then_some(ScheduledTask::Waiting { eligible_at: now });
+                let reconciliation = if self.state.desired_revision > self.state.reconciled_revision
+                {
+                    ReconciliationState::Waiting { eligible_at: now }
+                } else {
+                    ReconciliationState::Idle
+                };
+
+                IngestionState::Normal {
+                    materialization,
+                    reconciliation,
+                }
+            }
+        };
+
+        self.state.lifecycle = LifecycleState::Active {
+            ingestion,
+            wal_cleanup,
+        };
+        self.dirty = true;
+
+        Ok(true)
+    }
+
+    /// Transitions the table to `Deleting`, fencing active workers and scheduling deletion after leases expire.
+    pub(crate) fn begin_delete(&mut self, tx: &DbTransaction, now: DateTime<Utc>) -> Result<bool> {
+        if self.state.is_deleting() {
+            return Ok(false);
+        }
+
+        let mut eligible_at = now;
+        for kind in [
+            TaskKind::Materialize,
+            TaskKind::Reconcile,
+            TaskKind::GarbageCollectWal,
+        ] {
+            tx.delete(self.table.task_failure(kind))?;
+            if let Some(assignment) = self.state.lane_assignment(kind) {
+                // Allow existing workers to observe fencing before removing their files.
+                eligible_at = eligible_at.max(assignment.expires_at);
+            }
+        }
+
+        if self.state.pending_rebase().is_some() {
+            tx.delete(self.table.record(TableRecordType::PendingRebase))?;
+        }
+        if matches!(
+            self.state.lifecycle,
+            LifecycleState::Active {
+                ingestion: IngestionState::Normal {
+                    reconciliation: ReconciliationState::Prepared { .. },
+                    ..
+                },
+                ..
+            } | LifecycleState::Halted {
+                suspended: SuspendedWork::Reconciliation { prepared: true, .. },
+                ..
+            }
+        ) {
+            tx.delete(self.table.record(TableRecordType::PreparedCommit))?;
+        }
+
+        self.state.lifecycle = LifecycleState::Deleting {
+            task: ScheduledTask::Waiting { eligible_at },
+        };
+        self.dirty = true;
+
+        Ok(true)
+    }
+
+    /// Validates WAL append preconditions and schedules materialization if idle.
+    pub(crate) fn on_wal_append(
+        &mut self,
+        table_ident: &TableIdent,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        match &self.state.lifecycle {
+            LifecycleState::Deleting { .. } => {
+                return Err(Error::TableDeleting(self.table.table_uuid));
+            }
+            LifecycleState::Halted { .. } => {
+                return Err(Error::TableHalted(self.table.table_uuid));
+            }
+            LifecycleState::Active { .. } => {}
+        }
+
+        if self.state.table_ident != *table_ident {
+            return Err(Error::TableIdentMismatch {
+                expected: self.state.table_ident.clone(),
+                actual: table_ident.clone(),
+            });
+        }
+
+        if matches!(
+            self.state.lane(TaskKind::Materialize),
+            Some(super::lanes::LaneView::Materialize(None))
+        ) {
+            let eligible_at = self.state.checkpoint_eligible_at(now)?;
+            if let Some(LaneMut::Materialize(slot)) = self.state.lane_mut(TaskKind::Materialize) {
+                *slot = Some(ScheduledTask::Waiting { eligible_at });
+                self.dirty = true;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Inspects a ready lane for claiming, returning the lane intent and any expired assignment.
+    pub(crate) fn inspect_claim(
+        &self,
+        kind: TaskKind,
+        now: DateTime<Utc>,
+        plan_id: impl FnOnce() -> Uuid,
+    ) -> Result<Option<ClaimInspection>> {
+        let lane_view = self.state.lane(kind).ok_or(Error::InvalidTaskState)?;
+        let eligible_at = lane_view.ready_at().ok_or(Error::InvalidTaskState)?;
+        if eligible_at > now {
+            return Ok(None);
+        }
+
+        let expired_at = lane_view
+            .assignment()
+            .map(|assignment| assignment.expires_at);
+        let lane = lane_view.claimed_lane(&self.state, plan_id)?;
+
+        Ok(Some(ClaimInspection {
+            lane,
+            eligible_at,
+            expired_at,
+        }))
+    }
+
+    /// Transitions a claimed lane into `Running` with the supplied assignment.
+    pub(crate) fn assign(&mut self, kind: TaskKind, assignment: TaskAssignment) -> Result<()> {
+        self.state
+            .lane_mut(kind)
+            .ok_or(Error::InvalidTaskState)?
+            .assign(assignment)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Extends the active lease expiration for a running task lane.
+    pub(crate) fn heartbeat(
+        &mut self,
+        kind: TaskKind,
+        expires_at: DateTime<Utc>,
+    ) -> Result<TaskAssignment> {
+        let Some(ScheduledTask::Running { assignment }) = self
+            .state
+            .lane_mut(kind)
+            .and_then(LaneMut::scheduled_task_mut)
+        else {
+            return Err(Error::TaskFenced);
+        };
+        assignment.expires_at = expires_at;
+        let updated = assignment.as_ref().clone();
+        self.dirty = true;
+
+        Ok(updated)
+    }
+
+    /// Records a task failure and either halts the table or schedules a retry with backoff.
+    pub(crate) async fn fail(
+        &mut self,
+        tx: &DbTransaction,
+        kind: TaskKind,
+        code: TaskFailureCode,
+        now: DateTime<Utc>,
+        backoff: impl FnOnce(u32) -> TimeDelta,
+    ) -> Result<()> {
+        let consecutive_failures = record_task_failure(tx, &self.table, kind, code, now).await?;
+
+        if code.is_non_transient() && matches!(kind, TaskKind::Materialize | TaskKind::Reconcile) {
+            let LifecycleState::Active {
+                ingestion,
+                wal_cleanup,
+            } = std::mem::replace(
+                &mut self.state.lifecycle,
+                LifecycleState::Halted {
+                    suspended: SuspendedWork::None,
+                    wal_cleanup: None,
+                },
+            )
+            else {
+                return Err(Error::TaskFenced);
+            };
+
+            let suspended = match ingestion {
+                IngestionState::Rebasing { rebase_id, .. } => SuspendedWork::Rebase { rebase_id },
+                IngestionState::Normal { reconciliation, .. } => match reconciliation {
+                    ReconciliationState::Planned { plan, .. } => SuspendedWork::Reconciliation {
+                        plan,
+                        prepared: false,
+                    },
+                    ReconciliationState::Prepared { plan, .. } => SuspendedWork::Reconciliation {
+                        plan,
+                        prepared: true,
+                    },
+                    ReconciliationState::Idle | ReconciliationState::Waiting { .. } => {
+                        SuspendedWork::None
+                    }
+                },
+            };
+
+            self.state.lifecycle = LifecycleState::Halted {
+                suspended,
+                wal_cleanup,
+            };
+        } else {
+            let task = self
+                .state
+                .lane_mut(kind)
+                .and_then(LaneMut::scheduled_task_mut)
+                .ok_or(Error::TaskFenced)?;
+            *task = ScheduledTask::Waiting {
+                eligible_at: now + backoff(consecutive_failures),
+            };
+        }
+
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Advances materialization progress and schedules follow-up materialization, reconciliation, and WAL GC.
+    pub(crate) fn complete_materialization(
+        &mut self,
+        tx: &DbTransaction,
+        completion: MaterializationCompletion,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let next_checkpoint = self.state.checkpoint_eligible_at(now)?;
+        let LifecycleState::Active {
+            ingestion:
+                IngestionState::Normal {
+                    materialization,
+                    reconciliation,
+                },
+            wal_cleanup,
+        } = &mut self.state.lifecycle
+        else {
+            return Err(Error::InvalidTaskState);
+        };
+
+        self.state.desired_revision = completion.desired_revision;
+        self.state.materialized_next = completion.materialized_next;
+        if let Some(delta) = completion.index_delta {
+            self.state.last_index_delta = Some(AcceptedIndexDelta::Materialize(delta));
+        }
+
+        let eligible_at = if completion.capped {
+            now
+        } else {
+            next_checkpoint
+        };
+        *materialization = (completion.materialized_next < completion.next_sequence)
+            .then_some(ScheduledTask::Waiting { eligible_at });
+
+        if matches!(reconciliation, ReconciliationState::Idle)
+            && self.state.desired_revision > self.state.reconciled_revision
+        {
+            *reconciliation = ReconciliationState::Waiting {
+                eligible_at: now + RECONCILIATION_DELAY,
+            };
+        }
+
+        if wal_cleanup.is_none() {
+            *wal_cleanup = Some(ScheduledTask::Waiting {
+                eligible_at: now + WAL_CLEANUP_DELAY,
+            });
+        }
+
+        tx.delete(self.table.task_failure(TaskKind::Materialize))?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Completes a WAL cleanup batch and re-schedules immediately if deletions remain.
+    pub(crate) fn complete_wal_cleanup(
+        &mut self,
+        tx: &DbTransaction,
+        has_remaining: bool,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let Some(LaneMut::GarbageCollectWal(wal_cleanup)) =
+            self.state.lane_mut(TaskKind::GarbageCollectWal)
+        else {
+            return Err(Error::InvalidTaskState);
+        };
+        if wal_cleanup.is_none() {
+            return Err(Error::InvalidTaskState);
+        }
+
+        *wal_cleanup = has_remaining.then_some(ScheduledTask::Waiting { eligible_at: now });
+        tx.delete(self.table.task_failure(TaskKind::GarbageCollectWal))?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Transitions a planned reconciliation into `Prepared` and persists the prepared Iceberg commit.
+    pub(crate) fn mark_commit_prepared(
+        &mut self,
+        tx: &DbTransaction,
+        expected_plan: &ReconciliationPlan,
+        commit: &PreparedCommit,
+    ) -> Result<PrepareCommitOutcome> {
+        let Some(LaneMut::Reconcile(reconciliation)) = self.state.lane_mut(TaskKind::Reconcile)
+        else {
+            return Err(Error::TaskFenced);
+        };
+
+        match reconciliation {
+            ReconciliationState::Prepared { plan, .. } if plan == expected_plan => {
+                Ok(PrepareCommitOutcome::AlreadyPrepared)
+            }
+            ReconciliationState::Planned { plan, .. } if plan == expected_plan => {
+                let ReconciliationState::Planned { plan, task } =
+                    std::mem::replace(reconciliation, ReconciliationState::Idle)
+                else {
+                    unreachable!();
+                };
+                *reconciliation = ReconciliationState::Prepared { plan, task };
+                put_encoded(tx, self.table.record(TableRecordType::PreparedCommit), commit)?;
+                self.dirty = true;
+                Ok(PrepareCommitOutcome::NewlyPrepared)
+            }
+            _ => Err(Error::TaskFenced),
+        }
+    }
+
+    /// Confirms an observed catalog commit for the pinned plan, even if halted or after lease expiry.
+    pub(crate) async fn confirm_reconciliation(
+        &mut self,
+        tx: &DbTransaction,
+        expected_plan: &ReconciliationPlan,
+        snapshot_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        match &mut self.state.lifecycle {
+            LifecycleState::Active {
+                ingestion: IngestionState::Normal { reconciliation, .. },
+                ..
+            } => {
+                let ReconciliationState::Prepared { plan, .. } = reconciliation else {
+                    return Err(Error::TaskFenced);
+                };
+                if plan != expected_plan {
+                    return Err(Error::TaskFenced);
+                }
+
+                self.state.reconciled_revision = expected_plan.target_revision;
+                self.state.reconciled_snapshot_id = Some(snapshot_id);
+                *reconciliation = if self.state.desired_revision > self.state.reconciled_revision {
+                    ReconciliationState::Waiting {
+                        eligible_at: now + RECONCILIATION_DELAY,
+                    }
+                } else {
+                    ReconciliationState::Idle
+                };
+            }
+            LifecycleState::Halted { suspended, .. } => {
+                let SuspendedWork::Reconciliation {
+                    plan,
+                    prepared: true,
+                } = suspended
+                else {
+                    return Err(Error::TaskFenced);
+                };
+                if plan != expected_plan {
+                    return Err(Error::TaskFenced);
+                }
+
+                self.state.reconciled_revision = expected_plan.target_revision;
+                self.state.reconciled_snapshot_id = Some(snapshot_id);
+                *suspended = SuspendedWork::None;
+            }
+            _ => return Err(Error::TaskFenced),
+        }
+
+        files::prune_reconciled_history(tx, &self.table, expected_plan.target_revision).await?;
+        tx.delete(self.table.record(TableRecordType::PreparedCommit))?;
+        tx.delete(self.table.task_failure(TaskKind::Reconcile))?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Transitions an active reconciliation into an immediate append rebase or an upsert index rebase.
+    pub(crate) fn begin_rebase(
+        &mut self,
+        tx: &DbTransaction,
+        expected_plan: &ReconciliationPlan,
+        target_snapshot_id: i64,
+        pending: Option<&PendingRebase>,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let LifecycleState::Active { ingestion, .. } = &mut self.state.lifecycle else {
+            return Err(Error::TaskFenced);
+        };
+        let IngestionState::Normal { reconciliation, .. } = ingestion else {
+            return Err(Error::TaskFenced);
+        };
+
+        let was_prepared = match reconciliation {
+            ReconciliationState::Planned { plan, .. } if plan == expected_plan => false,
+            ReconciliationState::Prepared { plan, .. } if plan == expected_plan => true,
+            _ => return Err(Error::TaskFenced),
+        };
+
+        if was_prepared {
+            tx.delete(self.table.record(TableRecordType::PreparedCommit))?;
+        }
+        tx.delete(self.table.task_failure(TaskKind::Reconcile))?;
+
+        if let Some(pending) = pending {
+            put_encoded(tx, self.table.record(TableRecordType::PendingRebase), pending)?;
+            *ingestion = IngestionState::Rebasing {
+                rebase_id: pending.id,
+                task: ScheduledTask::Waiting { eligible_at: now },
+            };
+        } else {
+            self.state.reconciled_snapshot_id = Some(target_snapshot_id);
+            *reconciliation = if self.state.desired_revision > self.state.reconciled_revision {
+                ReconciliationState::Waiting { eligible_at: now }
+            } else {
+                ReconciliationState::Idle
+            };
+        }
+
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Completes an index rebase and returns ingestion to normal mode with pending work scheduled.
+    pub(crate) fn complete_rebase(
+        &mut self,
+        tx: &DbTransaction,
+        completion: RebaseCompletion,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let next_checkpoint = self.state.checkpoint_eligible_at(now)?;
+        let LifecycleState::Active { ingestion, .. } = &mut self.state.lifecycle else {
+            return Err(Error::InvalidTaskResult);
+        };
+        let IngestionState::Rebasing {
+            rebase_id: active_id,
+            ..
+        } = ingestion
+        else {
+            return Err(Error::InvalidTaskResult);
+        };
+        if *active_id != completion.rebase_id {
+            return Err(Error::InvalidTaskResult);
+        }
+
+        self.state.desired_revision = completion.desired_revision;
+        self.state.index_rebase_seq = completion.rebase_delta.seq;
+        self.state.last_index_delta = Some(AcceptedIndexDelta::Rebase(completion.rebase_delta));
+        self.state.reconciled_snapshot_id = Some(completion.target_snapshot_id);
+
+        let materialization = (self.state.materialized_next < completion.next_sequence).then_some(
+            ScheduledTask::Waiting {
+                eligible_at: next_checkpoint,
+            },
+        );
+        let reconciliation = if self.state.desired_revision > self.state.reconciled_revision {
+            ReconciliationState::Waiting { eligible_at: now }
+        } else {
+            ReconciliationState::Idle
+        };
+
+        *ingestion = IngestionState::Normal {
+            materialization,
+            reconciliation,
+        };
+
+        tx.delete(self.table.record(TableRecordType::PendingRebase))?;
+        tx.delete(self.table.task_failure(TaskKind::Materialize))?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Persists the updated state and synchronizes all `ReadyWorkKey` and `WorkerAssignmentKey` indexes.
+    pub(crate) async fn save(&self, tx: &DbTransaction) -> Result<[Option<DateTime<Utc>>; 4]> {
+        if !self.dirty {
+            return Ok([None; 4]);
+        }
+
+        let mut scheduled = [None; 4];
+        let after = IndexSnapshot::capture(&self.state);
+        for kind in TaskKind::ALL {
+            let before_lane = self.snapshot.lane(kind);
+            let after_lane = after.lane(kind);
+
+            if before_lane.ready_at != after_lane.ready_at {
+                let target = self.target(kind);
+                if let Some(old_at) = before_lane.ready_at {
+                    tx.delete(
+                        ReadyWorkKey {
+                            target: &target,
+                            at: old_at,
+                        }
+                        .encode(),
+                    )?;
+                }
+                if let Some(new_at) = after_lane.ready_at {
+                    put_encoded(
+                        tx,
+                        ReadyWorkKey {
+                            target: &target,
+                            at: new_at,
+                        }
+                        .encode(),
+                        &target,
+                    )?;
+                    scheduled[kind.tag() as usize] = Some(new_at);
+                }
+            }
+
+            if let Some((old_worker_id, old_attempt_id)) = before_lane.worker
+                && after_lane.worker != before_lane.worker
+                && after_lane.worker.map(|(worker, _)| worker) != Some(old_worker_id)
+            {
+                let old_key = WorkerAssignmentKey {
+                    worker_id: old_worker_id,
+                }
+                .encode();
+                if tx
+                    .get_decoded::<TaskAssignment>(&old_key)
+                    .await?
+                    .is_some_and(|worker| worker.token.attempt_id == old_attempt_id)
+                {
+                    tx.delete(old_key)?;
+                }
+            }
+
+            if let Some(assignment) = self.state.lane_assignment(kind)
+                && (after_lane.worker != before_lane.worker
+                    || after_lane.ready_at != before_lane.ready_at)
+            {
+                put_encoded(
+                    tx,
+                    WorkerAssignmentKey::for_token(&assignment.token).encode(),
+                    assignment,
+                )?;
+            }
+        }
+
+        put_encoded(
+            tx,
+            self.table.record(TableRecordType::TableState),
+            &self.state,
+        )?;
+        Ok(scheduled)
+    }
+
+    /// Removes a deleting table's index entries and wipes all records under its table prefix.
+    pub(crate) async fn destroy(self, tx: &DbTransaction, token: &TaskToken) -> Result<()> {
+        let LifecycleState::Deleting {
+            task: ScheduledTask::Running { assignment },
+        } = &self.state.lifecycle
+        else {
+            return Err(Error::InvalidTaskState);
+        };
+
+        let target = self.target(TaskKind::DeleteTable);
+        tx.delete(
+            ReadyWorkKey {
+                target: &target,
+                at: assignment.expires_at,
+            }
+            .encode(),
+        )?;
+        tx.delete(WorkerAssignmentKey::for_token(token).encode())?;
+
+        let mut scan = tx.kv_scan(self.table.records()).await?;
+        while let Some(entry) = scan.next().await? {
+            tx.delete(entry.key)?;
+        }
+
+        Ok(())
+    }
+
+    fn target(&self, kind: TaskKind) -> Target {
+        Target {
+            catalog_id: self.table.catalog_id.clone(),
+            table_uuid: self.table.table_uuid,
+            kind,
+        }
+    }
+}

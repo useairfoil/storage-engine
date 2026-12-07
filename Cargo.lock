@@ -4921,6 +4921,7 @@ dependencies = [
  "se-worker",
  "serde_json",
  "thiserror 2.0.20",
+ "tikv-jemallocator",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -4932,20 +4933,15 @@ dependencies = [
 name = "se-common"
 version = "0.0.0-dev"
 dependencies = [
- "async-trait",
  "backon",
- "bytes",
  "chrono",
- "insta",
  "object_store 0.14.1",
  "opendata-common",
- "paste",
  "rand 0.10.2",
  "rand_xoshiro 0.8.1",
  "serde",
+ "serde_json",
  "slatedb-common 0.16.0",
- "slatedb-txn-obj 0.16.0",
- "thiserror 2.0.20",
  "thread_local",
  "tokio",
  "ulid",
@@ -4959,14 +4955,21 @@ dependencies = [
  "arrow-array",
  "arrow-flight",
  "arrow-schema",
+ "async-trait",
  "datafusion",
+ "futures",
  "iceberg",
  "iceberg-datafusion",
+ "insta",
  "object_store 0.14.1",
+ "parquet",
  "prost",
  "se-common",
+ "se-iceberg",
  "se-ingestion",
+ "se-metadata",
  "se-metadata-client",
+ "se-wal",
  "serde",
  "serde_json",
  "tokio",
@@ -4974,6 +4977,7 @@ dependencies = [
  "tokio-util",
  "tonic",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -4983,17 +4987,20 @@ dependencies = [
  "async-trait",
  "axum",
  "bytes",
+ "crc32fast",
  "futures",
  "iceberg",
  "iceberg-catalog-rest",
  "insta",
  "object_store 0.14.1",
+ "roaring",
  "se-common",
  "se-iceberg",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
  "tracing",
  "typetag",
  "uuid",
@@ -5006,6 +5013,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "chrono",
  "datafusion-common",
  "futures",
  "iceberg",
@@ -5052,17 +5060,21 @@ version = "0.0.0-dev"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "bytes",
  "crc32fast",
  "datafusion",
  "futures",
+ "hex",
  "iceberg",
  "insta",
  "object_store 0.14.1",
+ "opendata-common",
  "parquet",
- "rand 0.10.2",
+ "prost",
  "roaring",
  "se-common",
  "se-iceberg",
+ "se-materialization",
  "se-metadata",
  "se-metadata-client",
  "se-wal",
@@ -5071,6 +5083,7 @@ dependencies = [
  "slatedb 0.16.0",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -5091,7 +5104,6 @@ dependencies = [
  "object_store 0.14.1",
  "opendata-common",
  "prost",
- "rand 0.10.2",
  "se-common",
  "se-iceberg",
  "se-metadata",
@@ -5101,6 +5113,7 @@ dependencies = [
  "slatedb 0.16.0",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-util",
  "tracing",
  "ulid",
  "uuid",
@@ -5112,15 +5125,23 @@ version = "0.0.0-dev"
 dependencies = [
  "async-trait",
  "axum",
+ "chrono",
  "iceberg",
+ "iceberg-catalog-rest",
  "insta",
+ "object_store 0.14.1",
  "reqwest 0.13.4",
  "reqwest-middleware",
  "reqwest-tracing",
  "se-common",
+ "se-iceberg",
  "se-metadata",
+ "se-metadata-client",
+ "se-metadata-server",
+ "se-secret-store",
  "se-wal",
  "serde",
+ "slatedb 0.16.0",
  "thiserror 2.0.20",
  "tokio",
  "tracing",
@@ -5135,6 +5156,7 @@ dependencies = [
  "arrow-schema",
  "axum",
  "axum-tracing-opentelemetry",
+ "chrono",
  "iceberg",
  "insta",
  "object_store 0.14.1",
@@ -5146,7 +5168,6 @@ dependencies = [
  "se-metadata",
  "se-metadata-client",
  "se-secret-store",
- "se-wal",
  "serde",
  "serde_json",
  "slatedb 0.16.0",
@@ -5165,7 +5186,6 @@ name = "se-observability"
 version = "0.0.0-dev"
 dependencies = [
  "chrono",
- "insta",
  "nu-ansi-term",
  "opentelemetry",
  "opentelemetry-otlp",
@@ -5175,6 +5195,25 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "se-reconciliation"
+version = "0.0.0-dev"
+dependencies = [
+ "iceberg",
+ "iceberg-catalog-rest",
+ "insta",
+ "se-common",
+ "se-iceberg",
+ "se-metadata",
+ "se-metadata-client",
+ "se-reconciliation",
+ "serde",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "uuid",
 ]
 
 [[package]]
@@ -5206,9 +5245,7 @@ dependencies = [
  "arrow-schema",
  "bytesize",
  "clap",
- "datafusion",
  "iceberg",
- "insta",
  "rand 0.10.2",
  "reqwest 0.13.4",
  "se-common",
@@ -5218,6 +5255,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.20",
+ "tikv-jemallocator",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -5254,20 +5292,20 @@ version = "0.0.0-dev"
 dependencies = [
  "arrow-array",
  "arrow-schema",
- "async-trait",
- "axum",
  "chrono",
  "futures",
  "iceberg",
+ "iceberg-catalog-rest",
  "insta",
  "object_store 0.14.1",
  "parquet",
- "rand 0.10.2",
  "roaring",
  "se-common",
  "se-iceberg",
  "se-materialization",
+ "se-metadata",
  "se-metadata-client",
+ "se-reconciliation",
  "se-wal",
  "serde",
  "serde_json",
@@ -5275,7 +5313,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "typetag",
  "uuid",
 ]
 
@@ -5944,6 +5981,26 @@ dependencies = [
  "byteorder",
  "integer-encoding",
  "ordered-float 2.10.1",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]

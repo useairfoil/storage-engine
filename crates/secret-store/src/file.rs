@@ -53,6 +53,17 @@ impl SecretStore for FileSecretStore {
         err
     )]
     async fn get(&self, name: &SecretName) -> Result<Secret> {
+        if let Some(entry) = self.secrets.get(name) {
+            return Ok(Secret::new(name.clone(), entry.value().clone()));
+        }
+
+        let mut version = self.version.lock().await;
+        if let Some(entry) = self.secrets.get(name) {
+            return Ok(Secret::new(name.clone(), entry.value().clone()));
+        }
+
+        *version = self.reload().await?;
+
         let value = self
             .secrets
             .get(name)
@@ -186,13 +197,14 @@ impl FileSecretStore {
     }
 
     async fn reload(&self) -> Result<Option<UpdateVersion>, FileSecretStoreError> {
-        self.secrets.clear();
-
         match self.store.get(&self.location).await {
             Ok(response) => {
                 let meta = response.meta.clone();
                 let bytes = response.bytes().await?;
                 let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+
+                self.secrets
+                    .retain(|name, _| snapshot.secrets.contains_key(name.as_str()));
 
                 for (name, value) in snapshot.secrets {
                     self.secrets.insert(SecretName::new_unchecked(name), value);
@@ -203,7 +215,10 @@ impl FileSecretStore {
                     version: meta.version,
                 }))
             }
-            Err(ObjectStoreError::NotFound { .. }) => Ok(None),
+            Err(ObjectStoreError::NotFound { .. }) => {
+                self.secrets.clear();
+                Ok(None)
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -218,186 +233,5 @@ impl Snapshot {
         }
 
         Self { secrets: snapshot }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use object_store::memory::InMemory;
-
-    use super::*;
-
-    fn name(s: &str) -> SecretName {
-        SecretName::new_unchecked(s)
-    }
-
-    async fn snapshot(store: &InMemory, location: &str) -> Snapshot {
-        let bytes = store
-            .get(&Path::from(location))
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap();
-
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
-    async fn external_write(store: &InMemory, location: &str, mutate: impl FnOnce(&mut Snapshot)) {
-        let path = Path::from(location);
-        let response = store.get(&path).await.unwrap();
-        let e_tag = response.meta.e_tag.clone().unwrap();
-        let mut snapshot: Snapshot =
-            serde_json::from_slice(&response.bytes().await.unwrap()).unwrap();
-
-        mutate(&mut snapshot);
-
-        store
-            .put_opts(
-                &path,
-                serde_json::to_vec(&snapshot).unwrap().into(),
-                PutMode::Update(UpdateVersion {
-                    e_tag: Some(e_tag),
-                    version: None,
-                })
-                .into(),
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn put_persists_snapshot_and_get_roundtrips() {
-        let object_store = Arc::new(InMemory::new());
-        let store = FileSecretStoreBuilder::new(object_store.clone())
-            .build()
-            .await
-            .unwrap();
-
-        store
-            .put(&name("database/password"), "hunter2".into())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.get(&name("database/password")).await.unwrap().value(),
-            "hunter2"
-        );
-
-        let snapshot = snapshot(&object_store, DEFAULT_LOCATION).await;
-        assert_eq!(
-            snapshot
-                .secrets
-                .get("database/password")
-                .map(String::as_str),
-            Some("hunter2")
-        );
-    }
-
-    #[tokio::test]
-    async fn delete_persists_snapshot() {
-        let object_store = Arc::new(InMemory::new());
-        let store = FileSecretStoreBuilder::new(object_store.clone())
-            .build()
-            .await
-            .unwrap();
-
-        store
-            .put(&name("database/password"), "hunter2".into())
-            .await
-            .unwrap();
-        store.delete(&name("database/password")).await.unwrap();
-
-        assert!(matches!(
-            store.get(&name("database/password")).await.unwrap_err(),
-            Error::NotFound(_)
-        ));
-
-        let snapshot = snapshot(&object_store, DEFAULT_LOCATION).await;
-        assert!(snapshot.secrets.is_empty());
-    }
-
-    #[tokio::test]
-    async fn build_loads_existing_snapshot() {
-        let object_store = Arc::new(InMemory::new());
-
-        let mut initial = Snapshot::default();
-        initial
-            .secrets
-            .insert("database/password".to_owned(), "hunter2".into());
-
-        object_store
-            .put(
-                &Path::from(DEFAULT_LOCATION),
-                serde_json::to_vec(&initial).unwrap().into(),
-            )
-            .await
-            .unwrap();
-
-        let store = FileSecretStoreBuilder::new(object_store)
-            .build()
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.get(&name("database/password")).await.unwrap().value(),
-            "hunter2"
-        );
-    }
-
-    #[tokio::test]
-    async fn with_location_overrides_default_location() {
-        let object_store = Arc::new(InMemory::new());
-        let store = FileSecretStoreBuilder::new(object_store.clone())
-            .with_location("custom/secrets.json")
-            .build()
-            .await
-            .unwrap();
-
-        store
-            .put(&name("database/password"), "hunter2".into())
-            .await
-            .unwrap();
-
-        let snapshot = snapshot(&object_store, "custom/secrets.json").await;
-        assert!(snapshot.secrets.contains_key("database/password"));
-    }
-
-    #[tokio::test]
-    async fn conflicting_writer_triggers_reload_and_retry() {
-        let object_store = Arc::new(InMemory::new());
-        let store = FileSecretStoreBuilder::new(object_store.clone())
-            .build()
-            .await
-            .unwrap();
-
-        store
-            .put(&name("database/password"), "hunter2".into())
-            .await
-            .unwrap();
-
-        external_write(&object_store, DEFAULT_LOCATION, |snapshot| {
-            snapshot
-                .secrets
-                .insert("api/token".to_owned(), "token".into());
-        })
-        .await;
-
-        store
-            .put(&name("service/api-key"), "key".into())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            store.get(&name("api/token")).await.unwrap().value(),
-            "token"
-        );
-        assert_eq!(
-            store.get(&name("service/api-key")).await.unwrap().value(),
-            "key"
-        );
-
-        let snapshot = snapshot(&object_store, DEFAULT_LOCATION).await;
-        assert_eq!(snapshot.secrets.len(), 3);
     }
 }

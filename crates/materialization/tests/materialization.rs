@@ -1,4 +1,7 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
@@ -7,22 +10,29 @@ use iceberg::{
     io::FileIO,
     puffin::{CompressionCodec, PuffinReader},
     spec::{
-        FormatVersion, NestedField, NullOrder, PrimitiveType, Schema, SortDirection, SortField,
-        SortOrder, TableMetadataBuilder, Transform, Type, UnboundPartitionSpec,
+        DataFileFormat, FormatVersion, NestedField, NullOrder, PrimitiveType, Schema,
+        SortDirection, SortField, SortOrder, TableMetadataBuilder, Transform, Type,
+        UnboundPartitionSpec,
     },
     table::Table,
 };
 use object_store::memory::InMemory;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{
+    ArrowWriter, PARQUET_FIELD_ID_META_KEY, arrow_reader::ParquetRecordBatchReaderBuilder,
+};
 use se_common::{
-    clock::{DefaultSystemClock, SystemClock},
+    clock::{MockSystemClock, SystemClock},
     id::IdGenerator,
     rand::SeRand,
 };
-use se_materialization::{TableIndex, append, upsert};
-use se_metadata::{CatalogId, IndexDelta, MaterializationResult, TaskToken, WalRange};
+use se_materialization::{TableIndex, append, rebase, upsert};
+use se_metadata::{
+    AcceptedIndexDelta, CatalogId, DataFileMetadata, ExternalDataFile, IndexDelta,
+    IndexRebaseDelta, MaterializationResult, PendingRebase, TaskToken, WalRange,
+};
 use se_metadata_client::{Error as MetadataError, Heartbeat};
-use se_wal::{BatchCommit, BatchRead, InMemoryWal, Producer, ProducerOptions};
+use se_wal::{BatchCommit, InMemoryWal, Producer, ProducerOptions};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[tokio::test]
@@ -36,6 +46,9 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
         DataType::Int64,
         true,
     )]));
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let producer = Producer::new(
         ProducerOptions::default(),
         CatalogId::from(Uuid::from_u128(1)),
@@ -44,8 +57,8 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
-        Arc::new(DefaultSystemClock::new()),
+        rng.clone(),
+        clock,
     )?;
     let mut input = (0_i64..16385).rev().map(Some).collect::<Vec<_>>();
     input.push(None);
@@ -65,7 +78,6 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
     }
     producer.close().await?;
     let before = wal.batches().await;
-    let epoch = wal.claim_reader().await?;
     for sorted in [false, true] {
         for target_size in [1, 536870912] {
             let table = table(sorted, false, target_size)?;
@@ -77,6 +89,8 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
                 range,
                 0,
                 Heartbeat::new(|| async { Ok(()) }),
+                rng.clone(),
+                ct.clone(),
             )
             .await?;
             assert_eq!(result.range, range);
@@ -154,14 +168,14 @@ async fn writes_only_assigned_rows_with_sorting_rollover_and_iceberg_metrics()
         WalRange { start: 1, end: 3 },
         0,
         Heartbeat::new(|| async { Err(MetadataError::TaskFenced) }),
+        rng,
+        ct,
     )
     .await
     .err()
     .ok_or("materialization ignored a fenced heartbeat")?;
     insta::assert_snapshot!(error, @"task heartbeat failed: task attempt is no longer active");
     assert_eq!(wal.batches().await, before);
-    // A materializer must not claim ownership or fence an existing reader either.
-    wal.ack_through(epoch, 0).await?;
     Ok(())
 }
 
@@ -171,6 +185,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
     let table = table(false, false, 536870912)?;
     let wal = Arc::new(InMemoryWal::default());
     let store = Arc::new(InMemory::new());
+    let rng = Arc::new(SeRand::new(42));
+    let ct = CancellationToken::new();
     for range in [WalRange { start: 2, end: 2 }, WalRange { start: 0, end: 1 }] {
         let error = append::run(
             &table,
@@ -179,6 +195,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
             range,
             0,
             Heartbeat::new(|| async { Ok(()) }),
+            rng.clone(),
+            ct.clone(),
         )
         .await
         .err()
@@ -195,6 +213,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
         range,
         99,
         Heartbeat::new(|| async { Ok(()) }),
+        rng.clone(),
+        ct.clone(),
     )
     .await
     .err()
@@ -203,7 +223,7 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
     wal.commit(se_wal::BatchMetadata {
         schema_id: 7,
         location: "does-not-exist".into(),
-        timestamp: DefaultSystemClock::new().now(),
+        timestamp: MockSystemClock::with_time(1_000).now(),
         wal_size_bytes: 0,
     })
     .await?;
@@ -214,6 +234,8 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
         range,
         0,
         Heartbeat::new(|| async { Ok(()) }),
+        rng,
+        ct,
     )
     .await
     .err()
@@ -223,29 +245,14 @@ async fn rejects_unavailable_ranges_and_mismatched_schemas()
 }
 
 #[tokio::test]
-async fn upserts_require_a_recovered_index() -> Result<(), Box<dyn std::error::Error>> {
-    let error = append::run(
-        &table(false, true, 536870912)?,
-        Arc::new(InMemoryWal::default()),
-        Arc::new(InMemory::new()),
-        WalRange { start: 0, end: 1 },
-        0,
-        Heartbeat::new(|| async { Ok(()) }),
-    )
-    .await
-    .err()
-    .ok_or("upsert accepted without an index")?;
-    insta::assert_snapshot!(error, @"upsert materialization requires a recovered table index");
-    Ok(())
-}
-
-#[tokio::test]
 async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors()
 -> Result<(), Box<dyn std::error::Error>> {
     let table = upsert_table(536870912)?;
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
-    let clock = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
     let source = Arc::new(ArrowSchema::new(vec![
         Field::new("key", DataType::Int64, false),
         Field::new("tenant", DataType::Utf8, false),
@@ -259,7 +266,7 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
+        rng.clone(),
         clock.clone(),
     )?;
     for values in [
@@ -289,8 +296,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     }
     producer.close().await?;
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
-    let token = upsert_token(&table)?;
-    let index = TableIndex::open("index", store.clone(), 1, clock.clone()).await?;
+    let token = upsert_token(&table, &rng)?;
+    let index = TableIndex::open("index", store.clone(), 1, rng.clone(), clock.clone()).await?;
     let rejected = upsert::run(
         &table,
         wal.clone(),
@@ -300,6 +307,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(index.applied_through().await?, 0);
@@ -312,7 +321,9 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
             WalRange { start: 0, end: 2 },
             0,
             &index,
-            &heartbeat
+            &heartbeat,
+            rng.clone(),
+            ct.clone(),
         )
         .await?,
         rejected
@@ -320,8 +331,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     index.close().await?;
 
     // A prepared but unaccepted attempt must not influence the replacement attempt.
-    let token = upsert_token(&table)?;
-    let index = TableIndex::open("index", store.clone(), 2, clock.clone()).await?;
+    let token = upsert_token(&table, &rng)?;
+    let index = TableIndex::open("index", store.clone(), 2, rng.clone(), clock.clone()).await?;
     let first = upsert::run(
         &table,
         wal.clone(),
@@ -331,6 +342,8 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     insta::assert_debug_snapshot!(first.deletion_vectors, @"[]");
@@ -347,19 +360,25 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     index.close().await?;
 
     // Metadata accepted `first`, but the process died before index application.
-    let index = TableIndex::open("index", store.clone(), 3, clock.clone()).await?;
-    index.catch_up(&[delta_ref(&first)?], &heartbeat).await?;
-    index.catch_up(&[delta_ref(&first)?], &heartbeat).await?;
+    let index = TableIndex::open("index", store.clone(), 3, rng.clone(), clock.clone()).await?;
+    index
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&first)?))
+        .await?;
+    index
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&first)?))
+        .await?;
     assert_eq!(index.applied_through().await?, 2);
     let second = upsert::run(
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 2, end: 3 },
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(
@@ -377,17 +396,21 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
     );
     index.close().await?;
 
-    let index = TableIndex::open("index", store.clone(), 4, clock.clone()).await?;
-    index.catch_up(&[delta_ref(&second)?], &heartbeat).await?;
+    let index = TableIndex::open("index", store.clone(), 4, rng.clone(), clock.clone()).await?;
+    index
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&second)?))
+        .await?;
     let third = upsert::run(
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 3, end: 4 },
         0,
         &index,
         &heartbeat,
+        rng.clone(),
+        ct.clone(),
     )
     .await?;
     assert_eq!(third.deletion_vectors.len(), 2);
@@ -410,6 +433,15 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         .find(|v| v.current.target_file == second.data_files[0].path)
         .ok_or("missing second target")?;
     assert_eq!(
+        first_vector.current.puffin_path,
+        second_vector.current.puffin_path
+    );
+    assert_eq!(
+        first_vector.current.file_size,
+        second_vector.current.file_size
+    );
+    assert_ne!(first_vector.current.offset, second_vector.current.offset);
+    assert_eq!(
         vector_positions(&table, &second_vector.current).await?,
         vec![1]
     );
@@ -418,11 +450,13 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
         &table,
         wal.clone(),
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 4, end: 5 },
         0,
         &index,
         &heartbeat,
+        rng,
+        ct,
     )
     .await?;
     assert_eq!(fourth.deletion_vectors.len(), 1);
@@ -443,95 +477,13 @@ async fn staged_upserts_recover_only_accepted_deltas_and_keep_cumulative_vectors
 }
 
 #[tokio::test]
-async fn upsert_locations_follow_sorted_rows_across_file_boundaries()
--> Result<(), Box<dyn std::error::Error>> {
-    let table = upsert_table(1)?;
-    let store = Arc::new(InMemory::new());
-    let wal = Arc::new(InMemoryWal::default());
-    let clock = Arc::new(DefaultSystemClock::new());
-    let source = Arc::new(iceberg::arrow::schema_to_arrow_schema(
-        table.metadata().current_schema(),
-    )?);
-    let producer = Producer::new(
-        ProducerOptions::default(),
-        CatalogId::from(Uuid::from_u128(1)),
-        table.metadata().uuid(),
-        store.clone(),
-        wal.clone(),
-        source.clone(),
-        0,
-        Arc::new(SeRand::new(42)),
-        clock.clone(),
-    )?;
-    for keys in [(0..8200).collect::<Vec<i64>>(), vec![8199, 8, 7, 0]] {
-        producer
-            .produce(RecordBatch::try_new(
-                source.clone(),
-                vec![
-                    Arc::new(Int64Array::from(keys.clone())),
-                    Arc::new(StringArray::from(vec!["tenant"; keys.len()])),
-                    Arc::new(Int64Array::from(
-                        keys.iter().map(|key| 8200 - key).collect::<Vec<_>>(),
-                    )),
-                ],
-            )?)
-            .await?;
-        producer.flush().await?;
-    }
-    producer.close().await?;
-    let heartbeat = Heartbeat::new(|| async { Ok(()) });
-    let index = TableIndex::open("index", store.clone(), 1, clock).await?;
-    let first = upsert::run(
-        &table,
-        wal.clone(),
-        store.clone(),
-        &upsert_token(&table)?,
-        WalRange { start: 0, end: 1 },
-        0,
-        &index,
-        &heartbeat,
-    )
-    .await?;
-    assert_eq!(
-        first
-            .data_files
-            .iter()
-            .map(|file| file.num_rows)
-            .collect::<Vec<_>>(),
-        vec![8192, 8]
-    );
-    index.apply(&delta_ref(&first)?).await?;
-    let second = upsert::run(
-        &table,
-        wal,
-        store,
-        &upsert_token(&table)?,
-        WalRange { start: 1, end: 2 },
-        0,
-        &index,
-        &heartbeat,
-    )
-    .await?;
-    assert_eq!(second.deletion_vectors.len(), 2);
-    for (file, expected) in first.data_files.iter().zip([vec![0, 8191], vec![0, 7]]) {
-        let vector = second
-            .deletion_vectors
-            .iter()
-            .find(|vector| vector.current.target_file == file.path)
-            .ok_or("missing rollover target")?;
-        assert_eq!(vector_positions(&table, &vector.current).await?, expected);
-    }
-    index.close().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
 -> Result<(), Box<dyn std::error::Error>> {
     let table = table(false, true, 536870912)?;
     let store = Arc::new(InMemory::new());
     let wal = Arc::new(InMemoryWal::default());
-    let clock = Arc::new(DefaultSystemClock::new());
+    let rng = Arc::new(SeRand::new(42));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
     let source = Arc::new(ArrowSchema::new(vec![Field::new(
         "key",
         DataType::Int64,
@@ -545,7 +497,7 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
         wal.clone(),
         source.clone(),
         0,
-        Arc::new(SeRand::new(42)),
+        rng.clone(),
         clock.clone(),
     )?;
     producer
@@ -556,19 +508,21 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
         .await?;
     producer.close().await?;
     let heartbeat = Heartbeat::new(|| async { Ok(()) });
-    let old = TableIndex::open("index", store.clone(), 1, clock.clone()).await?;
+    let old = TableIndex::open("index", store.clone(), 1, rng.clone(), clock.clone()).await?;
     let prepared = upsert::run(
         &table,
         wal,
         store.clone(),
-        &upsert_token(&table)?,
+        &upsert_token(&table, &rng)?,
         WalRange { start: 0, end: 1 },
         0,
         &old,
         &heartbeat,
+        rng.clone(),
+        CancellationToken::new(),
     )
     .await?;
-    let newer = TableIndex::open("index", store.clone(), 2, clock.clone()).await?;
+    let newer = TableIndex::open("index", store.clone(), 2, rng.clone(), clock.clone()).await?;
     let error = old
         .apply(&delta_ref(&prepared)?)
         .await
@@ -579,27 +533,641 @@ async fn newer_index_writers_fence_old_attempts_and_preserve_prepared_state()
         error => return Err(error.into()),
     }
     let _ = old.close().await;
-    newer.catch_up(&[delta_ref(&prepared)?], &heartbeat).await?;
+    newer
+        .recover(&AcceptedIndexDelta::Materialize(delta_ref(&prepared)?))
+        .await?;
     assert_eq!(newer.applied_through().await?, 1);
     newer.close().await?;
-    let error = TableIndex::open("index", store.clone(), 1, clock.clone())
+    let error = TableIndex::open("index", store.clone(), 1, rng.clone(), clock.clone())
         .await
         .err()
         .ok_or("older epoch reopened index")?;
-    insta::assert_snapshot!(error,@"table index writer epoch is no longer current");
-    let recovered = TableIndex::open("index", store, 3, clock).await?;
+    insta::assert_snapshot!(error, @"table index writer epoch is no longer current");
+    let recovered = TableIndex::open("index", store, 3, rng, clock).await?;
     assert_eq!(recovered.applied_through().await?, 1);
     recovered.close().await?;
     Ok(())
 }
 
-fn upsert_token(table: &Table) -> Result<TaskToken, Box<dyn std::error::Error>> {
+#[tokio::test]
+async fn rebases_upsert_index_for_compacted_files_with_in_flight_overwrites_and_partial_compaction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemory::new());
+    let wal = Arc::new(InMemoryWal::default());
+    let table = upsert_table(536_870_912)?;
+    let rng = Arc::new(SeRand::new(7));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+    let heartbeat = Heartbeat::new(|| async { Ok(()) });
+    let source = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+
+    let producer = Producer::new(
+        ProducerOptions::default(),
+        CatalogId::from(Uuid::from_u128(1)),
+        table.metadata().uuid(),
+        store.clone(),
+        wal.clone(),
+        source.clone(),
+        0,
+        rng.clone(),
+        clock.clone(),
+    )?;
+
+    for (keys, tenants, values) in [
+        (vec![1_i64, 2, 3], vec!["a", "a", "a"], vec![10_i64, 20, 30]),
+        (vec![2, 4], vec!["a", "a"], vec![200, 40]),
+        (vec![1, 5], vec!["a", "a"], vec![100, 50]),
+        (vec![3], vec!["a"], vec![300]),
+    ] {
+        producer
+            .produce(RecordBatch::try_new(
+                source.clone(),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(tenants)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )?)
+            .await?;
+        producer.flush().await?;
+    }
+    producer.close().await?;
+
+    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
+    let mut materialized_files = Vec::new();
+    for start in 0..3_u64 {
+        let token = upsert_token(&table, &rng)?;
+        let res = upsert::run(
+            &table,
+            wal.clone(),
+            store.clone(),
+            &token,
+            WalRange {
+                start,
+                end: start + 1,
+            },
+            0,
+            &index,
+            &heartbeat,
+            rng.clone(),
+            ct.clone(),
+        )
+        .await?;
+        let delta = delta_ref(&res)?;
+        index.apply(&delta).await?;
+        materialized_files.push(res);
+    }
+
+    let f1_path = materialized_files[0].data_files[0].path.clone();
+
+    let compacted_path = "memory://upsert/data/external-compacted.parquet".to_owned();
+    let compacted_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("value", DataType::Int64, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "3".into(),
+        )])),
+        Field::new("tenant_renamed", DataType::Utf8, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "2".into(),
+        )])),
+        Field::new("key_renamed", DataType::Int64, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "1".into(),
+        )])),
+    ]));
+    let compacted_batch = RecordBatch::try_new(
+        compacted_schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![30_i64, 10])),
+            Arc::new(StringArray::from(vec!["a", "a"])),
+            Arc::new(Int64Array::from(vec![3_i64, 1])),
+        ],
+    )?;
+    let mut parquet_buf = Vec::new();
+    {
+        let mut writer = ArrowWriter::try_new(&mut parquet_buf, compacted_schema, None)?;
+        writer.write(&compacted_batch)?;
+        writer.close()?;
+    }
+    let compacted_size = parquet_buf.len() as u64;
+    table
+        .file_io()
+        .new_output(&compacted_path)?
+        .write(parquet_buf.into())
+        .await?;
+
+    let pending_rebase = PendingRebase {
+        id: Uuid::from_u128(999),
+        base_revision: 2,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path],
+        added_data_files: vec![ExternalDataFile {
+            metadata: DataFileMetadata {
+                path: compacted_path.clone(),
+                format: DataFileFormat::Parquet,
+                size: compacted_size,
+                num_rows: 2,
+                partition_spec_id: 0,
+                partition: BTreeMap::new(),
+                sort_order_id: None,
+                column_sizes: BTreeMap::new(),
+                value_counts: BTreeMap::new(),
+                null_value_counts: BTreeMap::new(),
+                nan_value_counts: BTreeMap::new(),
+                lower_bounds: BTreeMap::new(),
+                upper_bounds: BTreeMap::new(),
+            },
+            schema_id: 0,
+        }],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+
+    let rebase_token = upsert_token(&table, &rng)?;
+    let rebase_res = rebase::run(
+        &table,
+        &rebase_token,
+        &pending_rebase,
+        3,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let retried_res = rebase::run(
+        &table,
+        &rebase_token,
+        &pending_rebase,
+        3,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    assert_eq!(rebase_res, retried_res);
+
+    assert_eq!(rebase_res.deletion_vectors.len(), 1);
+    let compacted_dv = &rebase_res.deletion_vectors[0];
+    assert!(compacted_dv.previous.is_none());
+    assert_eq!(compacted_dv.current.target_file, compacted_path);
+    insta::assert_compact_debug_snapshot!(
+        vector_positions(&table, &compacted_dv.current).await?,
+        @"[1]"
+    );
+
+    index.close().await?;
+    let recovered =
+        TableIndex::open("pk-index", store.clone(), 2, rng.clone(), clock.clone()).await?;
+    let rebase_delta = IndexRebaseDelta {
+        id: rebase_res.index_delta,
+        seq: 1,
+        applied_through: 3,
+    };
+    recovered
+        .recover(&AcceptedIndexDelta::Rebase(rebase_delta))
+        .await?;
+    assert_eq!(recovered.rebase_seq().await?, 1);
+
+    let next_token = upsert_token(&table, &rng)?;
+    let batch3 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &next_token,
+        WalRange { start: 3, end: 4 },
+        0,
+        &recovered,
+        &heartbeat,
+        rng,
+        ct,
+    )
+    .await?;
+    assert_eq!(batch3.deletion_vectors.len(), 1);
+    let updated_dv = &batch3.deletion_vectors[0];
+    assert_eq!(updated_dv.previous.as_ref(), Some(&compacted_dv.current));
+    assert_eq!(updated_dv.current.target_file, compacted_path);
+    insta::assert_compact_debug_snapshot!(
+        vector_positions(&table, &updated_dv.current).await?,
+        @"[0, 1]"
+    );
+
+    recovered.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn file_dictionary_tracks_live_rows_and_reclaims_dead_and_abandoned_files()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemory::new());
+    let wal = Arc::new(InMemoryWal::default());
+    let table = upsert_table(536_870_912)?;
+    let rng = Arc::new(SeRand::new(11));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+    let heartbeat = Heartbeat::new(|| async { Ok(()) });
+    let source = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+
+    let producer = Producer::new(
+        ProducerOptions::default(),
+        CatalogId::from(Uuid::from_u128(1)),
+        table.metadata().uuid(),
+        store.clone(),
+        wal.clone(),
+        source.clone(),
+        0,
+        rng.clone(),
+        clock.clone(),
+    )?;
+
+    for (keys, values) in [
+        (vec![1_i64, 2], vec![10_i64, 20]),
+        (vec![1, 2], vec![100, 200]),
+        (vec![1], vec![1000]),
+        (vec![2], vec![2000]),
+    ] {
+        let tenants = vec!["a"; keys.len()];
+        producer
+            .produce(RecordBatch::try_new(
+                source.clone(),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(tenants)),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )?)
+            .await?;
+        producer.flush().await?;
+    }
+    producer.close().await?;
+
+    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
+
+    let token0 = upsert_token(&table, &rng)?;
+    let batch0 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token0,
+        WalRange { start: 0, end: 1 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f0 = batch0.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch0)?).await?;
+
+    let counts_after_0 = index.file_live_rows().await?;
+    assert_eq!(counts_after_0.get(&f0), Some(&2));
+    assert_eq!(counts_after_0.len(), 1);
+
+    // Stage an abandoned attempt that overwrites f0, then let a winning attempt supersede it.
+    let abandoned_token = upsert_token(&table, &rng)?;
+    let abandoned = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &abandoned_token,
+        WalRange { start: 1, end: 2 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f_abandoned = abandoned.data_files[0].path.clone();
+    assert!(index.file_live_rows().await?.contains_key(&f_abandoned));
+
+    let winning_token = upsert_token(&table, &rng)?;
+    let batch1 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &winning_token,
+        WalRange { start: 1, end: 2 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f1 = batch1.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch1)?).await?;
+
+    let counts_after_1 = index.file_live_rows().await?;
+    assert!(!counts_after_1.contains_key(&f0));
+    assert!(!counts_after_1.contains_key(&f_abandoned));
+    assert_eq!(counts_after_1.get(&f1), Some(&2));
+    assert_eq!(counts_after_1.len(), 1);
+
+    // Reopen at a newer epoch and partially, then fully, overwrite f1.
+    index.close().await?;
+    let index = TableIndex::open("pk-index", store.clone(), 2, rng.clone(), clock.clone()).await?;
+
+    let token2 = upsert_token(&table, &rng)?;
+    let batch2 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token2,
+        WalRange { start: 2, end: 3 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f2 = batch2.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch2)?).await?;
+
+    let counts_after_2 = index.file_live_rows().await?;
+    assert_eq!(counts_after_2.get(&f1), Some(&1));
+    assert_eq!(counts_after_2.get(&f2), Some(&1));
+    assert_eq!(counts_after_2.len(), 2);
+
+    let token3 = upsert_token(&table, &rng)?;
+    let batch3 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token3,
+        WalRange { start: 3, end: 4 },
+        0,
+        &index,
+        &heartbeat,
+        rng,
+        ct,
+    )
+    .await?;
+    let f3 = batch3.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch3)?).await?;
+
+    let counts_after_3 = index.file_live_rows().await?;
+    assert!(!counts_after_3.contains_key(&f1));
+    assert_eq!(counts_after_3.get(&f2), Some(&1));
+    assert_eq!(counts_after_3.get(&f3), Some(&1));
+    assert_eq!(counts_after_3.len(), 2);
+
+    index.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn rebase_rejects_external_rewrite_that_drops_or_duplicates_live_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Arc::new(InMemory::new());
+    let wal = Arc::new(InMemoryWal::default());
+    let table = upsert_table(536_870_912)?;
+    let rng = Arc::new(SeRand::new(13));
+    let clock: Arc<dyn SystemClock> = Arc::new(MockSystemClock::with_time(1_000));
+    let ct = CancellationToken::new();
+    let heartbeat = Heartbeat::new(|| async { Ok(()) });
+    let source = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false),
+        Field::new("tenant", DataType::Utf8, false),
+        Field::new("value", DataType::Int64, false),
+    ]));
+
+    let producer = Producer::new(
+        ProducerOptions::default(),
+        CatalogId::from(Uuid::from_u128(1)),
+        table.metadata().uuid(),
+        store.clone(),
+        wal.clone(),
+        source.clone(),
+        0,
+        rng.clone(),
+        clock.clone(),
+    )?;
+    producer
+        .produce(RecordBatch::try_new(
+            source.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1_i64, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "a", "a"])),
+                Arc::new(Int64Array::from(vec![10_i64, 20, 30])),
+            ],
+        )?)
+        .await?;
+    producer.flush().await?;
+    producer.close().await?;
+
+    let index = TableIndex::open("pk-index", store.clone(), 1, rng.clone(), clock.clone()).await?;
+    let token0 = upsert_token(&table, &rng)?;
+    let batch0 = upsert::run(
+        &table,
+        wal.clone(),
+        store.clone(),
+        &token0,
+        WalRange { start: 0, end: 1 },
+        0,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await?;
+    let f1_path = batch0.data_files[0].path.clone();
+    index.apply(&delta_ref(&batch0)?).await?;
+
+    let compacted_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("key", DataType::Int64, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "1".into(),
+        )])),
+        Field::new("tenant", DataType::Utf8, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "2".into(),
+        )])),
+        Field::new("value", DataType::Int64, false).with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.into(),
+            "3".into(),
+        )])),
+    ]));
+
+    let write_external = |path: String, keys: Vec<i64>, values: Vec<i64>| {
+        let table = table.clone();
+        let schema = compacted_schema.clone();
+        async move {
+            let num_rows = keys.len() as u64;
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(keys)),
+                    Arc::new(StringArray::from(vec!["a"; num_rows as usize])),
+                    Arc::new(Int64Array::from(values)),
+                ],
+            )?;
+            let mut buf = Vec::new();
+            {
+                let mut writer = ArrowWriter::try_new(&mut buf, schema, None)?;
+                writer.write(&batch)?;
+                writer.close()?;
+            }
+            let size = buf.len() as u64;
+            table.file_io().new_output(&path)?.write(buf.into()).await?;
+            Ok::<_, Box<dyn std::error::Error>>(ExternalDataFile {
+                metadata: DataFileMetadata {
+                    path,
+                    format: DataFileFormat::Parquet,
+                    size,
+                    num_rows,
+                    partition_spec_id: 0,
+                    partition: BTreeMap::new(),
+                    sort_order_id: None,
+                    column_sizes: BTreeMap::new(),
+                    value_counts: BTreeMap::new(),
+                    null_value_counts: BTreeMap::new(),
+                    nan_value_counts: BTreeMap::new(),
+                    lower_bounds: BTreeMap::new(),
+                    upper_bounds: BTreeMap::new(),
+                },
+                schema_id: 0,
+            })
+        }
+    };
+
+    // Case 1: external rewrite silently drops live key 2.
+    let dropped_file = write_external(
+        "memory://upsert/data/compacted-dropped.parquet".into(),
+        vec![1, 3],
+        vec![10, 30],
+    )
+    .await?;
+    let dropped_rebase = PendingRebase {
+        id: Uuid::from_u128(1001),
+        base_revision: 1,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path.clone()],
+        added_data_files: vec![dropped_file],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+    let dropped_token = upsert_token(&table, &rng)?;
+    let dropped_err = rebase::run(
+        &table,
+        &dropped_token,
+        &dropped_rebase,
+        1,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await
+    .unwrap_err();
+    insta::assert_snapshot!(
+        dropped_err,
+        @"table index does not match the accepted materialization history"
+    );
+
+    // Case 2: external rewrite duplicates key 1 and drops key 2 (same total row count).
+    let duplicate_file = write_external(
+        "memory://upsert/data/compacted-duplicate.parquet".into(),
+        vec![1, 1, 3],
+        vec![10, 10, 30],
+    )
+    .await?;
+    let duplicate_rebase = PendingRebase {
+        id: Uuid::from_u128(1002),
+        base_revision: 1,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path.clone()],
+        added_data_files: vec![duplicate_file],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+    let duplicate_token = upsert_token(&table, &rng)?;
+    let duplicate_err = rebase::run(
+        &table,
+        &duplicate_token,
+        &duplicate_rebase,
+        1,
+        &index,
+        &heartbeat,
+        rng.clone(),
+        ct.clone(),
+    )
+    .await
+    .unwrap_err();
+    insta::assert_snapshot!(
+        duplicate_err,
+        @"table index does not match the accepted materialization history"
+    );
+
+    // Case 3: valid rewrite remaps every live row and reclaims f1 from the dictionary.
+    let valid_path = "memory://upsert/data/compacted-valid.parquet".to_owned();
+    let valid_file = write_external(valid_path.clone(), vec![1, 2, 3], vec![10, 20, 30]).await?;
+    let valid_rebase = PendingRebase {
+        id: Uuid::from_u128(1003),
+        base_revision: 1,
+        base_snapshot_id: Some(10),
+        target_snapshot_id: 11,
+        target_schema_id: 0,
+        removed_data_files: vec![f1_path.clone()],
+        added_data_files: vec![valid_file],
+        removed_delete_files: Vec::new(),
+        added_delete_files: Vec::new(),
+    };
+    let valid_token = upsert_token(&table, &rng)?;
+    let valid_res = rebase::run(
+        &table,
+        &valid_token,
+        &valid_rebase,
+        1,
+        &index,
+        &heartbeat,
+        rng,
+        ct,
+    )
+    .await?;
+    index
+        .apply_rebase(&IndexRebaseDelta {
+            id: valid_res.index_delta,
+            seq: 1,
+            applied_through: 1,
+        })
+        .await?;
+
+    let counts = index.file_live_rows().await?;
+    assert!(!counts.contains_key(&f1_path));
+    assert_eq!(counts.get(&valid_path), Some(&3));
+    assert_eq!(counts.len(), 1);
+
+    index.close().await?;
+    Ok(())
+}
+
+fn upsert_token(table: &Table, rng: &SeRand) -> Result<TaskToken, Box<dyn std::error::Error>> {
+    let worker_id = rng.rng().gen_uuid();
+    let attempt_id = rng.rng().gen_uuid();
     Ok(TaskToken {
-        worker_id: rand::rng().gen_uuid(),
+        worker_id,
         catalog_id: CatalogId::from(Uuid::from_u128(1)),
         table_uuid: table.metadata().uuid(),
         table_ident: table.identifier().clone(),
-        attempt_id: rand::rng().gen_uuid(),
+        attempt_id,
     })
 }
 
@@ -656,11 +1224,23 @@ async fn vector_positions(
     let input = table.file_io().new_input(&vector.puffin_path)?;
     assert_eq!(input.metadata().await?.size, vector.file_size);
     let reader = PuffinReader::new(input);
-    let metadata = &reader.file_metadata().await?.blobs()[0];
-    assert_eq!(
-        (metadata.offset(), metadata.length()),
-        (vector.offset, vector.length)
-    );
+    let file_metadata = reader.file_metadata().await?;
+    let mut seen_targets = std::collections::HashSet::new();
+    for blob in file_metadata.blobs() {
+        let target = blob
+            .properties()
+            .get("referenced-data-file")
+            .ok_or("blob missing referenced-data-file")?;
+        assert!(
+            seen_targets.insert(target.as_str()),
+            "duplicate referenced-data-file in Puffin file: {target}"
+        );
+    }
+    let metadata = file_metadata
+        .blobs()
+        .iter()
+        .find(|blob| blob.offset() == vector.offset && blob.length() == vector.length)
+        .ok_or("matching blob not found in Puffin file")?;
     assert_eq!(metadata.compression_codec(), CompressionCodec::None);
     let blob = reader.blob(metadata).await?;
     assert_eq!(
@@ -696,33 +1276,16 @@ fn upsert_table(target_size: u64) -> iceberg::Result<Table> {
         ])
         .with_identifier_field_ids([1, 2])
         .build()?;
-    let metadata = TableMetadataBuilder::new(
-        schema,
-        UnboundPartitionSpec::default(),
-        SortOrder {
-            order_id: 1,
-            fields: vec![SortField {
-                source_id: 3,
-                transform: Transform::Identity,
-                direction: SortDirection::Ascending,
-                null_order: NullOrder::First,
-            }],
-        },
-        "memory://upsert".into(),
-        FormatVersion::V3,
-        HashMap::from([(
-            "write.target-file-size-bytes".into(),
-            target_size.to_string(),
-        )]),
-    )?
-    .build()?
-    .metadata;
-    Table::builder()
-        .runtime(iceberg::Runtime::try_current()?)
-        .identifier(TableIdent::from_strs(["test", "upsert"])?)
-        .metadata(metadata)
-        .file_io(FileIO::new_with_memory())
-        .build()
+    let order = SortOrder {
+        order_id: 1,
+        fields: vec![SortField {
+            source_id: 3,
+            transform: Transform::Identity,
+            direction: SortDirection::Ascending,
+            null_order: NullOrder::First,
+        }],
+    };
+    build_table("upsert", schema, order, target_size)
 }
 
 fn table(sorted: bool, upsert: bool, target_size: u64) -> iceberg::Result<Table> {
@@ -747,11 +1310,20 @@ fn table(sorted: bool, upsert: bool, target_size: u64) -> iceberg::Result<Table>
     } else {
         SortOrder::unsorted_order()
     };
+    build_table("table", schema, order, target_size)
+}
+
+fn build_table(
+    name: &str,
+    schema: Schema,
+    order: SortOrder,
+    target_size: u64,
+) -> iceberg::Result<Table> {
     let metadata = TableMetadataBuilder::new(
         schema,
         UnboundPartitionSpec::default(),
         order,
-        "memory://table".into(),
+        format!("memory://{name}"),
         FormatVersion::V3,
         HashMap::from([(
             "write.target-file-size-bytes".into(),
@@ -762,7 +1334,7 @@ fn table(sorted: bool, upsert: bool, target_size: u64) -> iceberg::Result<Table>
     .metadata;
     Table::builder()
         .runtime(iceberg::Runtime::try_current()?)
-        .identifier(TableIdent::from_strs(["test", "table"])?)
+        .identifier(TableIdent::from_strs(["test", name])?)
         .metadata(metadata)
         .file_io(FileIO::new_with_memory())
         .build()

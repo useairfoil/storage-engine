@@ -1,6 +1,7 @@
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStoreExt, path::Path};
-use se_metadata_client::{Heartbeat, TaskToken, WalDeletion};
+use se_metadata_client::{Heartbeat, TaskCompletion, TaskToken, WalDeletion};
+use tokio_util::sync::CancellationToken;
 use tracing::instrument;
 
 use crate::{Error, Result, Worker};
@@ -14,33 +15,59 @@ impl Worker {
         token: TaskToken,
         batches: Vec<WalDeletion>,
         heartbeat: Heartbeat,
+        ct: CancellationToken,
     ) -> Result<()> {
-        heartbeat.beat().await.map_err(Error::Heartbeat)?;
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)?
+            .map_err(Error::Heartbeat)?;
 
         let mut deletions = stream::iter(batches)
             .map(|batch| {
                 let heartbeat = &heartbeat;
+                let ct = &ct;
                 async move {
-                    heartbeat.beat().await.map_err(Error::Heartbeat)?;
+                    ct.run_until_cancelled(heartbeat.beat())
+                        .await
+                        .ok_or(Error::Cancelled)?
+                        .map_err(Error::Heartbeat)?;
 
                     let path = Path::from(batch.metadata.location.as_str());
-                    match self.object_store.delete(&path).await {
+                    match ct
+                        .run_until_cancelled(self.object_store.delete(&path))
+                        .await
+                        .ok_or(Error::Cancelled)?
+                    {
                         Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
                         Err(error) => return Err(Error::from(error)),
                     }
 
-                    heartbeat.beat().await.map_err(Error::Heartbeat)
+                    ct.run_until_cancelled(heartbeat.beat())
+                        .await
+                        .ok_or(Error::Cancelled)?
+                        .map_err(Error::Heartbeat)
                 }
             })
             .buffer_unordered(DELETE_CONCURRENCY);
 
-        while deletions.try_next().await?.is_some() {}
-
-        heartbeat.beat().await.map_err(Error::Heartbeat)?;
-
-        self.metadata
-            .complete_wal_cleanup(token)
+        while ct
+            .run_until_cancelled(deletions.try_next())
             .await
-            .map_err(Into::into)
+            .ok_or(Error::Cancelled)??
+            .is_some()
+        {}
+
+        ct.run_until_cancelled(heartbeat.beat())
+            .await
+            .ok_or(Error::Cancelled)?
+            .map_err(Error::Heartbeat)?;
+
+        ct.run_until_cancelled(
+            self.metadata
+                .complete_task(token, TaskCompletion::GarbageCollectWal),
+        )
+        .await
+        .ok_or(Error::Cancelled)?
+        .map_err(Into::into)
     }
 }

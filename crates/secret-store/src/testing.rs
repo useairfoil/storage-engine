@@ -9,13 +9,6 @@ use async_trait::async_trait;
 
 use crate::{Error, Result, Secret, SecretName, SecretStore};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SecretOperation {
-    Get(SecretName),
-    Put(SecretName),
-    Delete(SecretName),
-}
-
 #[derive(Debug, Default)]
 pub struct MockSecretStore {
     inner: Mutex<InnerState>,
@@ -24,26 +17,13 @@ pub struct MockSecretStore {
 #[derive(Debug, Default)]
 struct InnerState {
     secrets: BTreeMap<SecretName, String>,
-    operations: Vec<SecretOperation>,
-    fail_gets: bool,
     fail_puts: bool,
-    fail_deletes: bool,
 }
 
 impl MockSecretStore {
     /// Creates an empty controllable mock secret store.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Inserts or replaces a secret directly without recording an operation.
-    pub fn insert(&self, name: SecretName, value: impl Into<String>) {
-        self.lock().secrets.insert(name, value.into());
-    }
-
-    /// Removes a secret directly without recording an operation.
-    pub fn remove(&self, name: &SecretName) -> Option<String> {
-        self.lock().secrets.remove(name)
     }
 
     /// Returns the stored value for a secret name if present.
@@ -71,29 +51,9 @@ impl MockSecretStore {
         self.lock().secrets.is_empty()
     }
 
-    /// Configures whether `get` calls fail with a store error.
-    pub fn fail_gets(&self, fail: bool) {
-        self.lock().fail_gets = fail;
-    }
-
     /// Configures whether `put` calls fail with a store error.
     pub fn fail_puts(&self, fail: bool) {
         self.lock().fail_puts = fail;
-    }
-
-    /// Configures whether `delete` calls fail with a store error.
-    pub fn fail_deletes(&self, fail: bool) {
-        self.lock().fail_deletes = fail;
-    }
-
-    /// Returns all recorded secret store operations in arrival order.
-    pub fn operations(&self) -> Vec<SecretOperation> {
-        self.lock().operations.clone()
-    }
-
-    /// Clears the recorded operation log.
-    pub fn clear_operations(&self) {
-        self.lock().operations.clear();
     }
 
     fn lock(&self) -> MutexGuard<'_, InnerState> {
@@ -105,13 +65,7 @@ impl MockSecretStore {
 #[async_trait]
 impl SecretStore for MockSecretStore {
     async fn get(&self, name: &SecretName) -> Result<Secret> {
-        let mut inner = self.lock();
-        inner.operations.push(SecretOperation::Get(name.clone()));
-
-        if inner.fail_gets {
-            return Err(unavailable("secret retrieval unavailable"));
-        }
-
+        let inner = self.lock();
         let value = inner
             .secrets
             .get(name)
@@ -123,10 +77,12 @@ impl SecretStore for MockSecretStore {
 
     async fn put(&self, name: &SecretName, value: String) -> Result<()> {
         let mut inner = self.lock();
-        inner.operations.push(SecretOperation::Put(name.clone()));
 
         if inner.fail_puts {
-            return Err(unavailable("secret write unavailable"));
+            return Err(Error::Generic {
+                store: "mock",
+                source: std::io::Error::other("secret write unavailable").into(),
+            });
         }
 
         inner.secrets.insert(name.clone(), value);
@@ -135,22 +91,8 @@ impl SecretStore for MockSecretStore {
     }
 
     async fn delete(&self, name: &SecretName) -> Result<()> {
-        let mut inner = self.lock();
-        inner.operations.push(SecretOperation::Delete(name.clone()));
-
-        if inner.fail_deletes {
-            return Err(unavailable("secret deletion unavailable"));
-        }
-
-        inner.secrets.remove(name);
+        self.lock().secrets.remove(name);
 
         Ok(())
-    }
-}
-
-fn unavailable(message: &'static str) -> Error {
-    Error::Generic {
-        store: "mock",
-        source: std::io::Error::other(message).into(),
     }
 }

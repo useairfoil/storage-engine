@@ -5,11 +5,11 @@ use std::{
 
 use clap::Args;
 use se_common::{clock::SystemClock, id::IdGenerator, rand::SeRand};
-use se_flight_server::FlightService;
+use se_flight_server::{FlightService, IngestionOptions};
 use se_iceberg::storage::ObjectStoreStorageFactory;
 use se_metadata::Metadata;
 use se_metadata_client::{HttpMetadataClient, MetadataClient};
-use se_worker::Worker;
+use se_worker::{DEFAULT_INDEX_CACHE_SIZE, Worker, WorkerOptions};
 use tokio_util::sync::CancellationToken;
 use tonic::service::Routes;
 use tracing::info;
@@ -31,6 +31,14 @@ pub struct DevArgs {
 
     #[command(flatten)]
     secret_store: SecretStoreArgs,
+
+    /// Maximum number of warm primary-key table indexes cached on the worker (0 disables caching).
+    #[arg(
+        long = "worker.index-cache-size",
+        env = "SE_WORKER_INDEX_CACHE_SIZE",
+        default_value_t = DEFAULT_INDEX_CACHE_SIZE
+    )]
+    index_cache_size: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -58,6 +66,7 @@ impl DevArgs {
     /// Starts metadata, Flight SQL, and one worker using the HTTP metadata client.
     pub async fn run(
         self,
+        rng: Arc<SeRand>,
         clock: Arc<dyn SystemClock>,
         ct: CancellationToken,
     ) -> Result<(), Error> {
@@ -93,6 +102,7 @@ impl DevArgs {
                         METADB_PATH,
                         object_store.clone(),
                         secret_store,
+                        rng.clone(),
                         clock.clone(),
                     )
                     .await?,
@@ -104,20 +114,24 @@ impl DevArgs {
             return Ok(());
         };
 
-        let rng = SeRand::default();
         let worker_id = rng.rng().gen_uuid();
         let worker = Worker::new(
             worker_id,
             client.clone(),
             object_store.clone(),
             Arc::new(ObjectStoreStorageFactory),
+            WorkerOptions {
+                index_cache_size: self.index_cache_size,
+            },
+            rng.clone(),
             clock.clone(),
         );
         let service = FlightService::new(
             client,
             Arc::new(ObjectStoreStorageFactory),
             object_store,
-            Arc::new(rng),
+            IngestionOptions::default(),
+            rng,
             clock.clone(),
             ct.clone(),
         );
