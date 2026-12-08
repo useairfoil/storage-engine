@@ -2,8 +2,12 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use object_store::{
-    ObjectStore, aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, prefix::PrefixStore,
+use object_store::ObjectStore;
+use object_store_opendal::OpendalStore;
+use opendal::{
+    Operator,
+    layers::RetryLayer,
+    services::{Azblob, S3},
 };
 use serde::Deserialize;
 
@@ -15,39 +19,23 @@ pub enum ObjectStoreConfig {
 }
 
 impl ObjectStoreConfig {
-    /// Builds a native object store using ambient configuration, explicit overrides, and an optional root.
-    pub fn build(&self) -> object_store::Result<Arc<dyn ObjectStore>> {
-        let (store, options): (Arc<dyn ObjectStore>, _) = match self {
-            Self::S3(options) => {
-                let mut builder = AmazonS3Builder::from_env();
-                for (key, value) in options {
-                    if key != "root" {
-                        let key = match key.as_str() {
-                            "enable_virtual_host_style" => "virtual_hosted_style_request",
-                            key => key,
-                        };
-                        builder = builder.with_config(key.parse()?, value);
-                    }
-                }
-                (Arc::new(builder.build()?), options)
-            }
-            Self::Azblob(options) => {
-                let mut builder = MicrosoftAzureBuilder::from_env();
-                for (key, value) in options {
-                    if key != "root" {
-                        let key = match key.as_str() {
-                            "container" => "container_name",
-                            key => key,
-                        };
-                        builder = builder.with_config(key.parse()?, value);
-                    }
-                }
-                (Arc::new(builder.build()?), options)
-            }
+    /// Builds an OpenDAL operator from this configuration.
+    pub fn build_operator(&self) -> opendal::Result<Operator> {
+        let operator = match self {
+            Self::S3(options) => Operator::from_iter::<S3>(options.clone())?,
+            Self::Azblob(options) => Operator::from_iter::<Azblob>(options.clone())?,
         };
-        Ok(match options.get("root") {
-            Some(root) => Arc::new(PrefixStore::new(store, root.as_str())),
-            None => store,
-        })
+        Ok(operator.layer(RetryLayer::new()))
+    }
+
+    /// Builds an object store client backed by an OpenDAL operator.
+    pub fn build(&self) -> object_store::Result<Arc<dyn ObjectStore>> {
+        let operator = self
+            .build_operator()
+            .map_err(|source| object_store::Error::Generic {
+                store: "opendal",
+                source: Box::new(source),
+            })?;
+        Ok(Arc::new(OpendalStore::new(operator)))
     }
 }

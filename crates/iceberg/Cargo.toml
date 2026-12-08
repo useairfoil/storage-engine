@@ -15,7 +15,7 @@ bytes.workspace = true
 crc32fast = { workspace = true, optional = true }
 futures.workspace = true
 iceberg.workspace = true
-object_store.workspace = true
+opendal.workspace = true
 roaring = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }

@@ -22,7 +22,7 @@ pub struct ObjectStoreArgs {
 }
 
 impl ObjectStoreArgs {
-    /// Builds a native object store using standard environment settings and SE-prefixed overrides.
+    /// Builds an object store client backed by OpenDAL using environment configuration.
     pub fn create_object_store(&self) -> object_store::Result<Arc<dyn ObjectStore>> {
         let config = match self.store_type {
             ObjectStoreType::S3 => ObjectStoreConfig::S3(collect_config_from_env("SE_S3_")),

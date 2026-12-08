@@ -1,4 +1,4 @@
-//! Iceberg storage backed by native object_store clients.
+//! Iceberg storage backed by OpenDAL operators.
 
 use std::{ops::Range, sync::Arc};
 
@@ -12,11 +12,10 @@ use iceberg::{
         StorageFactory,
     },
 };
-use object_store::{
-    ObjectStore, ObjectStoreExt, aws::AmazonS3Builder, buffered::BufWriter, path::Path,
+use opendal::{
+    Operator, Reader, Writer, layers::RetryLayer, services::S3Config as OpendalS3Config,
 };
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObjectStoreStorageFactory;
@@ -26,12 +25,9 @@ struct ObjectStoreStorage {
     config: S3Config,
 }
 
-struct ObjectStoreReader {
-    store: Arc<dyn ObjectStore>,
-    path: Path,
-}
+struct ObjectStoreReader(Reader);
 
-struct ObjectStoreWriter(BufWriter);
+struct ObjectStoreWriter(Writer);
 
 #[typetag::serde(name = "se.object_store_storage_factory")]
 impl StorageFactory for ObjectStoreStorageFactory {
@@ -46,61 +42,59 @@ impl StorageFactory for ObjectStoreStorageFactory {
 #[async_trait]
 impl Storage for ObjectStoreStorage {
     async fn exists(&self, path: &str) -> Result<bool> {
-        let (store, key) = self.store(path)?;
-        match store.head(&key).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => Ok(false),
-            Err(error) => Err(io_error(error)),
-        }
+        let (operator, key) = self.operator(path)?;
+        operator.exists(key).await.map_err(io_error)
     }
 
     async fn metadata(&self, path: &str) -> Result<FileMetadata> {
-        let (store, key) = self.store(path)?;
+        let (operator, key) = self.operator(path)?;
+        let metadata = operator.stat(key).await.map_err(io_error)?;
         Ok(FileMetadata {
-            size: store.head(&key).await.map_err(io_error)?.size,
+            size: metadata.content_length(),
         })
     }
 
     async fn read(&self, path: &str) -> Result<Bytes> {
-        let (store, key) = self.store(path)?;
-        store
-            .get(&key)
-            .await
-            .map_err(io_error)?
-            .bytes()
-            .await
-            .map_err(io_error)
+        let (operator, key) = self.operator(path)?;
+        Ok(operator.read(key).await.map_err(io_error)?.to_bytes())
     }
 
     async fn reader(&self, path: &str) -> Result<Box<dyn FileRead>> {
-        let (store, path) = self.store(path)?;
-        Ok(Box::new(ObjectStoreReader { store, path }))
+        let (operator, key) = self.operator(path)?;
+        let reader = operator.reader(key).await.map_err(io_error)?;
+        Ok(Box::new(ObjectStoreReader(reader)))
     }
 
     async fn write(&self, path: &str, bytes: Bytes) -> Result<()> {
-        let (store, key) = self.store(path)?;
-        store.put(&key, bytes.into()).await.map_err(io_error)?;
+        let (operator, key) = self.operator(path)?;
+        operator.write(key, bytes).await.map_err(io_error)?;
         Ok(())
     }
 
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
-        let (store, key) = self.store(path)?;
-        Ok(Box::new(ObjectStoreWriter(BufWriter::new(store, key))))
+        let (operator, key) = self.operator(path)?;
+        let writer = operator.writer(key).await.map_err(io_error)?;
+        Ok(Box::new(ObjectStoreWriter(writer)))
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
-        let (store, key) = self.store(path)?;
-        store.delete(&key).await.map_err(io_error)
+        let (operator, key) = self.operator(path)?;
+        operator.delete(key).await.map_err(io_error)
     }
 
     async fn delete_prefix(&self, path: &str) -> Result<()> {
-        let (store, key) = self.store(path)?;
-        let mut objects = store.list(Some(&key));
-        while let Some(object) = objects.next().await {
-            let object = object.map_err(io_error)?;
-            store.delete(&object.location).await.map_err(io_error)?;
-        }
-        Ok(())
+        let (operator, key) = self.operator(path)?;
+        let trimmed = key.trim_end_matches('/');
+        let prefix = if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        };
+        operator
+            .delete_with(&prefix)
+            .recursive(true)
+            .await
+            .map_err(io_error)
     }
 
     async fn delete_stream(&self, mut paths: BoxStream<'static, String>) -> Result<()> {
@@ -120,7 +114,7 @@ impl Storage for ObjectStoreStorage {
 }
 
 impl ObjectStoreStorage {
-    fn store(&self, path: &str) -> Result<(Arc<dyn ObjectStore>, Path)> {
+    fn operator<'a>(&self, path: &'a str) -> Result<(Operator, &'a str)> {
         let (scheme, location) = path.split_once("://").ok_or_else(|| {
             Error::new(
                 ErrorKind::DataInvalid,
@@ -144,90 +138,54 @@ impl ObjectStoreStorage {
         }
 
         let config = &self.config;
-        if config.role_arn.is_some()
-            || config.external_id.is_some()
-            || config.role_session_name.is_some()
-        {
-            return Err(Error::new(
-                ErrorKind::FeatureUnsupported,
-                "assume-role table storage is not supported by the native backend",
-            ));
-        }
-        if (config.disable_config_load || config.disable_ec2_metadata)
-            && !config.allow_anonymous
-            && (config.access_key_id.is_none() || config.secret_access_key.is_none())
-        {
-            return Err(Error::new(
-                ErrorKind::DataInvalid,
-                "catalog must supply S3 credentials when credential discovery is disabled",
-            ));
-        }
+        let mut s3_config = OpendalS3Config::default();
+        s3_config.bucket = bucket.to_owned();
+        s3_config.endpoint = config.endpoint.clone();
+        s3_config.region = config.region.clone();
+        s3_config.access_key_id = config.access_key_id.clone();
+        s3_config.secret_access_key = config.secret_access_key.clone();
+        s3_config.session_token = config.session_token.clone();
+        s3_config.enable_virtual_host_style = config.enable_virtual_host_style;
+        s3_config.server_side_encryption = config.server_side_encryption.clone();
+        s3_config.server_side_encryption_aws_kms_key_id =
+            config.server_side_encryption_aws_kms_key_id.clone();
+        s3_config.server_side_encryption_customer_algorithm =
+            config.server_side_encryption_customer_algorithm.clone();
+        s3_config.server_side_encryption_customer_key =
+            config.server_side_encryption_customer_key.clone();
+        s3_config.server_side_encryption_customer_key_md5 =
+            config.server_side_encryption_customer_key_md5.clone();
+        s3_config.role_arn = config.role_arn.clone();
+        s3_config.external_id = config.external_id.clone();
+        s3_config.role_session_name = config.role_session_name.clone();
+        s3_config.skip_signature = config.allow_anonymous;
+        s3_config.disable_ec2_metadata = config.disable_ec2_metadata;
+        s3_config.disable_config_load = config.disable_config_load;
 
-        let mut builder = if config.disable_config_load {
-            AmazonS3Builder::new()
-        } else {
-            AmazonS3Builder::from_env()
-        }
-        .with_bucket_name(bucket)
-        .with_virtual_hosted_style_request(config.enable_virtual_host_style)
-        .with_skip_signature(config.allow_anonymous);
+        let operator = Operator::from_config(s3_config)
+            .map_err(io_error)?
+            .layer(RetryLayer::new());
 
-        for (key, value) in [
-            ("endpoint", config.endpoint.as_ref()),
-            ("region", config.region.as_ref()),
-            ("access_key_id", config.access_key_id.as_ref()),
-            ("secret_access_key", config.secret_access_key.as_ref()),
-            ("session_token", config.session_token.as_ref()),
-            (
-                "server_side_encryption",
-                config.server_side_encryption.as_ref(),
-            ),
-            (
-                "sse_kms_key_id",
-                config.server_side_encryption_aws_kms_key_id.as_ref(),
-            ),
-            (
-                "sse_customer_key_base64",
-                config.server_side_encryption_customer_key.as_ref(),
-            ),
-        ] {
-            if let Some(value) = value {
-                builder = builder.with_config(key.parse().map_err(io_error)?, value);
-            }
-        }
-        if config
-            .endpoint
-            .as_ref()
-            .is_some_and(|endpoint| endpoint.starts_with("http://"))
-        {
-            builder = builder.with_allow_http(true);
-        }
-
-        Ok((
-            Arc::new(builder.build().map_err(io_error)?),
-            Path::from(key),
-        ))
+        Ok((operator, key))
     }
 }
 
 #[async_trait]
 impl FileRead for ObjectStoreReader {
     async fn read(&self, range: Range<u64>) -> Result<Bytes> {
-        self.store
-            .get_range(&self.path, range)
-            .await
-            .map_err(io_error)
+        Ok(self.0.read(range).await.map_err(io_error)?.to_bytes())
     }
 }
 
 #[async_trait]
 impl FileWrite for ObjectStoreWriter {
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
-        self.0.put(bytes).await.map_err(io_error)
+        self.0.write(bytes).await.map_err(io_error)
     }
 
     async fn close(&mut self) -> Result<()> {
-        self.0.shutdown().await.map_err(io_error)
+        self.0.close().await.map_err(io_error)?;
+        Ok(())
     }
 }
 
