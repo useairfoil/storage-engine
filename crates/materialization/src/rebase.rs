@@ -588,7 +588,7 @@ fn find_field_by_id<'a>(fields: &'a Fields, id: i32, path: &mut Vec<usize>) -> O
 
 async fn read_vector(table: &Table, dv: &DeletionVectorMetadata) -> Result<RoaringTreemap> {
     let input = table.file_io().new_input(&dv.puffin_path)?;
-    let reader = PuffinReader::new(input);
+    let reader = PuffinReader::new(input).await?;
     let metadata = reader.file_metadata().await?;
 
     let blob_meta = metadata

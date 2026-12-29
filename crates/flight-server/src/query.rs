@@ -1,5 +1,4 @@
 use std::{
-    any::Any,
     collections::{HashMap, HashSet},
     fmt,
     sync::{Arc, Mutex, RwLock},
@@ -318,10 +317,6 @@ impl fmt::Debug for LazyCatalogProvider {
 }
 
 impl CatalogProvider for LazyCatalogProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema_names(&self) -> Vec<String> {
         // PANIC: schemas mutex only guards in-memory HashMap keys.
         self.schemas
@@ -415,10 +410,6 @@ impl fmt::Debug for LazySchemaProvider {
 
 #[async_trait]
 impl SchemaProvider for LazySchemaProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn table_names(&self) -> Vec<String> {
         // PANIC: known_tables RwLock only guards in-memory HashSet reads.
         self.known_tables

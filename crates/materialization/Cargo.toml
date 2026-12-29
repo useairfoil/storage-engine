@@ -15,7 +15,7 @@ test-util = ["dep:hex", "dep:serde", "dep:serde_json", "se-common/test-util"]
 [dependencies]
 bytes.workspace = true
 crc32fast.workspace = true
-datafusion = { version = "53.1.0", default-features = false }
+datafusion = { version = "54.2.0", default-features = false }
 futures.workspace = true
 hex = { workspace = true, optional = true }
 iceberg.workspace = true

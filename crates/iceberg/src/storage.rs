@@ -27,7 +27,10 @@ struct ObjectStoreStorage {
 
 struct ObjectStoreReader(Reader);
 
-struct ObjectStoreWriter(Writer);
+struct ObjectStoreWriter {
+    writer: Writer,
+    written: u64,
+}
 
 #[typetag::serde(name = "se.object_store_storage_factory")]
 impl StorageFactory for ObjectStoreStorageFactory {
@@ -74,7 +77,7 @@ impl Storage for ObjectStoreStorage {
     async fn writer(&self, path: &str) -> Result<Box<dyn FileWrite>> {
         let (operator, key) = self.operator(path)?;
         let writer = operator.writer(key).await.map_err(io_error)?;
-        Ok(Box::new(ObjectStoreWriter(writer)))
+        Ok(Box::new(ObjectStoreWriter { writer, written: 0 }))
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -180,12 +183,15 @@ impl FileRead for ObjectStoreReader {
 #[async_trait]
 impl FileWrite for ObjectStoreWriter {
     async fn write(&mut self, bytes: Bytes) -> Result<()> {
-        self.0.write(bytes).await.map_err(io_error)
+        let len = bytes.len() as u64;
+        self.writer.write(bytes).await.map_err(io_error)?;
+        self.written += len;
+        Ok(())
     }
 
-    async fn close(&mut self) -> Result<()> {
-        self.0.close().await.map_err(io_error)?;
-        Ok(())
+    async fn close(&mut self) -> Result<FileMetadata> {
+        self.writer.close().await.map_err(io_error)?;
+        Ok(FileMetadata { size: self.written })
     }
 }
 

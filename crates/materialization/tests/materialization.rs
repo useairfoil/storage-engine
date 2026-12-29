@@ -1223,7 +1223,7 @@ async fn vector_positions(
 ) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     let input = table.file_io().new_input(&vector.puffin_path)?;
     assert_eq!(input.metadata().await?.size, vector.file_size);
-    let reader = PuffinReader::new(input);
+    let reader = PuffinReader::new(input).await?;
     let file_metadata = reader.file_metadata().await?;
     let mut seen_targets = std::collections::HashSet::new();
     for blob in file_metadata.blobs() {

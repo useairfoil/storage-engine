@@ -38,7 +38,7 @@ impl DataFileStreamWriter {
     pub(crate) async fn new(table: &Table, table_schema: &Schema, rng: &SeRand) -> Result<Self> {
         let metadata = table.metadata();
         let sort_order = metadata.default_sort_order();
-        let table_properties = metadata.table_properties()?;
+        let table_properties = metadata.table_properties();
         let file_io: FileIO = table.file_io().clone();
         let file_prefix = rng.rng().gen_uuid().to_string();
 
@@ -46,8 +46,8 @@ impl DataFileStreamWriter {
             ParquetWriterBuilder::from_table_properties(
                 &table_properties,
                 Arc::new(table_schema.clone()),
-            ),
-            table_properties.write_target_file_size_bytes,
+            )?,
+            table_properties.write_target_file_size_bytes()?,
             file_io,
             DefaultLocationGenerator::with_data_location(format!(
                 "{}/data",

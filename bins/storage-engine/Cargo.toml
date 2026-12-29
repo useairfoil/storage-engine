@@ -17,7 +17,7 @@ path = "src/main.rs"
 arrow-flight.workspace = true
 axum.workspace = true
 clap.workspace = true
-datafusion = { version = "53.1.0", default-features = false }
+datafusion = { version = "54.2.0", default-features = false }
 iceberg.workspace = true
 object_store.workspace = true
 parquet.workspace = true

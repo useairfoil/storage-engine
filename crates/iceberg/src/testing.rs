@@ -197,7 +197,7 @@ pub async fn live_manifest_files(table: &Table) -> iceberg::Result<(Vec<DataFile
     let mut deletes = Vec::new();
 
     for manifest in list.entries() {
-        let entries = manifest.load_manifest(table.file_io()).await?;
+        let entries = table.manifest_reader().read(manifest).await?;
         for entry in entries.entries().iter().filter(|e| e.is_alive()) {
             let file = entry.data_file().clone();
             if file.content_type() == DataContentType::Data {
@@ -232,7 +232,7 @@ pub async fn read_and_verify_dv(table: &Table, dv: &DataFile) -> iceberg::Result
         ));
     }
 
-    let reader = PuffinReader::new(input);
+    let reader = PuffinReader::new(input).await?;
     let meta = reader.file_metadata().await?;
     let mut seen_targets = BTreeSet::new();
     for blob in meta.blobs() {
@@ -442,6 +442,7 @@ impl MockRestCatalog {
             .route("/v1/config", get(config))
             .route("/{prefix}/v1/config", get(prefixed_config))
             .route("/v1/namespaces", get(list_namespaces))
+            .route("/v1/{prefix}/namespaces", get(prefixed_list_namespaces))
             .route("/{prefix}/v1/namespaces", get(prefixed_list_namespaces))
             .route("/v1/namespaces/{namespace}/tables", get(list_tables))
             .route(

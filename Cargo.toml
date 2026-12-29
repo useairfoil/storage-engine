@@ -51,11 +51,11 @@ chrono = "0.4.45"
 clap = { version = "4.6.1", features = ["derive", "env", "unicode"] }
 crc32fast = "1.5.0"
 dashmap = "6.2.1"
-datafusion-common = { version = "53.1.0", default-features = false }
+datafusion-common = { version = "54.2.0", default-features = false }
 futures = "0.3.34"
 hex = "0.4.3"
-iceberg = "0.10.1"
-iceberg-catalog-rest = "0.10.1"
+iceberg = "0.11.0"
+iceberg-catalog-rest = "0.11.0"
 insta = { version = "1.47.2", features = ["yaml"] }
 nu-ansi-term = "0.50.3"
 object_store = "0.14.1"

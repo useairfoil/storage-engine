@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 name = "iceberg"
-version = "0.10.1"
+version = "0.11.0"
 build = false
 publish = true
 autolib = false
@@ -57,28 +57,28 @@ features = [
 version = "2"
 
 [dependencies.arrow-arith]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-array]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-buffer]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-cast]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-ord]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-schema]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-select]
-version = "58"
+version = "58.4"
 
 [dependencies.arrow-string]
-version = "58"
+version = "58.4"
 
 [dependencies.as-any]
 version = "0.3.2"
@@ -101,6 +101,9 @@ version = "1.11"
 [dependencies.chrono]
 version = "0.4.41"
 
+[dependencies.crc32fast]
+version = "1"
+
 [dependencies.derive_builder]
 version = "0.20"
 
@@ -121,8 +124,14 @@ version = "1.1.5"
 [dependencies.fnv]
 version = "1.0.7"
 
+[dependencies.form_urlencoded]
+version = "1.2.2"
+
 [dependencies.futures]
 version = "0.3"
+
+[dependencies.iceberg-property-macro]
+version = "0.11.0"
 
 [dependencies.itertools]
 version = "0.13"
@@ -141,7 +150,7 @@ version = "1.20"
 version = "4"
 
 [dependencies.parquet]
-version = "58"
+version = "58.4"
 features = [
     "async",
     "encryption",
@@ -211,6 +220,7 @@ version = "1.7"
 
 [dependencies.zstd]
 version = "0.13.3"
+default-features = false
 
 [dev-dependencies.expect-test]
 version = "1"
@@ -236,3 +246,6 @@ features = ["arrow-58"]
 
 [dev-dependencies.tempfile]
 version = "3.18"
+
+[lints.rust]
+unused_qualifications = "deny"

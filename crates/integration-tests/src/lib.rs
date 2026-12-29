@@ -98,7 +98,7 @@ pub async fn snapshot_shape(table: &Table) -> Result<Value, Box<dyn std::error::
     let mut data_count = 0;
     let mut delete_count = 0;
     for file in files {
-        let manifest = file.load_manifest(table.file_io()).await?;
+        let manifest = table.manifest_reader().read(file).await?;
         for entry in manifest.entries() {
             aliases
                 .entry(entry.file_path().to_owned())

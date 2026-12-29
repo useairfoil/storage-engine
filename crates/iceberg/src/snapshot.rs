@@ -118,7 +118,7 @@ pub async fn prepare_append(
     }
 
     let metadata = table.metadata();
-    if metadata.table_properties()?.encryption_key_id.is_some() {
+    if metadata.table_properties().encryption_key_id()?.is_some() {
         return Err(Error::IncompatibleTable(
             "encrypted writes are not supported",
         ));
@@ -173,7 +173,7 @@ pub async fn prepare_upsert(
     let metadata = table.metadata();
     if metadata.format_version() != FormatVersion::V3
         || !metadata.default_partition_spec().is_unpartitioned()
-        || metadata.table_properties()?.encryption_key_id.is_some()
+        || metadata.table_properties().encryption_key_id()?.is_some()
     {
         return Err(Error::IncompatibleTable(
             "upserts require unencrypted, unpartitioned v3 tables",
@@ -459,7 +459,7 @@ async fn prepare_base_manifests(
                 .run_until_cancelled(try_join_all(
                     chunk
                         .iter()
-                        .map(|&idx| manifests[idx].load_manifest(table.file_io())),
+                        .map(|&idx| table.manifest_reader().read(&manifests[idx])),
                 ))
                 .await
                 .ok_or(Error::Cancelled)??;
@@ -524,7 +524,7 @@ async fn load_manifests_concurrently<'a>(
             .run_until_cancelled(try_join_all(
                 chunk
                     .iter()
-                    .map(|manifest| manifest.load_manifest(table.file_io())),
+                    .map(|manifest| table.manifest_reader().read(manifest)),
             ))
             .await
             .ok_or(Error::Cancelled)??;

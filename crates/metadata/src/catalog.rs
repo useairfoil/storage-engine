@@ -28,7 +28,7 @@ pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(60);
 
 const RESERVED_REST_PROPERTIES: [&str; 2] = [REST_CATALOG_PROP_URI, REST_CATALOG_PROP_WAREHOUSE];
 const MAX_CACHED_CATALOGS: usize = 1024;
-// Bound RestCatalog reuse because iceberg-catalog-rest 0.10.1 does not auto-refresh OAuth2 tokens.
+// Bound RestCatalog reuse because iceberg-catalog-rest 0.11.0 does not auto-refresh OAuth2 tokens.
 const MAX_CATALOG_CLIENT_AGE: TimeDelta = TimeDelta::minutes(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -196,7 +196,7 @@ impl CatalogConfig {
     }
 
     async fn probe(&self, id: &CatalogId) -> Result<()> {
-        // RestCatalogBuilder::load is lazy; invalidate_token forces context initialization
+        // RestCatalogBuilder::load is lazy; list_namespaces forces client initialization
         // (OAuth2 token exchange if configured and GET /v1/config) on this ephemeral client.
         let catalog = self
             .to_rest_catalog(id, Arc::new(ObjectStoreStorageFactory))
@@ -204,7 +204,7 @@ impl CatalogConfig {
             .map_err(Error::CatalogProbeFailed)?;
 
         catalog
-            .invalidate_token()
+            .list_namespaces(None)
             .await
             .map_err(Error::CatalogProbeFailed)?;
 

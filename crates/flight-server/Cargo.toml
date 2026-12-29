@@ -14,10 +14,10 @@ arrow-array.workspace = true
 arrow-flight.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
-datafusion = { version = "53.1.0", default-features = false, features = ["sql"] }
+datafusion = { version = "54.2.0", default-features = false, features = ["sql"] }
 futures.workspace = true
 iceberg.workspace = true
-iceberg-datafusion = "0.10.1"
+iceberg-datafusion = "0.11.0"
 object_store.workspace = true
 prost.workspace = true
 serde.workspace = true

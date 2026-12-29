@@ -1,6 +1,6 @@
-# Iceberg 0.10.1 patches
+# Iceberg 0.11.0 patches
 
-Source: the crates.io `iceberg` 0.10.1 release (Apache-2.0).
+Source: the crates.io `iceberg` 0.11.0 release (Apache-2.0).
 
 ## Rustls TLS for `reqwest`
 
@@ -36,15 +36,3 @@ Files and APIs added:
   - **Added method:** `FastAppendAction::prepare(self, table: &Table) -> Result<ActionCommit>`
     — an async entry point that delegates to the existing `TransactionAction::commit`
     implementation. It writes append metadata but does not submit to a catalog.
-
-## Parquet writer `TODO` note and formatting
-
-Records a `TODO(storage-engine)` note for translating remaining `write.parquet.*`
-table properties in `ParquetWriterBuilder::from_table_properties` alongside `rustfmt`
-import/test formatting (no behavioral or public API changes).
-
-Files changed:
-
-- `src/writer/file_writer/parquet_writer.rs`
-  - **Updated comment & formatting:** `ParquetWriterBuilder::from_table_properties`
-    and module imports/tests.

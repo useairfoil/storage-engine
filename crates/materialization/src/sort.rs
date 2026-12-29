@@ -1,7 +1,6 @@
 //! Streaming and disk-spilling deduplication and Iceberg sorting via DataFusion execution plans.
 
 use std::{
-    any::Any,
     collections::VecDeque,
     fmt,
     sync::{Arc, Mutex},
@@ -435,10 +434,6 @@ impl ExecutionPlan for DeduplicateExec {
         "DeduplicateExec"
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
     }
@@ -575,10 +570,6 @@ where
 {
     fn name(&self) -> &str {
         "MapBatchesExec"
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
